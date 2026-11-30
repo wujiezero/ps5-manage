@@ -192,7 +192,8 @@ function renderState(data, forceConfig = false) {
   renderFirewall(data.firewall);
   renderQuickLinks();
   setConnection('状态已同步', 'good');
-  $('sync-time').textContent = `${formatTime(new Date())} · 每 8 秒刷新`;
+  const metricsRate = overviewRefreshMs ? `${Math.round(overviewRefreshMs / 1000)} 秒` : '不自动';
+  $('sync-time').textContent = `${formatTime(new Date())} · 状态每 8 秒同步 · 主机指标 ${metricsRate}`;
   updateControls();
 }
 
@@ -204,6 +205,123 @@ let overviewTelemetryBusy = false;
 let overviewServicesBusy = false;
 let overviewTelemetryAt = 0;
 let overviewServicesAt = 0;
+
+const OVERVIEW_REFRESH_KEY = 'ps5jb.overviewRefreshMs';
+const OVERVIEW_REFRESH_DEFAULT = 10000;
+const OVERVIEW_REFRESH_VALUES = new Set([5000, 10000, 30000, 60000, 0]);
+let overviewRefreshMs = OVERVIEW_REFRESH_DEFAULT;
+let overviewAutoTimer = null;
+
+function readOverviewRefreshRate() {
+  let value = OVERVIEW_REFRESH_DEFAULT;
+  try {
+    const raw = localStorage.getItem(OVERVIEW_REFRESH_KEY);
+    const saved = raw === null ? null : Number(raw);
+    if (saved !== null && OVERVIEW_REFRESH_VALUES.has(saved)) value = saved;
+  } catch { /* private mode */ }
+  overviewRefreshMs = value;
+  const select = $('overview-refresh-rate');
+  if (select) select.value = String(value);
+}
+
+function setOverviewRefreshRate(value) {
+  const next = Number(value);
+  overviewRefreshMs = OVERVIEW_REFRESH_VALUES.has(next) ? next : OVERVIEW_REFRESH_DEFAULT;
+  const select = $('overview-refresh-rate');
+  if (select) select.value = String(overviewRefreshMs);
+  try { localStorage.setItem(OVERVIEW_REFRESH_KEY, String(overviewRefreshMs)); } catch { /* private mode */ }
+  startOverviewAutoRefresh({ immediate: !overviewTelemetryAt });
+}
+
+function stopOverviewAutoRefresh() {
+  clearTimeout(overviewAutoTimer);
+  overviewAutoTimer = null;
+}
+
+function scheduleOverviewAutoRefresh() {
+  stopOverviewAutoRefresh();
+  if (!authenticated || currentSection !== 'overview' || !overviewRefreshMs) return;
+  overviewAutoTimer = setTimeout(() => {
+    overviewAutoTimer = null;
+    overviewAutoTick();
+  }, overviewRefreshMs);
+}
+
+function startOverviewAutoRefresh({ immediate = false } = {}) {
+  stopOverviewAutoRefresh();
+  if (!authenticated || currentSection !== 'overview' || !overviewRefreshMs) return;
+  if (immediate || !overviewTelemetryAt) {
+    overviewAutoTimer = setTimeout(() => {
+      overviewAutoTimer = null;
+      overviewAutoTick();
+    }, 0);
+    return;
+  }
+  scheduleOverviewAutoRefresh();
+}
+
+function overviewHostByIp(ip) {
+  return (Array.isArray(ps5.hosts) ? ps5.hosts : []).find((host) => host && host.ip === ip) || null;
+}
+
+function overviewHostAwake(host) {
+  const state = str(host && host.power && host.power.state);
+  return state === 'on' || (!state && Boolean(host && host.online));
+}
+
+function overviewHostPower(ip, state) {
+  const host = overviewHostByIp(ip);
+  if (!host || !state) return;
+  host.power = { ...(host.power || {}), state };
+}
+
+function renderOverviewAutoPaused(host, state) {
+  const note = $('overview-telemetry-note');
+  if (!note) return;
+  const name = str(host && (host.power && host.power.name || host.name || host.ip)) || 'PS5';
+  note.textContent = `${name} ${state === 'standby' ? '待机中' : '未唤醒'}，自动刷新已暂停；唤醒后自动恢复。`;
+  note.hidden = false;
+}
+
+async function refreshOverviewPowerState(ip) {
+  try {
+    const query = new URLSearchParams({ ip });
+    const data = await api(`/api/ps5/power?${query}`, undefined, 5000);
+    const state = str(data && data.state);
+    if (state) overviewHostPower(ip, state);
+    return state;
+  } catch {
+    return '';
+  }
+}
+
+async function overviewAutoTick() {
+  if (!authenticated || currentSection !== 'overview' || !overviewRefreshMs) return;
+  if (document.hidden) {
+    scheduleOverviewAutoRefresh();
+    return;
+  }
+  const ip = syncOverviewHostSelect();
+  if (!ip) {
+    scheduleOverviewAutoRefresh();
+    return;
+  }
+  const host = overviewHostByIp(ip);
+  let awake = overviewHostAwake(host);
+  if (!awake) {
+    const stateNow = await refreshOverviewPowerState(ip);
+    const next = overviewHostByIp(ip);
+    awake = str(next && next.power && next.power.state) === 'on';
+    if (!awake) renderOverviewAutoPaused(next, stateNow || str(next && next.power && next.power.state));
+  }
+  if (awake && !hasActiveConsoleTransfer()) {
+    await Promise.all([
+      refreshOverviewTelemetry(),
+      refreshOverviewServices()
+    ]);
+  }
+  scheduleOverviewAutoRefresh();
+}
 
 function syncOverviewHostSelect() {
   const select = $('overview-host-select');
@@ -255,15 +373,15 @@ function renderOverviewTelemetry(data) {
     const parts = [host];
     if (data.host_name) parts.push(str(data.host_name));
     if (data.firmware) parts.push(`系统 ${str(data.firmware)}`);
-    if (data.engine_available) parts.push('ps5upload 已连接');
-    else parts.push('ps5upload 引擎未连接');
+    if (data.usbnet_available) parts.push('tom-ps5-usbnet 已连接');
+    else parts.push('tom-ps5-usbnet 未连接');
     if (metaNode) metaNode.textContent = parts.join(' · ');
     if (noteNode) {
       if (data.error) {
         noteNode.textContent = `主机读数提示：${str(data.error)}`;
         noteNode.hidden = false;
-      } else if (!data.engine_available) {
-        noteNode.textContent = '提示：部署 ps5upload-engine 并在 PS5 运行 ps5upload.elf 后，可实时读取处理器、内存、存储与帧率信息。';
+      } else if (!data.usbnet_available) {
+        noteNode.textContent = '提示：在 PS5 运行 tom-ps5-usbnet 0.4.0+ 后，可实时读取处理器、内存、存储与帧率信息。';
         noteNode.hidden = false;
       } else {
         noteNode.textContent = '';
@@ -295,7 +413,7 @@ function renderOverviewTelemetry(data) {
   } else {
     memUsedNode.textContent = '—';
   }
-  $('telemetry-mem-note').textContent = asText(mem.note, 'ps5upload 硬件读数');
+  $('telemetry-mem-note').textContent = asText(mem.note, 'tom-ps5-usbnet 读数');
   $('telemetry-mem-direct').textContent = Number.isFinite(mem.direct_bytes) ? formatBytes(mem.direct_bytes) : '—';
   $('telemetry-mem-pct-text').textContent = Number.isFinite(mem.used_pct) ? `${Number(mem.used_pct).toFixed(1)}%` : '—';
   setTelemetryBar($('telemetry-mem-bar'), mem.used_pct);
@@ -369,7 +487,7 @@ function renderOverviewTelemetry(data) {
   }
   $('telemetry-game-desc').textContent = running
     ? asText(game.description, '游戏正在运行 · 标题、帧率与存储由 PS5 管理服务实时聚合。')
-    : '打开游戏并在主机运行 ps5upload 后，此处展示帧率、标题与封面信息。';
+    : '打开游戏并在主机运行 tom-ps5-usbnet 后，此处展示帧率、标题与封面信息。';
 }
 
 async function copyOverviewText(text) {
@@ -466,6 +584,7 @@ async function refreshOverviewTelemetry({ force = false, quiet = true } = {}) {
     const data = await api(`/api/ps5/telemetry?${query}`, undefined, 10000);
     if (requestEpoch !== epoch) return false;
     overviewTelemetryAt = Date.now();
+    if (data && data.power_state) overviewHostPower(ip, data.power_state);
     renderOverviewTelemetry(data);
     if (!quiet) toast('PS5 硬件状态已刷新。', 'success');
     return true;
@@ -518,11 +637,17 @@ function hasActiveConsoleTransfer() {
 
 function maybeRefreshOverviewExtras({ force = false } = {}) {
   if (!authenticated || currentSection !== 'overview') return;
-  const host = syncOverviewHostSelect();
-  if (!force && hasActiveConsoleTransfer()) return;
-  const now = Date.now();
-  if (force || now - overviewTelemetryAt > 12000) refreshOverviewTelemetry({ force });
-  if (force || (host && overviewServicesScannedHost !== host)) refreshOverviewServices({ force });
+  // The selected interval owns automatic metric refreshes; this path only
+  // handles an explicit refresh or a host change.
+  if (!force) return;
+  const ip = syncOverviewHostSelect();
+  if (!ip || !overviewHostAwake(overviewHostByIp(ip))) {
+    startOverviewAutoRefresh();
+    return;
+  }
+  refreshOverviewTelemetry({ force: true });
+  refreshOverviewServices({ force: true });
+  startOverviewAutoRefresh();
 }
 
 function renderBuiltinDomains(localDomains, hostIp) {

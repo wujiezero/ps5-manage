@@ -73,6 +73,7 @@ function fixture(extra = {}) {
     globalThis.subject = { activity, repo, activitySelected, activityVisibleEvents,
       normalizeActivity, applyActivity, activityRow, activityAllowTarget, isAllowableDomain, formatAllowToast, renderBuiltinDomains,
       renderOverviewServices, renderOverviewTelemetry, hasActiveConsoleTransfer, maybeRefreshOverviewExtras,
+      readOverviewRefreshRate, setOverviewRefreshRate, getOverviewRefreshMs: () => overviewRefreshMs,
       setActivityFilter, renderRepo, renderPs5Catalog,
       files, filesRow, nasRow, filesVisibleEntries, titleIdOf, titleNames, flushTitleNames, normalizeFilesEntries,
       nas, nasArchiveSelection, extractTask, packageTask, filesTransferTasks, filesTransferCard, normalizePs5,
@@ -84,6 +85,7 @@ function fixture(extra = {}) {
       actHistory, renderStats, renderHistory, setActivityMode,
       updates, renderUpdates, loadVersion, refreshUpdates, checkUpdates, applyUpdate,
       scheduleUpdatePoll, stopUpdatePolling,
+      hostUpdate, renderHostUpdate,
       normalizeRepo, renderUpstream, categoryChoices,
       inferUploadMetadata, autofillUploadMetadata, markUploadFieldEdited, bindUploadAutofill,
       resetUploadForm, openUploadDialog, closeUploadDialog,
@@ -767,7 +769,7 @@ test('PKG and cheat ZIP rows get their own action; package jobs show steps and a
   assert.equal(running.retry, null);
   const busy = ui.packageTask({ ...base, state: 'failed', error_code: 'busy', error: 'x' });
   assert.equal(typeof busy.retry, 'function');
-  assert.match(busy.line, /引擎正忙/);
+  assert.match(busy.line, /tom-ps5-usbnet 正忙/);
   assert.match(ui.packageTask({ ...base, state: 'done_with_warnings', warning: '游戏可能无法启动' }).line, /可能无法启动/);
   ui.setNasJobs([{ ...base, state: 'queued', phase: 'prepare' }]);
   assert.match(textOf(ui.filesTransferCard(ui.filesTransferTasks()[0])), /CUSA12345\.pkg/);
@@ -1076,6 +1078,8 @@ test('overview telemetry cards render cpu, memory, storage thresholds and game f
     game: { running: true, title_id: 'PPSA26344', name: '羊蹄山之魂', title_en: 'Ghost of Yōtei', developer: 'Sucker Punch Productions', fps: 40 }
   });
   assert.equal(ui.node('telemetry-cpu-freq').textContent, '3.20 GHz');
+  assert.match(textOf(ui.node('telemetry-mem-used-total')), /10\.5 GB.*16\.0 GB/);
+  assert.equal(ui.node('telemetry-mem-note').textContent, 'tom-ps5-usbnet 读数');
   assert.equal(ui.node('telemetry-cpu-temp').textContent, '78.0°C');
   assert.equal(ui.node('telemetry-fps-val').textContent, '40');
   assert.equal(ui.node('telemetry-game-name').textContent, '羊蹄山之魂');
@@ -1115,4 +1119,37 @@ test('hasActiveConsoleTransfer pauses overview auto probes during uploads or NAS
   assert.equal(ui.hasActiveConsoleTransfer(), true);
   ui.setNasJobs([{ id: 'j1', state: 'done' }]);
   assert.equal(ui.hasActiveConsoleTransfer(), false);
+});
+
+test('WebKit loader card shows installed/upstream versions and offers only a real update', () => {
+  const ui = fixture();
+  ui.setAuthenticated(true);
+  ui.hostUpdate.data = { supported: true, current: '0.8.1', latest: '0.8.4', available: true,
+    checked_at: 1796038221, check_error: '', unit: 'ps5-host.service',
+    host_path: '/opt/ps5-host/host.py', release_url: 'https://github.com/itsPLK/ps5-webkit-autoloader/releases/tag/v0.8.4',
+    notes: 'supports 3.00-13.60', job: null };
+  ui.renderHostUpdate();
+  assert.equal(ui.node('host-update-current').textContent, 'v0.8.1');
+  assert.match(ui.node('host-update-latest').textContent, /0\.8\.4/);
+  assert.equal(ui.node('host-update-unit').textContent, 'ps5-host.service');
+  assert.equal(ui.node('host-update-apply').hidden, false);
+  assert.match(ui.node('host-update-release').attributes.href, /ps5-webkit-autoloader/);
+  ui.hostUpdate.data.available = false;
+  ui.renderHostUpdate();
+  assert.equal(ui.node('host-update-apply').hidden, true);
+  assert.match(ui.node('host-update-latest').textContent, /已是最新/);
+});
+
+test('overview refresh rate defaults to 10s and accepts only known intervals', () => {
+  const ui = fixture();
+  ui.readOverviewRefreshRate();
+  assert.equal(ui.getOverviewRefreshMs(), 10000);
+  assert.equal(ui.node('overview-refresh-rate').value, '10000');
+  ui.setOverviewRefreshRate('30000');
+  assert.equal(ui.getOverviewRefreshMs(), 30000);
+  assert.equal(ui.node('overview-refresh-rate').value, '30000');
+  ui.setOverviewRefreshRate('0');
+  assert.equal(ui.getOverviewRefreshMs(), 0);
+  ui.setOverviewRefreshRate('nonsense');
+  assert.equal(ui.getOverviewRefreshMs(), 10000);
 });

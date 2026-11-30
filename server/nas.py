@@ -34,7 +34,7 @@ import subprocess
 import sys
 import unrar
 from files import FileServiceError, VOLUME_PATTERN
-from game_services import PACKAGE_PHASES, TITLE, install_timeout, parse_cheat_zip, write_cheats
+from game_services import TITLE, install_timeout, parse_cheat_zip, write_cheats
 from ftp_files import listing
 from migrate import Canceled as _Canceled, MigrationJobs
 from uninstall import UninstallJobs
@@ -1083,7 +1083,7 @@ class TransferManager(MigrationJobs, UninstallJobs):
         self.work_dir = Path(work_dir) if work_dir else None
         self.runner = runner or SystemdRunner()
         self._engines = engines
-        # Optional ps5upload adapter.  Keeping this None preserves the legacy
+        # Optional usbnet adapter.  Keeping this None preserves the legacy
         # transfer-only behavior and keeps fake engines out of old tests.
         self.game_services = game_services
         self.host = host
@@ -1244,11 +1244,14 @@ class TransferManager(MigrationJobs, UninstallJobs):
         return self.snapshot_one(ident)
 
     def start_package(self, nas_id, path, host=None, title=''):
-        """Queue a PKG install: the engine reads the file from the NAS through pkg_host."""
+        """Queue a PKG install: the console reads the file from the NAS through pkg_host."""
         if self.game_services is None or self.pkg_host is None:
-            raise ValueError('PKG 安装不可用：需要本机 ps5upload 引擎')
+            raise ValueError('PKG 安装不可用：需要 PS5 上运行 tom-ps5-usbnet')
         if not getattr(self.pkg_host, 'enabled', True):
             raise ValueError('PKG 安装已关闭（[ps5] pkg_port = 0）')
+        public_ip = str(getattr(self.pkg_host, 'public_ip', '') or '')
+        if public_ip.startswith('127.') or public_ip in ('', '0.0.0.0', '::1'):
+            raise ValueError('PKG 安装需要配置本机局域网地址（[network] host_ip）')
         config = self.store.get(nas_id)
         path = clean_path(path)
         if not path.lower().endswith('.pkg'):
@@ -1276,45 +1279,50 @@ class TransferManager(MigrationJobs, UninstallJobs):
                'current_size': int(info['size']), 'current_done': 0, 'mtime': info.get('mtime') or 0,
                'created': time.time(), 'started': None, 'finished': None, 'elapsed': 0, 'speed': 0,
                'eta': None, 'percent': 0, 'error': '', 'error_code': '', 'errors': [], 'warning': '',
-               'verdict': '', 'engine_job': '', 'host': host, 'title': str(title or ''),
+               'verdict': '', 'host': host, 'title': str(title or ''),
                'retries': 0, 'resumed': 0}
         self._enqueue(job)
         return self.snapshot_one(ident)
 
     def _execute_package(self, job, cancel):
         self._set(job, state='running', started=time.time(), phase='prepare')
+        # usbnet fetches over the USB adapter first, so requests can arrive from
+        # the adapter IP rather than the host we were given.
+        info = {}
+        try:
+            info = self.game_services.usbnet.locate(job['host']) or {}
+        except Exception:
+            info = {}
+        allowed = {job['host'], str(info.get('usb_ip') or ''), str(info.get('native_ip') or '')} - {''}
         token, url = self.pkg_host.publish(job['id'], job['nas_id'], job['paths'][0], job['bytes_total'],
-                                           job.get('mtime') or 0, {job['host']})
+                                           job.get('mtime') or 0, allowed)
         samples = collections.deque(maxlen=80)
         seen = [0]
 
         def progress(status):
-            phase = str(status.get('phase') or '').lower()
-            metrics = status.get('metrics') if isinstance(status.get('metrics'), dict) else {}
-            served = metrics.get('served_bytes')
-            if not isinstance(served, (int, float)) or served <= 0:
+            phase = str(status.get('phase') or job.get('phase') or 'prepare')
+            served = int(status.get('done') or 0)
+            if served <= 0:
                 served = self.pkg_host.served(token)
             served = int(min(served, job['bytes_total']))
             if served > seen[0]:
                 self._progress(job, served - seen[0], served, samples)
                 seen[0] = served
-            self._set(job, phase=PACKAGE_PHASES.get(phase, job.get('phase') or 'prepare'),
-                      engine_job=str(status.get('job') or job.get('engine_job') or ''))
+            self._set(job, phase=phase)
 
         try:
             result = self.game_services.package_install(job['host'], {'url': url},
                                                         timeout=install_timeout(job['bytes_total']),
-                                                        progress=progress, cancel=cancel)
+                                                        progress=progress, cancel=cancel, name=job.get('name'))
         finally:
             self.pkg_host.revoke(token)
         state = result.get('state')
-        self._set(job, engine_job=str(result.get('job') or job.get('engine_job') or ''),
-                  verdict=str(result.get('verdict') or ''))
+        self._set(job, verdict=str(result.get('verdict') or ''))
         if state == 'canceled' or cancel.is_set():
             raise _Canceled()
         if state == 'conflict':
             self._set(job, error_code='busy')
-            raise NasError('ps5upload 引擎正忙（另一个安装任务在进行），稍后点「重试」')
+            raise NasError('PS5 上的 tom-ps5-usbnet 正在执行另一个任务（复制或安装），稍后点「重试」')
         if state == 'failed':
             self._set(job, error_code=str(result.get('error_code') or 'failed'))
             reason = result.get('reason') or result.get('error') or '安装失败'

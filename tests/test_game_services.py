@@ -1,174 +1,292 @@
-"""The local PS5Upload engine contract used after game placement."""
+"""Game management through the console's tom-ps5-usbnet (same interface as before)."""
 import io
-import json
+import sqlite3
 import sys
 import threading
 import unittest
 import zipfile
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
-from power import EngineClient
 
-try:
-    from game_services import (
-        GameServices, GameServiceError, install_timeout, parse_cheat_zip, plan_cheat_import, write_cheats,
-    )
-except ImportError:
-    GameServices = GameServiceError = install_timeout = parse_cheat_zip = plan_cheat_import = write_cheats = None
+from game_services import (
+    GameServices, GameServiceError, install_timeout, parse_cheat_zip, plan_cheat_import, write_cheats,
+)
+from usbnet import UsbnetError
 
 
-class EngineHandler(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
+class FakeUsbnet:
+    """Scripted usbnet: responses are (method, path) -> reply or exception."""
 
-    def do_GET(self):
-        self.server.calls.append(('GET', self.path, None))
-        self.reply(self.server.get_response)
+    def __init__(self, responses=None):
+        self.responses = dict(responses or {})
+        self.calls = []
 
-    def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        self.server.calls.append(('POST', self.path, body))
-        self.reply(self.server.register_response)
+    def require(self, ip, feature):
+        self.calls.append(('require', ip, feature))
+        reply = self.responses.get(('require', feature), {'base': 'http://x'})
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
-    def reply(self, body):
-        data = json.dumps(body).encode()
-        self.send_response(200)
-        self.send_header('Content-Type', 'application/json')
-        self.send_header('Content-Length', str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+    def request(self, ip, method, path, query=None, form=None, timeout=None, raw=False, limit=1 << 20):
+        self.calls.append((method, path, query, form))
+        key = (method, path)
+        reply = self.responses.get(key)
+        if reply is None:
+            raise AssertionError(f'unexpected usbnet call {method} {path}')
+        if isinstance(reply, list):
+            reply = reply.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
+    def locate(self, ip):
+        return {'base': 'http://x', 'usb_ip': '192.168.0.5', 'native_ip': ip, 'features': []}
+
+
+def appdb_bytes(rows_by_table):
+    """A real sqlite app.db with per-user tables, as bytes."""
+    import tempfile, os
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, 'app.db')
+        conn = sqlite3.connect(path)
+        for table, rows in rows_by_table.items():
+            conn.execute(f'CREATE TABLE "{table}" (titleId TEXT, appName TEXT)')
+            conn.executemany(f'INSERT INTO "{table}" VALUES (?, ?)', rows)
+        conn.commit()
+        conn.close()
+        with open(path, 'rb') as stream:
+            return stream.read()
+
+USER = '/user/home' + '/00000001'
 
 class GameServicesTests(unittest.TestCase):
-    def setUp(self):
-        self.assertIsNotNone(GameServices, 'automatic game registration service is missing')
-        server = ThreadingHTTPServer(('127.0.0.1', 0), EngineHandler)
-        server.calls = []
-        server.get_response = {'titles': [], 'incomplete': False, 'registered_unavailable': False}
-        server.register_response = {'title_id': 'CUSA12345', 'title_name': 'Game', 'used_nullfs': True}
-        self.server = server
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        self.services = GameServices(EngineClient('http://127.0.0.1:' + str(server.server_port)))
+    def services(self, responses):
+        return GameServices(FakeUsbnet(responses), poll_interval=0)
 
-    def test_preflight_checks_console_management_before_large_transfer(self):
-        self.services.preflight('192.0.2.5')
-        self.assertEqual(self.server.calls, [('GET', '/api/ps5/hw/info?addr=192.0.2.5', None)])
+    def test_preflight_requires_the_apps_feature(self):
+        usb = FakeUsbnet()
+        GameServices(usb).preflight('192.0.2.5')
+        self.assertEqual(usb.calls, [('require', '192.0.2.5', 'apps')])
 
-    def test_register_uses_final_console_path_without_modifying_drm_metadata(self):
+    def test_preflight_error_mentions_usbnet_version(self):
+        usb = FakeUsbnet({('require', 'apps'): UsbnetError('x', code='outdated')})
+        with self.assertRaisesRegex(GameServiceError, 'tom-ps5-usbnet 0.4.0'):
+            GameServices(usb).preflight('192.0.2.5')
+
+    def test_register_uses_final_console_path(self):
+        usb = FakeUsbnet({('POST', '/mgmt/apps/register'): {'title_id': 'CUSA12345', 'title_name': 'Game',
+                                                            'used_nullfs': True}})
+        services = GameServices(usb)
         game = {'title': 'CUSA12345', 'path': '/mnt/ext0/games/CUSA12345'}
-        result = self.services.register('192.0.2.5', game)
+        result = services.register('192.0.2.5', game)
         self.assertEqual(result['state'], 'done')
         self.assertEqual(result['title'], 'CUSA12345')
-        self.assertEqual(self.server.calls[-1], ('POST', '/api/ps5/app/register', {
-            'addr': '192.0.2.5', 'src_path': game['path'], 'patch_drm_type': False}))
+        self.assertTrue(result['used_nullfs'])
+        method, path, query, form = usb.calls[-1]
+        self.assertEqual((method, path), ('POST', '/mgmt/apps/register'))
+        self.assertEqual(query, {'path': game['path']})
 
     def test_registration_with_wrong_identity_is_not_reported_successful(self):
-        self.server.register_response['title_id'] = 'PPSA99999'
+        usb = FakeUsbnet({('POST', '/mgmt/apps/register'): {'title_id': 'PPSA99999'}})
         with self.assertRaisesRegex(GameServiceError, '编号'):
-            self.services.register('192.0.2.5', {'title': 'CUSA12345', 'path': '/data/homebrew/CUSA12345'})
+            GameServices(usb).register('192.0.2.5', {'title': 'CUSA12345', 'path': '/data/homebrew/CUSA12345'})
 
-    def test_bad_final_path_is_refused_before_engine_call(self):
+    def test_bad_final_path_is_refused_before_the_call(self):
+        usb = FakeUsbnet()
+        services = GameServices(usb)
         for path in ('/data/homebrew/../CUSA12345', '/system/CUSA12345', '/data/homebrew/other'):
             with self.subTest(path=path), self.assertRaises(GameServiceError):
-                self.services.register('192.0.2.5', {'title': 'CUSA12345', 'path': path})
-        self.assertEqual(self.server.calls, [])
+                services.register('192.0.2.5', {'title': 'CUSA12345', 'path': path})
+        self.assertEqual(usb.calls, [])
 
-    def test_engine_failure_has_actionable_plugin_requirement(self):
-        services = GameServices(EngineClient('http://127.0.0.1:1', timeout=0.1))
-        with self.assertRaisesRegex(GameServiceError, 'ps5upload'):
-            services.preflight('192.0.2.5')
+    def test_register_installed_conflict_names_the_storage(self):
+        usb = FakeUsbnet({('POST', '/mgmt/apps/register'): UsbnetError('x', code='installed', detail='internal')})
+        with self.assertRaisesRegex(GameServiceError, '内置存储'):
+            GameServices(usb).register('192.0.2.5', {'title': 'CUSA12345', 'path': '/mnt/ext0/games/CUSA12345'})
 
-    def test_package_install_polls_until_installed_verdict(self):
-        engine = FakeEngine([
-            ('POST', '/api/pkg/install', {'job': 'job-1'}),
-            ('GET', '/api/pkg/install/status?job=job-1', {'job': 'job-1', 'phase': 'running'}),
-            ('GET', '/api/pkg/install/status?job=job-1',
-             {'job': 'job-1', 'phase': 'done', 'verdict': 'installed'}),
-        ])
-        result = GameServices(engine, poll_interval=0).package_install('192.0.2.5', '/tmp/game.pkg')
-        self.assertEqual(result['state'], 'done')
-        self.assertEqual(result['verdict'], 'installed')
-        self.assertEqual([item[:2] for item in engine.calls], [
-            ('POST', '/api/pkg/install'),
-            ('GET', '/api/pkg/install/status?job=job-1'),
-            ('GET', '/api/pkg/install/status?job=job-1'),
-        ])
+    def test_installed_maps_titles_and_adds_appdb_rows(self):
+        blob = appdb_bytes({
+            'tbl_info_10000001': [('PPSA11111', 'Homebrew Game'), ('NPXS20001', 'System Thing'), ('PPSA22222', 'No Dir')],
+            'tbl_info_10000002': [('CUSA12345', 'Already Listed')],
+        })
+        usb = FakeUsbnet({
+            ('GET', '/mgmt/apps'): {'titles': [
+                {'title_id': 'CUSA12345', 'title_name': 'Game', 'origin': 'registered',
+                 'source': '/data/games/CUSA12345', 'image_backed': False, 'system': False}],
+                'app_dirs': ['CUSA12345', 'PPSA11111'], 'incomplete': False},
+            ('GET', '/mgmt/appdb'): blob,
+        })
+        result = GameServices(usb).installed('192.0.2.5')
+        titles = {item['title']: item for item in result['titles']}
+        self.assertIn('PPSA11111', titles)          # addition from app.db
+        self.assertEqual(titles['PPSA11111']['name'], 'Homebrew Game')
+        self.assertEqual(titles['PPSA11111']['origin'], 'pkg')
+        self.assertNotIn('NPXS20001', titles)       # system rows stay out
+        self.assertNotIn('PPSA22222', titles)       # no app dir -> not installed any more
+        self.assertEqual(titles['CUSA12345']['name'], 'Game')   # appmeta wins over the db row
+        self.assertFalse(result['incomplete'])
 
-    def test_package_install_exposes_noninstalled_terminal_verdict(self):
-        for verdict, state in (('may_not_launch', 'warning'), ('failed', 'failed'), ('unverified', 'failed')):
-            with self.subTest(verdict=verdict):
-                engine = FakeEngine([
-                    ('POST', '/api/pkg/install', {'job': 'job-1'}),
-                    ('GET', '/api/pkg/install/status?job=job-1',
-                     {'job': 'job-1', 'phase': 'done', 'verdict': verdict}),
-                ])
-                result = GameServices(engine, poll_interval=0).package_install('192.0.2.5', '/tmp/game.pkg')
-                self.assertEqual(result['state'], state)
-                self.assertEqual(result['verdict'], verdict)
-                self.assertTrue(result.get('warning') or result.get('error'))
+    def test_installed_appdb_failure_is_incomplete_not_an_error(self):
+        usb = FakeUsbnet({
+            ('GET', '/mgmt/apps'): {'titles': [], 'app_dirs': [], 'incomplete': False},
+            ('GET', '/mgmt/appdb'): UsbnetError('x', code='not_found', status=404),
+        })
+        result = GameServices(usb).installed('192.0.2.5')
+        self.assertTrue(result['incomplete'])
 
-    def test_package_install_reports_busy_conflict(self):
-        engine = FakeEngine([
-            ('POST', '/api/pkg/install', {'error': 'busy', 'job': 'other'}),
-        ])
-        result = GameServices(engine, poll_interval=0).package_install('192.0.2.5', '/tmp/game.pkg')
-        self.assertEqual(result['state'], 'conflict')
-        self.assertEqual(result['error_code'], 'busy')
+    def test_installed_wal_part_is_optional(self):
+        blob = appdb_bytes({'tbl_info_1': [('PPSA11111', 'G')]})
+        usb = FakeUsbnet({
+            ('GET', '/mgmt/apps'): {'titles': [], 'app_dirs': ['PPSA11111'], 'incomplete': False},
+            ('GET', '/mgmt/appdb'): blob,
+        })
+        result = GameServices(usb).installed('192.0.2.5')
+        self.assertEqual([t['title'] for t in result['titles']], ['PPSA11111'])
+        wal_calls = [c for c in usb.calls if c[2] == {'part': 'wal'}]
+        self.assertTrue(wal_calls)
 
-    def test_package_install_from_url_lets_engine_relay_and_reports_progress(self):
-        engine = FakeEngine([
-            ('POST', '/api/pkg/install', {'job': 'j'}),
-            ('GET', '/api/pkg/install/status?job=j',
-             {'job': 'j', 'phase': 'deliver', 'metrics': {'served_bytes': 10}}),
-            ('GET', '/api/pkg/install/status?job=j', {'job': 'j', 'phase': 'done', 'verdict': 'installed'}),
-        ])
-        seen = []
+    def test_unregister_passes_registration_only_zero(self):
+        usb = FakeUsbnet({('POST', '/mgmt/apps/unregister'): {'sony_uninstall_refused': False,
+                                                              'still_present': False}})
+        result = GameServices(usb).unregister('192.0.2.5', 'CUSA12345')
+        self.assertFalse(result['refused'])
+        query = usb.calls[-1][2]
+        self.assertEqual(query['registration_only'], 0)
+
+    def test_unregister_refusal_is_returned_not_raised(self):
+        usb = FakeUsbnet({('POST', '/mgmt/apps/unregister'): UsbnetError('x', code='uninstall_refused',
+                                                                         detail='0x80990015', status=502)})
+        result = GameServices(usb).unregister('192.0.2.5', 'CUSA12345')
+        self.assertTrue(result['refused'])
+        self.assertEqual(result['rc'], '0x80990015')
+
+    def test_saves_filters_to_the_title(self):
+        usb = FakeUsbnet({('GET', '/mgmt/saves'): {'saves': [
+            {'path': USER + '/savedata/CUSA12345', 'title_id': 'CUSA12345', 'size': 10, 'user_id': '00000001'},
+            {'path': USER + '/savedata/PPSA99999', 'title_id': 'PPSA99999', 'size': 5, 'user_id': '00000001'},
+        ], 'truncated': False}})
+        result = GameServices(usb).saves('192.0.2.5', 'CUSA12345')
+        self.assertEqual(len(result['saves']), 1)
+        self.assertEqual(result['saves'][0]['user'], '00000001')
+
+    def test_delete_save_validates_the_path(self):
+        usb = FakeUsbnet({('POST', '/mgmt/saves/delete'): {}})
+        services = GameServices(usb)
+        services.delete_save('192.0.2.5', USER + '/savedata/CUSA12345', 'CUSA12345')
+        with self.assertRaises(GameServiceError):
+            services.delete_save('192.0.2.5', USER + '/savedata/PPSA99999', 'CUSA12345')
+
+    def test_package_install_posts_form_and_polls_fs_job(self):
+        usb = FakeUsbnet({
+            ('POST', '/mgmt/pkg/install'): {'ok': True},
+            ('GET', '/fs/job'): [
+                {'kind': 'pkg', 'state': 'running', 'done': 100, 'total': 200, 'detail': ''},
+                {'kind': 'pkg', 'state': 'done', 'done': 200, 'total': 200, 'detail': ''},
+            ],
+        })
         url = 'http://192.0.2.1:8090/p/abcdefghijklmnopqrstuvwx.pkg'
-        result = GameServices(engine, poll_interval=0).package_install(
-            '192.0.2.5', {'url': url}, progress=lambda status: seen.append(status['phase']))
+        seen = []
+        result = GameServices(usb, poll_interval=0).package_install(
+            '192.0.2.5', {'url': url}, progress=lambda status: seen.append(status['phase']), name='game.pkg')
+        self.assertEqual((result['state'], result['verdict']), ('done', 'installed'))
+        form = usb.calls[0][3]
+        self.assertEqual(form['url'], url)
+        self.assertEqual(form['name'], 'game.pkg')
+        self.assertEqual(seen, ['transfer', 'verify'])
+
+    def test_package_install_tolerates_transient_poll_failures(self):
+        # Dropped polls must not kill a running install; a good poll resets the count.
+        usb = FakeUsbnet({
+            ('POST', '/mgmt/pkg/install'): {'ok': True},
+            ('GET', '/fs/job'): [
+                UsbnetError('x', code='unreachable'),
+                UsbnetError('x', code='unreachable'),
+                {'kind': 'pkg', 'state': 'running', 'done': 100, 'total': 200, 'detail': ''},
+                UsbnetError('x', code='unreachable'),
+                UsbnetError('x', code='failed'),
+                UsbnetError('x', code='unreachable'),
+                UsbnetError('x', code='unreachable'),
+                UsbnetError('x', code='unreachable'),      # 5 in a row, still tolerated
+                {'kind': 'pkg', 'state': 'done', 'done': 200, 'total': 200, 'detail': ''},
+            ],
+        })
+        url = 'http://192.0.2.1:8090/p/abcdefghijklmnopqrstuvwx.pkg'
+        result = GameServices(usb, poll_interval=0).package_install('192.0.2.5', {'url': url})
         self.assertEqual(result['state'], 'done')
-        body = engine.calls[0][2]
-        self.assertEqual(body['source'], {'url': url})
-        self.assertTrue(body['options']['proxy_link'])
-        self.assertFalse(body['options']['allow_destructive_reinstall'])
-        self.assertEqual(seen, ['deliver', 'done'])
+
+    def test_package_install_sustained_poll_failure_is_status_failed(self):
+        usb = FakeUsbnet({
+            ('POST', '/mgmt/pkg/install'): {'ok': True},
+            ('GET', '/fs/job'): [UsbnetError('x', code='unreachable')] * 7,
+        })
+        url = 'http://192.0.2.1:8090/p/abcdefghijklmnopqrstuvwx.pkg'
+        result = GameServices(usb, poll_interval=0).package_install('192.0.2.5', {'url': url})
+        self.assertEqual(result['state'], 'failed')
+        self.assertEqual(result['error_code'], 'status_failed')
+
+    def test_package_install_promoting_maps_to_install_phase(self):
+        usb = FakeUsbnet({
+            ('POST', '/mgmt/pkg/install'): {'ok': True},
+            ('GET', '/fs/job'): [
+                {'kind': 'pkg', 'state': 'running', 'done': 0, 'total': 200, 'detail': 'promoting'},
+                {'kind': 'pkg', 'state': 'done', 'done': 200, 'total': 200, 'detail': ''},
+            ],
+        })
+        url = 'http://192.0.2.1:8090/p/abcdefghijklmnopqrstuvwx.pkg'
+        seen = []
+        GameServices(usb, poll_interval=0).package_install('192.0.2.5', {'url': url},
+                                                           progress=lambda s: seen.append(s['phase']))
+        self.assertEqual(seen, ['install', 'verify'])
+
+    def test_package_install_busy_conflict(self):
+        usb = FakeUsbnet({('POST', '/mgmt/pkg/install'): UsbnetError('x', code='busy', status=409)})
+        url = 'http://192.0.2.1:8090/p/abcdefghijklmnopqrstuvwx.pkg'
+        result = GameServices(usb, poll_interval=0).package_install('192.0.2.5', {'url': url})
+        self.assertEqual((result['state'], result['error_code']), ('conflict', 'busy'))
+
+    def test_package_install_error_texts(self):
+        for code, needle in (('no_space', '空间不足'), ('source_unreachable', 'host_ip'),
+                             ('source_changed', '被修改'), ('bad_pkg', 'PKG')):
+            with self.subTest(code=code):
+                usb = FakeUsbnet({
+                    ('POST', '/mgmt/pkg/install'): {'ok': True},
+                    ('GET', '/fs/job'): [{'kind': 'pkg', 'state': 'failed', 'error': code, 'detail': ''}],
+                })
+                url = 'http://192.0.2.1:8090/p/abcdefghijklmnopqrstuvwx.pkg'
+                result = GameServices(usb, poll_interval=0).package_install('192.0.2.5', {'url': url})
+                self.assertEqual(result['state'], 'failed')
+                self.assertIn(needle, result['error'])
 
     def test_package_install_refuses_odd_urls(self):
-        services = GameServices(FakeEngine([]), poll_interval=0)
+        services = GameServices(FakeUsbnet(), poll_interval=0)
         for source in ({'url': 'file:///etc/passwd'}, {'url': 'http://evil.example/x.pkg'},
-                       {'url': 'http://1.2.3.4:1/a b'}, {'url': 'x', 'host_file': '/a.pkg'}):
+                       {'url': 'http://1.2.3.4:1/a b'}, {'url': 'x', 'host_file': '/a.pkg'}, '/tmp/game.pkg'):
             with self.subTest(source=source), self.assertRaises(GameServiceError):
                 services.package_install('192.0.2.5', source)
 
-    def test_package_install_timeout_and_cancel_stop_the_engine_job(self):
-        engine = FakeEngine([
-            ('POST', '/api/pkg/install', {'job': 'j'}),
-            ('GET', '/api/pkg/install/status?job=j', {'job': 'j', 'phase': 'install'}),
-            ('POST', '/api/pkg/install/stop', {'ok': True}),
-        ])
-        result = GameServices(engine, poll_interval=0).package_install('192.0.2.5', '/tmp/game.pkg', timeout=0.0)
+    def test_package_install_timeout_and_cancel_post_cancel(self):
+        usb = FakeUsbnet({
+            ('POST', '/mgmt/pkg/install'): {'ok': True},
+            ('GET', '/fs/job'): [{'kind': 'pkg', 'state': 'running', 'done': 0, 'total': 1}],
+            ('POST', '/fs/cancel'): {'ok': True},
+        })
+        url = 'http://192.0.2.1:8090/p/abcdefghijklmnopqrstuvwx.pkg'
+        result = GameServices(usb, poll_interval=0).package_install('192.0.2.5', {'url': url}, timeout=0.0)
         self.assertEqual((result['state'], result['error_code']), ('failed', 'timeout'))
-        self.assertEqual(engine.calls[-1][2], {'job': 'j'})
+        self.assertIn(('POST', '/fs/cancel', None, None), usb.calls)
+
+        usb = FakeUsbnet({
+            ('POST', '/mgmt/pkg/install'): {'ok': True},
+            ('GET', '/fs/job'): [{'kind': 'pkg', 'state': 'canceled', 'error': ''}],
+            ('POST', '/fs/cancel'): {'ok': True},
+        })
         cancel = threading.Event()
         cancel.set()
-        engine = FakeEngine([
-            ('POST', '/api/pkg/install', {'job': 'j'}),
-            ('POST', '/api/pkg/install/stop', {'ok': True}),
-        ])
-        result = GameServices(engine, poll_interval=0).package_install('192.0.2.5', '/tmp/game.pkg', cancel=cancel)
+        result = GameServices(usb, poll_interval=0).package_install('192.0.2.5', {'url': url}, cancel=cancel)
         self.assertEqual(result['state'], 'canceled')
-
-    def test_package_install_busy_reason_during_status_is_a_conflict(self):
-        engine = FakeEngine([
-            ('POST', '/api/pkg/install', {'job': 'j'}),
-            ('GET', '/api/pkg/install/status?job=j', {'job': 'j', 'phase': 'failed', 'reason': 'busy'}),
-        ])
-        result = GameServices(engine, poll_interval=0).package_install('192.0.2.5', '/tmp/game.pkg')
-        self.assertEqual(result['state'], 'conflict')
+        self.assertIn(('POST', '/fs/cancel', None, None), usb.calls)
 
     def test_install_timeout_scales_with_size_with_a_ten_minute_floor(self):
         self.assertEqual(install_timeout(0), 600)
@@ -221,14 +339,6 @@ class GameServicesTests(unittest.TestCase):
         ])
         self.assertTrue(any('传输' in warning and '加载' in warning for warning in result['warnings']))
 
-    def test_engine_cheat_import_rejects_shn_and_mc4_direct_import(self):
-        engine = FakeEngine([])
-        services = GameServices(engine)
-        for path in ('/tmp/CUSA12345_01.00.shn', '/tmp/CUSA12345_01.00.mc4'):
-            with self.subTest(path=path), self.assertRaisesRegex(GameServiceError, 'JSON/XML'):
-                services.cheat_import('192.0.2.5', path)
-        self.assertEqual(engine.calls, [])
-
 
 class FakeFiles:
     def __init__(self, fail=None):
@@ -243,21 +353,6 @@ class FakeFiles:
         if name == self.fail:
             raise OSError('disk full')
         self.uploads[f'{directory}/{name}'] = b''.join(chunks)
-
-
-class FakeEngine:
-    def __init__(self, responses):
-        self.responses = list(responses)
-        self.calls = []
-
-    def request(self, method, path, body=None, timeout=20):
-        self.calls.append((method, path, body))
-        if not self.responses:
-            raise AssertionError('unexpected engine call')
-        expected_method, expected_path, response = self.responses.pop(0)
-        if (method, path) != (expected_method, expected_path):
-            raise AssertionError(f'expected {(expected_method, expected_path)}, got {(method, path)}')
-        return response
 
 
 if __name__ == '__main__':

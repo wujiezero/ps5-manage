@@ -783,6 +783,7 @@ def cheat_zip(entries):
 
 class FakePkgHost:
     enabled = True
+    public_ip = '192.0.2.1'
 
     def __init__(self):
         self.published, self.revoked = [], []
@@ -805,7 +806,7 @@ class FakeInstaller:
         self.result, self.statuses, self.wait_for_cancel = result, statuses, wait_for_cancel
         self.calls = []
 
-    def package_install(self, host, source, timeout=None, progress=None, cancel=None):
+    def package_install(self, host, source, timeout=None, progress=None, cancel=None, name=None):
         self.calls.append((host, source, timeout))
         for status in self.statuses:
             progress(status)
@@ -842,7 +843,7 @@ class PackageJobTests(unittest.TestCase):
         job = wait(manager, manager.start_package(self.ident, '/games/CUSA12345.pkg')['id'])
         self.assertEqual((job['kind'], job['state'], job['phase'], job['percent']), ('package', 'done', 'done', 100))
         self.assertEqual(job['bytes_done'], 4096)
-        self.assertEqual(job['engine_job'], 'e1')
+        self.assertNotIn('engine_job', job)
         self.assertEqual(self.pkg.published[0][2:], ('/games/CUSA12345.pkg', 4096, {'192.0.2.5'}))
         self.assertEqual(self.pkg.revoked, ['tok'])
         host, source, timeout = installer.calls[0]
@@ -857,12 +858,12 @@ class PackageJobTests(unittest.TestCase):
         self.assertEqual(job['verdict'], 'may_not_launch')
         self.assertIn('无法启动', job['warning'])
 
-    def test_busy_engine_fails_retryably(self):
+    def test_busy_usbnet_fails_retryably(self):
         installer = FakeInstaller({'state': 'conflict', 'error_code': 'busy'})
         manager = self.manager(installer)
         job = wait(manager, manager.start_package(self.ident, '/games/CUSA12345.pkg')['id'])
         self.assertEqual((job['state'], job['error_code']), ('failed', 'busy'))
-        self.assertIn('正忙', job['error'])
+        self.assertIn('另一个任务', job['error'])
         self.assertEqual(self.pkg.revoked, ['tok'])
         installer.result = {'state': 'done', 'verdict': 'installed'}
         again = wait(manager, manager.retry(job['id'])['id'])
@@ -892,7 +893,7 @@ class PackageJobTests(unittest.TestCase):
                 manager.start_package(self.ident, path)
         with self.assertRaises(NasError):
             manager.start_package(self.ident, '/games/missing.pkg')
-        with self.assertRaisesRegex(ValueError, 'ps5upload'):
+        with self.assertRaisesRegex(ValueError, 'tom-ps5-usbnet'):
             TransferManager(self.store, self.ps5).start_package(self.ident, '/games/CUSA12345.pkg')
 
     def test_cheat_import_writes_eta_hen_layout_and_ignores_traversal(self):

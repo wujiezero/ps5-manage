@@ -232,25 +232,28 @@ class DdpTests(unittest.TestCase):
 
 
 class PowerTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        from nas import SecretBox
+        from power import PairingStore
+        self.store = PairingStore(Path(self.tmp.name) / 'rp-pairings.json',
+                                  SecretBox(Path(self.tmp.name) / 'nas.key'))
+
     def test_paired_hosts_and_friendly_errors(self):
-        from power import PowerManager, friendly
-
-        class Engine:
-            def version(self):
-                return {'version': '12.4.2'}
-
-            def request(self, method, path, body=None, timeout=None):
-                return {'consoles': [{'addr': '192.0.2.5:9120', 'has_wake_credential': True},
-                                     {'addr': '192.0.2.6', 'has_wake_credential': False}],
-                        'paired_hosts_not_listed': ['192.0.2.7']}
-        manager = PowerManager(Engine())
-        self.assertEqual(manager.paired_hosts(), {'192.0.2.5', '192.0.2.7'})
+        from power import friendly
+        self.store.put('192.0.2.5', 'ab' * 16, 'cd' * 16)
+        self.assertEqual(self.store.hosts(), {'192.0.2.5'})
         self.assertIn('遥控游玩', friendly('rp_off: Remote Play is disabled'))
         self.assertEqual(friendly(''), '操作失败')
 
     def test_pair_validates_pin(self):
+        import power as power_module
+        power_module.ddp_search = lambda ips, timeout=1.5: {
+            str(ip): {'state': 'on', 'code': 200, 'name': '', 'firmware': ''} for ip in ips}
         from power import PowerManager
-        manager = PowerManager(object())
+        manager = PowerManager(object(), self.store, validate_ip=lambda ip: str(ip))
         with self.assertRaises(ValueError):
             manager.pair('192.0.2.5', pin='1234', account_id='x')
         with self.assertRaises(ValueError):

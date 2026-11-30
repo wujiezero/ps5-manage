@@ -20,7 +20,7 @@
 
 | 模块 | 能力 |
 | --- | --- |
-| 用户手册宿主 | 自签 HTTPS 站点，DNS 劫持 `manuals.playstation.net` / `ena.net.playstation.net` / `www.msftconnecttest.com` |
+| 用户手册宿主 | 自签 HTTPS 站点，DNS 劫持 `manuals.playstation.net` / `ena.net.playstation.net` / `www.msftconnecttest.com`；设置页可检查上游 ps5-webkit-autoloader 最新版并更新本机的 `host.py`，校验、备份，启动失败自动回滚 |
 | 访问策略 | 域名白名单 + IPv4/CIDR 白名单 + 上游 DNS；默认拒绝，保存即生效，可回退上一版；网关网卡自动探测，也可在配置里指定 |
 | 网络活动 | 记录网关连接、DNS 查询与本机服务事件；按结果与来源筛选、命名、分类、多选一键放行；历史记录保存 30 天，可查询、导出 CSV，按天统计并对拦截最多的目标一键放行 |
 | 插件仓库 | 只读 HTTP 仓库；管理页可上传、替换、编辑、删除，一键复制 Payload Manager 源地址；对照 Payload Manager 官方源检查新版本，一键（或全部）下载到仓库，旧版本自动保留，可随时回退 |
@@ -28,9 +28,10 @@
 | PS5 文件 | 优先使用 tom-ps5-usbnet 的 `/fs/*`，不可用时自动改走 PS5 上的 FTP（如 zftpd）；浏览卷与容量、上传、下载、整目录打包、新建、重命名、复制/移动、删除 |
 | NAS 存储 | 添加 SMB / WebDAV / FTP 的 NAS，浏览后把文件或文件夹直接传到 PS5 指定目录；服务器流式中转，可排队、取消、跳过或覆盖同名文件；网络中断自动重试并尽量断点续传，服务重启后任务列表保留、可一键重试；账号加密保存；勾选「允许写入」后可把 PS5 上的文件夹备份到 NAS（镜像或按时间快照） |
 | 解压安装 | NAS 上的 `.rar` / `.partNN.rar` 游戏包一键解压装到 PS5：开始前扫描全部分卷包头（缺卷、加密、空间、字典大小），边解压边写进 PS5、不占本机磁盘，先解到隐藏目录、核对后才改名到位；可合并补丁 / DLC 到已有游戏；固实包与 4 GB 字典的包走 unrar 引擎（需 FUSE 与足够内存） |
-| PKG 与金手指 | NAS 上的 `.pkg` 一键交给 PS5Upload 引擎安装，PS5 经本机直接读取 NAS，不落盘；金手指 ZIP 一键写入 etaHEN 目录，解压安装时可顺带导入 |
+| PKG 与金手指 | NAS 上的 `.pkg` 一键交给 PS5 上的 tom-ps5-usbnet 安装，它经本机直接读取 NAS，不落盘；金手指 ZIP 一键写入 etaHEN 目录，解压安装时可顺带导入 |
 | 游戏库 | 按 ShadowMount+ 配置的扫描路径汇总游戏（文件夹和 .ffpfsc 等镜像）以及 PKG 安装的游戏：封面、名称、编号与所在路径，按需计算大小；在扫描路径之间一键迁移（如内置存储 ↔ M.2 / USB 硬盘，主机上直接复制、核对后再删原来的、在新位置重新注册图标）；一键卸载（移除主屏幕图标、删除游戏文件夹、清理金手指，可选删除存档）；重新注册图标 |
 | 传输任务 | 上传、复制/移动、NAS 传输、游戏迁移与卸载统一显示进度条、百分比、已传/剩余大小、实时速度、已用时间与预计剩余 |
+| 概览硬件 | 处理器频率/温度/功耗/负载、内存、存储与当前游戏；tom-ps5-usbnet 0.4.1 原生读取 CPU 核心频率、逻辑核心、内存与 Swap（旧 payload 才用可选的 ps5upload 引擎兜底）；右上角可选 5–60 秒自动刷新频率，默认 10 秒，PS5 待机时暂停 |
 | 运维 | 配置备份与恢复（可选含插件文件；含 NAS 密钥时用口令加密）；一键自检 DNS、证书、仓库、网关、上游与 PS5 网络指向并给出修复建议；任务完成、更新结果与网关错误推送到 Bark / ntfy / Telegram / Webhook |
 
 管理界面以中文为主，提供明暗主题和响应式布局：桌面按功能分组的侧边栏、平板图标栏，手机底部可直接进入
@@ -71,7 +72,6 @@
 只有上面这套环境实际跑过。**Ubuntu、Debian 13、其他发行版、虚拟机、特权容器、ARM 主机都没有测试过**：
 程序是纯 Python 标准库 + Debian 软件包，理论上 Ubuntu 22.04 及以上也能装（软件包名基本相同，`libunrar5` 在 Ubuntu 的
 multiverse，`python3-libarchive-c` 在 universe），但请先用 `--dry-run` 看清每一步，装完跑 `doctor` 自查。
-唤醒 / 待机用到的 PS5Upload 引擎只有 x86_64 版本。
 
 ### 硬件与容器配置
 
@@ -94,11 +94,11 @@ multiverse，`python3-libarchive-c` 在 universe），但请先用 `--dry-run` �
 - 可选：SMB 类型的 NAS 需要 `python3-smbc`（WebDAV / FTP 不需要）。
 - 可选：从 NAS 解压安装 `.rar` / `.partNN.rar` 游戏包，用 `--with-extract` 安装 `python3-libarchive-c`、`libunrar5`、
   `rclone`、`fuse3`。`libunrar5` 在 Debian 的 **non-free** 组件里，软件源要先加上 non-free。
-- 可选：唤醒 / 待机，用 `--with-power-engine` 安装 PS5Upload 引擎，PS5 端运行 ps5upload 插件。
+- 可选：唤醒 / 待机由本服务自己完成（遥控游玩协议），PS5 端运行 tom-ps5-usbnet 0.4.0+ 可免输 PIN 配对。
 
 必需软件包缺失时，`bootstrap.sh` / `install.sh` 会自动安装（apt；dnf、yum、apk、pacman、zypper 尽力而为），
 包括 `git`、`python3`、CA 证书，以及上面的必需项和 `python3-smbc`；每条安装命令都会打印出来。
-不想自动安装就加 `--no-deps`，此时只报告缺什么。解压引擎与电源引擎仍需显式加参数。
+不想自动安装就加 `--no-deps`，此时只报告缺什么。解压引擎仍需显式加参数。
 
 ### PS5 端
 
@@ -125,7 +125,6 @@ sudo ./install.sh --dry-run           # 只打印将要做的每一步，不改�
 sudo ./install.sh --host-ip 192.168.1.10 --subnet 192.168.1.0/24
 sudo ./install.sh --no-firewall       # 只用 DNS + 管理页，不做网关策略
 sudo ./install.sh upgrade             # 升级程序，保留配置、密码、密钥与数据
-sudo ./install.sh --with-power-engine # 同时安装唤醒/待机所需的 PS5Upload 引擎（可选）
 sudo ./install.sh --with-extract      # 同时安装游戏压缩包解压引擎（可选，见「要求」）
 sudo ./install.sh doctor              # 体检：目录、配置、端口、服务状态
 sudo ./install.sh reset-password      # 重设管理密码（旧会话立即失效）
@@ -155,17 +154,18 @@ PS5、NAS 与本机仓库始终直连。当前生效情况在「设置 → 服�
 ## 唤醒与待机（可选）
 
 PS5 的待机即休息模式（黄灯）：插件留在内存里，唤醒后不必重新越狱。本服务用 DDP 判断状态
-（不需要任何组件），唤醒与待机则交给 [PS5Upload](https://github.com/phantomptr/ps5upload) 引擎完成：
+（不需要任何组件），唤醒与待机由本服务自己用遥控游玩（Remote Play）协议完成：
 
-1. 安装引擎：`sudo ./install.sh --with-power-engine`（从固定版本下载并校验 SHA-256，装为
-   `ps5upload-engine` 服务，只监听本机 19113，外部连接由 nft 表 `inet ps5upload_guard` 拦截）。
-2. PS5 上开启「设置 › 系统 › 遥控游玩 › 启用遥控游玩」，在管理页插件库安装并运行 ps5upload 插件。
-3. 主机卡片点「配对唤醒」：主机开机、插件在跑时无需 PIN；否则用「链接装置」的 8 位 PIN 加 PSN 账号 ID。
-4. 之后主机待机时卡片显示「唤醒」：唤醒后自动建立遥控游玩会话并登录用户（只发 DDP 唤醒的主机
-   5 分钟后会因 `RemotePlayConnectTimeout` 退回待机）；开机时显示「进入待机」。
+1. PS5 上开启「设置 › 系统 › 遥控游玩 › 启用遥控游玩」。
+2. 主机卡片点「配对唤醒」：PS5 上运行 tom-ps5-usbnet 0.4.0+ 时无需 PIN（插件在主机屏幕生成、
+   本服务自动完成注册）；否则用「链接装置」的 8 位 PIN 加 PSN 账号 ID 手动配对。
+3. 之后主机待机时卡片显示「唤醒」：唤醒后自动建立遥控游玩会话并登录用户（只发 DDP 唤醒的主机
+   5 分钟后会因 `RemotePlayConnectTimeout` 退回待机）；开机时显示「进入待机」
+   （优先走 tom-ps5-usbnet，未运行时退回遥控游玩会话）。
 
-配对密钥由引擎加密保存在它自己的数据目录（`/var/lib/private/ps5upload-engine`），本服务和页面都不保存、
-不转发。主机恢复/重置、增删用户、IP 变化后需要重新配对。PS5 不响应 WoL 魔术包，请勿尝试。
+配对密钥用与 NAS 账号同一把密钥加密保存在本服务数据目录（`rp-pairings.json`），页面不保存、不转发，
+也不随备份导出。主机恢复/重置、增删用户、IP 变化后需要重新配对；从旧版本升级后同样需要重新配对一次。
+PS5 不响应 WoL 魔术包，请勿尝试。
 
 ## 管理页面
 
@@ -204,7 +204,6 @@ PS5 的待机即休息模式（黄灯）：插件留在内存里，唤醒后不�
 | `[activity]` | `retention_days` | 网络活动历史保留天数（`<data>/activity.db`），默认 30，范围 1–365 |
 | `[paths]` | `data` `repo` `static` `certs` `credentials` `rulesets` `titles` | 全部可改（`titles` 为游戏名称库） |
 | `[paths]` | `secret_key` | NAS 账号加密密钥，默认与配置文件同目录的 `nas.key` |
-| `[ps5]` | `engine_url` | 唤醒/待机所用 PS5Upload 引擎地址，默认 `http://127.0.0.1:19113` |
 
 修改后 `systemctl restart ps5-manage` 生效。
 
@@ -220,15 +219,16 @@ PS5 的待机即休息模式（黄灯）：插件留在内存里，唤醒后不�
   `python3 scripts/fetch_payloads.py --repo-dir /srv/ps5-manage --base-url http://<本机>:8080/payloads/`
   （清单若使用相对地址，可加 `--download-base <镜像前缀>`）。
 - 用户手册宿主：上游 [itsPLK/ps5-webkit-autoloader](https://github.com/itsPLK/ps5-webkit-autoloader)
-  v0.8.1（**GPL-3.0**）的 `host.py`，安装时按 `components.json` 下载并校验 SHA-256；
-  也可用 `--no-manuals-host` 跳过。
+  v0.8.4（**GPL-3.0**）的 `host.py`，安装时按 `components.json` 下载并校验 SHA-256；也可用
+  `--no-manuals-host` 跳过。装好后可在「设置 → WebKit 加载器」检查上游正式发布并更新，安装器不会
+  把网页更新过的更新版本降回清单版本。
 - 域名分类规则集：由 [v2fly/domain-list-community](https://github.com/v2fly/domain-list-community)（MIT）
   编译而来，构建脚本见 `scripts/build_rulesets.py`。
 - 游戏名称库 `titledb/titles.json`：由 [andshrew/PlayStation-Titles](https://github.com/andshrew/PlayStation-Titles)（MIT）
   编译而来，文件页与 NAS 列表据此把 `CUSA…`/`PPSA…` 显示为游戏名；构建脚本 `scripts/build_titles.py`，
   数据来源与更新方法见 [`docs/file-manager.md`](docs/file-manager.md#游戏名称标题-id--游戏名)。
-- 唤醒 / 待机（可选）：[PS5Upload](https://github.com/phantomptr/ps5upload) 引擎 v12.6.14（**GPL-3.0**），
-  作为独立进程运行、由本服务通过本机 HTTP 调用；安装器按 `components.json` 下载并校验 SHA-256，不随仓库分发。
+- 唤醒 / 待机 / 配对的遥控游玩协议：移植自 [playactor](https://github.com/dhleong/playactor)（ISC），
+  随源码分发、声明见 `LICENSES/playactor-ISC.txt`。
 - 自动加载格式与 [itsPLK/ps5-payload-manager](https://github.com/itsPLK/ps5-payload-manager) 的
   `AUTOLOAD_LIST`（`local/<槽位>`、`!<毫秒>`）保持一致。
 
@@ -266,8 +266,8 @@ dig @<本机> manuals.playstation.net  # 应返回本机地址
 - **网络活动为空**：只改 DNS 不会产生连接记录，必须同时把网关指向本机。
 - **PS5 主机页扫不到**：确认 PS5 已越狱且运行了 `pldmgr.elf` 或 `elfldr`，并在同一网段；
   开启遥控游玩后，待机中的主机也能被 DDP 发现。
-- **唤醒后几分钟又睡回去**：说明只做了 DDP 唤醒、没有登录；确认已配对且 `ps5upload-engine` 服务在运行。
-- **无法进入待机**：需要 PS5 上运行 ps5upload 插件（端口 9120）。
+- **唤醒后几分钟又睡回去**：说明只做了 DDP 唤醒、没有登录；确认已配对且遥控游玩会话能建立（主机卡片有错误详情）。
+- **无法进入待机**：需要 PS5 上运行 tom-ps5-usbnet 0.4.0+，或先配对遥控游玩。
 - **文件页无法连接**：确认 PS5 上运行着 FTP 插件（默认端口 2120）；使用 tom-ps5-usbnet 时，
   它的日志在 PS5 的 `/data/tom-ps5-usbnet/log.txt`，`no Ethernet link` 表示 USB 网卡没接网线。
 - **容量显示“未知”**：FTP 协议不提供容量，需要 PS5 上同时运行 web-file-mgr（8888）。
@@ -294,4 +294,4 @@ sudo ./install.sh --dry-run --prefix /tmp/x    # 安装器演练
 
 ## 许可
 
-自有代码 [MIT](LICENSE)。上游组件遵循各自许可（用户手册宿主 GPL-3.0、规则集 MIT、游戏名称库 MIT、各插件见其项目）。
+自有代码 [MIT](LICENSE)；遥控游玩（Remote Play）协议部分移植自 [playactor](https://github.com/dhleong/playactor)（ISC，见 `LICENSES/playactor-ISC.txt`）。上游组件遵循各自许可（用户手册宿主 GPL-3.0、规则集 MIT、游戏名称库 MIT、各插件见其项目）。

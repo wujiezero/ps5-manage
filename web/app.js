@@ -72,6 +72,9 @@ function bindEvents() {
   $('update-apply').addEventListener('click', applyUpdate);
   $('update-retry').addEventListener('click', retryUpdateConnection);
   $('update-reload').addEventListener('click', () => location.reload());
+  $('host-update-check').addEventListener('click', checkHostUpdate);
+  $('host-update-apply').addEventListener('click', applyHostUpdate);
+  $('host-update-retry').addEventListener('click', retryHostUpdateConnection);
   $('password-form').addEventListener('submit', submitPassword);
   for (const [field, error] of [['current-password', 'current-password-error'], ['new-password', 'new-password-error'], ['confirm-password', 'confirm-password-error']]) {
     $(field).addEventListener('input', () => {
@@ -334,11 +337,16 @@ function bindPolishEvents() {
     ps5RestoreFocus();
   });
   $('repo-ps5-hint-go').addEventListener('click', (event) => goPs5Updates(event.currentTarget.dataset.ip));
+  if ($('overview-refresh-rate')) {
+    readOverviewRefreshRate();
+    $('overview-refresh-rate').addEventListener('change', () => setOverviewRefreshRate($('overview-refresh-rate').value));
+  }
   if ($('overview-host-select')) {
     $('overview-host-select').addEventListener('change', () => {
       overviewSelectedHost = $('overview-host-select').value;
       refreshOverviewTelemetry({ force: true, quiet: true });
       refreshOverviewServices({ force: true, quiet: true });
+      startOverviewAutoRefresh();
     });
   }
   if ($('overview-telemetry-refresh')) $('overview-telemetry-refresh').addEventListener('click', () => refreshOverviewTelemetry({ force: true, quiet: false }));

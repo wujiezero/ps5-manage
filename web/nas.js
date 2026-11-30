@@ -429,7 +429,7 @@ function packageTask(job) {
     line = PACKAGE_STEPS.map(([key, label], at) => (at === index ? `【${label}】` : label)).join(' → ');
   }
   if (done) line = job.warning || `已安装到 PS5 ${job.host || ''}`.trim();
-  if (job.state === 'failed' && job.error_code === 'busy') line = 'ps5upload 引擎正忙，等另一个安装结束后点「重试」';
+  if (job.state === 'failed' && job.error_code === 'busy') line = 'PS5 上的 tom-ps5-usbnet 正忙，等另一个任务结束后点「重试」';
   return {
     key: `nas:${job.id}`, kind: 'package', name: job.name, state: job.state,
     sub: `${job.source} → PS5 ${job.host || ''}`.trim(),
@@ -470,7 +470,7 @@ async function installNasPackage(entry) {
   const item = nasActive();
   const host = files.info && files.info.host;
   if (!authenticated || !item || !host) return;
-  if (!window.confirm(`把 ${entry.name}（${formatBytes(entry.size)}）安装到 PS5 ${host}？\n\n由 ps5upload 引擎安装，主机直接从 NAS 读取 PKG，不占服务器磁盘。需要 PS5 上正在运行 ps5upload 插件；安装期间请保持 PS5 开机。`)) return;
+  if (!window.confirm(`把 ${entry.name}（${formatBytes(entry.size)}）安装到 PS5 ${host}？\n\n由主机的 tom-ps5-usbnet 安装，它直接从本服务器读取 NAS 上的 PKG，不在服务器磁盘落盘。需要 PS5 上正在运行 tom-ps5-usbnet 0.4.0+；安装期间请保持 PS5 开机。`)) return;
   nas.busy = true;
   renderNasPane();
   try {

@@ -6,8 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
-from power import PowerError  # noqa: E402
 from telemetry import ConsoleTelemetry  # noqa: E402
+from usbnet import UsbnetError  # noqa: E402
 
 PNG_1X1 = (
     b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01'
@@ -16,18 +16,22 @@ PNG_1X1 = (
 )
 
 
-class FakeEngine:
+class FakeUsbnet:
     def __init__(self, responses=None, fail=False):
         self.responses = responses or {}
         self.fail = fail
         self.calls = []
 
-    def request(self, method, path, body=None, timeout=5):
+    def require(self, ip, feature):
+        if self.fail:
+            raise UsbnetError('unreachable', code='unreachable')
+        return {'features': [feature]}
+
+    def request(self, ip, method, path, query=None, form=None, timeout=None, raw=False, limit=1 << 20):
         self.calls.append((method, path))
         if self.fail:
-            raise PowerError('engine offline')
-        route = path.split('?', 1)[0]
-        return self.responses.get(route, {})
+            raise UsbnetError('unreachable', code='unreachable')
+        return self.responses.get(path, {})
 
 
 class TelemetryTests(unittest.TestCase):
@@ -38,9 +42,9 @@ class TelemetryTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_aggregates_engine_telemetry_titles_and_caches_cover(self):
-        engine = FakeEngine({
-            '/api/ps5/hw/info': {
+    def test_aggregates_usbnet_telemetry_titles_and_caches_cover(self):
+        usbnet = FakeUsbnet({
+            '/mgmt/hw': {
                 'cpu': {'freq_mhz': 3200, 'logical_cores': 16, 'temp_c': 78.0,
                         'soc_temp_c': 77.0, 'power_w': 214.2, 'load_pct': 16, 'fan_pct': 23},
                 'memory': {'used_mb': 10752, 'total_gb': 16.0, 'direct_memory_gb': 12.3,
@@ -48,7 +52,7 @@ class TelemetryTests(unittest.TestCase):
                 'game': {'title_id': 'PPSA26344', 'developer': 'Sucker Punch Productions',
                          'genre': '动作冒险 / 开放世界', 'fps': 40, 'description': '北海道动作冒险续作'},
             },
-            '/api/ps5/volumes': {
+            '/fs/volumes': {
                 'volumes': [
                     {'path': '/data', 'used_bytes': 117 << 30, 'total_bytes': 628 << 30},
                     {'path': '/mnt/ext0', 'used_bytes': 915 << 30, 'total_bytes': 954 << 30},
@@ -61,9 +65,9 @@ class TelemetryTests(unittest.TestCase):
             volumes=lambda: {'volumes': []},
         )
         titles = SimpleNamespace(entry=lambda tid: {'zh': '羊蹄山之魂', 'en': 'Ghost of Yōtei', 'name': '羊蹄山之魂'} if tid == 'PPSA26344' else None)
-        tel = ConsoleTelemetry(engine, files=files, titles=titles, data_dir=self.root, cache_ttl=0)
+        tel = ConsoleTelemetry(usbnet, files=files, titles=titles, data_dir=self.root, cache_ttl=0)
         res = tel.collect('192.0.2.10')
-        self.assertTrue(res['engine_available'])
+        self.assertTrue(res['usbnet_available'])
         self.assertTrue(res['has_hw'])
         self.assertEqual(res['cpu']['freq_ghz'], 3.2)
         self.assertEqual(res['cpu']['cores'], 16)
@@ -84,17 +88,33 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual((data, ctype), (PNG_1X1, 'image/png'))
         self.assertTrue(etag)
 
-    def test_falls_back_to_file_proxy_and_ddp_when_engine_unavailable(self):
-        engine = FakeEngine(fail=True)
+
+    def test_native_checked_flags_are_kept_for_the_optional_engine_fallback(self):
+        usbnet = FakeUsbnet({'/mgmt/hw': {
+            'cpu': {'freq_mhz': 3200, 'cores': 16, 'load_checked': True},
+            'memory': {'total_bytes': 16 << 30, 'used_bytes': 5 << 30,
+                       'swap_bytes': 1, 'wired_bytes': 2, 'source': 'page_table',
+                       'checked': True},
+        }, '/fs/volumes': {'volumes': []}})
+        tel = ConsoleTelemetry(usbnet, data_dir=self.root, cache_ttl=0)
+        res = tel.collect('192.0.2.10')
+        self.assertTrue(res['cpu']['load_checked'])
+        self.assertTrue(res['memory']['checked'])
+        self.assertEqual(res['memory']['source'], 'page_table')
+        self.assertEqual(res['cpu']['freq_ghz'], 3.2)
+        self.assertEqual(res['memory']['used_pct'], 31.2)
+
+    def test_falls_back_to_file_proxy_and_ddp_when_usbnet_unavailable(self):
+        usbnet = FakeUsbnet(fail=True)
         files = SimpleNamespace(
             host='192.0.2.10',
             volumes=lambda: {'volumes': [{'path': '/mnt/usb0', 'free_bytes': 50 << 30, 'total_bytes': 64 << 30}]},
         )
-        tel = ConsoleTelemetry(engine, files=files, data_dir=self.root, cache_ttl=0)
+        tel = ConsoleTelemetry(usbnet, files=files, data_dir=self.root, cache_ttl=0)
         res = tel.collect('192.0.2.10', power_info={'state': 'on', 'name': 'LivingRoom',
                                                     'firmware': '9.60', 'running_app': 'ASTRO BOT',
                                                     'running_app_id': 'PPSA12345'})
-        self.assertFalse(res['engine_available'])
+        self.assertFalse(res['usbnet_available'])
         self.assertFalse(res['has_hw'])
         self.assertEqual(res['volumes'][0]['label'], '外置 USB 存储')
         self.assertTrue(res['game']['running'])

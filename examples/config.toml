@@ -29,7 +29,6 @@ space_port = 8888      # free/total for the FTP mode, read from web-file-mgr; 0 
 pkg_port = 8090        # PKG install: serves the NAS file to the console while a job runs; 0 disables
 game_dirs = ["games", "homebrew", "etaHEN/games"]  # game library: extra folders per volume, only without a ShadowMount+ config
 # backup_roots = ["/user/av_contents"]  # extra READ-ONLY folders offered as backup sources; empty by default (paths not yet confirmed on a console)
-engine_url = "http://127.0.0.1:19113"  # PS5Upload engine for wake / standby (optional)
 control = true         # enable the PS5 host page
 file_manager = true    # enable the PS5 file page
 

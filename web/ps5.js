@@ -82,7 +82,6 @@ function normalizePs5Host(entry) {
     firmware: str(powerRaw.firmware),
     app: str(powerRaw.running_app),
     paired: powerRaw.paired === true,
-    engine: powerRaw.engine === true,
     job: powerRaw.job && typeof powerRaw.job === 'object' ? {
       state: str(powerRaw.job.state), message: str(powerRaw.job.message), error: str(powerRaw.job.error)
     } : null
@@ -433,11 +432,10 @@ function syncPs5HostButton(button, host) {
     if (action === 'power') {
       if (label) label.textContent = waking ? '唤醒中…' : asleep ? '唤醒' : '进入待机';
       button.hidden = !(asleep || host.power.state === 'on');
-      disabled = !authenticated || ps5Busy || waking || !host.power.engine || (asleep && !host.power.paired);
-      reason = !host.power.engine ? '未部署电源控制引擎（ps5upload-engine）'
-        : asleep && !host.power.paired ? '需要先配对遥控游玩才能唤醒' : waking ? '正在唤醒' : '';
+      disabled = !authenticated || ps5Busy || waking || (asleep && !host.power.paired);
+      reason = asleep && !host.power.paired ? '需要先配对遥控游玩才能唤醒' : waking ? '正在唤醒' : '';
     } else {
-      button.hidden = host.power.paired || !host.power.engine;
+      button.hidden = host.power.paired;
       if (label) label.textContent = '配对唤醒';
       disabled = !authenticated || ps5Busy || host.power.state !== 'on';
       reason = host.power.state !== 'on' ? '配对需要主机处于开机状态' : '';

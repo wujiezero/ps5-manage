@@ -126,8 +126,8 @@ function renderLibrary() {
   $('library-scan-note').textContent = library.loaded ? libraryScanNote() : '';
   $('library-scan-note').hidden = !$('library-scan-note').textContent;
   $('library-apps-note').textContent = library.apps.available
-    ? 'PKG 安装的游戏来自 ps5upload 引擎读取的主机应用列表；系统应用不显示。'
-    : `通过 PKG 安装的游戏由 ps5upload 引擎列出${library.apps.error ? `（现在不可用：${library.apps.error}）` : ''}；引擎不可用时这里只显示扫描路径里的游戏。`;
+    ? 'PKG 安装的游戏来自主机 tom-ps5-usbnet 读取的应用列表；系统应用不显示。'
+    : `通过 PKG 安装的游戏由主机 tom-ps5-usbnet 列出${library.apps.error ? `（现在不可用：${library.apps.error}）` : ''}；不可用时这里只显示扫描路径里的游戏。`;
   $('library-migrate').disabled = !authenticated || library.scanPaths.length < 2;
   $('library-uninstall').disabled = !authenticated || (!library.games.length && !packages);
   $('library-warnings').textContent = library.errors.length ? `部分路径读取失败：${library.errors.join('；')}` : '';
@@ -222,7 +222,7 @@ function volumeKind(path, label) {
   return name && !name.includes(kind) ? `${name}（${root}）` : `${kind}（${root}）`;
 }
 
-// PKG installs as library cards: from the engine, not on any whitelisted volume.
+// PKG installs as library cards: from the console usbnet, not on any whitelisted volume.
 function libraryPackages() {
   return library.apps.titles.filter((app) => app.origin === 'pkg' && !app.system).map((app) => ({
     pkg: true, title: app.title, name: app.name || app.title, folder: '', path: '', volume: '', volumeLabel: 'PKG 安装',
@@ -443,7 +443,7 @@ function renderUninstallDialog() {
   if (!games.length) $('uninstall-games').append(makeElement('p', 'empty-state', '没有找到游戏。'));
   const apps = library.apps;
   $('uninstall-engine').textContent = apps.loading || !apps.loaded ? '正在读取主机上已安装的游戏…'
-    : apps.available ? '' : `ps5upload 引擎不可用（${apps.error || '未知原因'}）：只会删除游戏文件和金手指，主屏幕图标和存档需要引擎才能处理。`;
+    : apps.available ? '' : `主机 tom-ps5-usbnet 不可用（${apps.error || '未知原因'}）：只会删除游戏文件和金手指，主屏幕图标和存档需要它才能处理。`;
   $('uninstall-engine').hidden = !$('uninstall-engine').textContent;
   syncAllBox('uninstall-games', 'uninstall-all');
   updateUninstallSummary();

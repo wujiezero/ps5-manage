@@ -6,7 +6,7 @@ key included the whole archive is sealed with a passphrase (scrypt +
 AES-256-GCM); the passphrase is never stored.
 
 Left out on purpose: admin password, sessions, TLS certificates, activity
-history and the PS5Upload pairing key.
+history and the Remote Play pairing key.
 
 Restore applies each part on its own and reports it: the policy goes through
 the normal policy change (validated, applied to nftables, the old one becomes

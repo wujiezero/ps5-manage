@@ -8,8 +8,8 @@ import threading
 import time
 import urllib.parse
 
-from power import PowerError
 from titles import extract_id
+from usbnet import UsbnetError
 
 _TITLE_ID = re.compile(r'(?:CUSA|PPSA|PCAS|PCJS|PLAS|PLJS|NPXS)\d{5}\Z')
 _PNG = b'\x89PNG\r\n\x1a\n'
@@ -81,7 +81,11 @@ def _image_kind(data):
 class ConsoleTelemetry:
     """Collect PS5 hardware metrics, storage volumes and active game info."""
 
-    def __init__(self, engine, files=None, library=None, titles=None, data_dir=None, cache_ttl=4.0):
+    def __init__(self, usbnet, files=None, library=None, titles=None, data_dir=None, cache_ttl=4.0,
+                 engine=None):
+        self.usbnet = usbnet
+        # Optional local ps5upload engine: fills CPU clocks / RAM when the
+        # usbnet payload cannot read them on this firmware.  None = disabled.
         self.engine = engine
         self.files = files
         self.library = library
@@ -90,21 +94,6 @@ class ConsoleTelemetry:
         self.cache_ttl = float(cache_ttl)
         self.lock = threading.Lock()
         self.cache = {}
-
-    def _engine_get(self, path, addr, timeout=2.8):
-        if self.engine is None:
-            return None, False
-        url = f'{path}?{urllib.parse.urlencode({"addr": addr})}'
-        try:
-            data = self.engine.request('GET', url, timeout=timeout)
-        except PowerError:
-            return None, False
-        except Exception as exc:
-            logging.debug('telemetry engine call %s failed: %s', path, exc)
-            return None, False
-        if not isinstance(data, dict) or data.get('ok') is False or data.get('error'):
-            return data if isinstance(data, dict) else None, True
-        return data, True
 
     def _parse_cpu(self, hw, temps, power_raw):
         sources = [hw.get('cpu'), temps, power_raw, hw]
@@ -125,6 +114,9 @@ class ConsoleTelemetry:
         return {
             'freq_ghz': round(freq_ghz, 2) if freq_ghz is not None else None,
             'cores': int(cores) if cores is not None and cores > 0 else None,
+            # Native tom-ps5-usbnet 0.4.1+ attempted the usage/clock getters;
+            # an unavailable value is final, not a reason to ask the old engine.
+            'load_checked': bool((hw.get('cpu') or {}).get('load_checked')),
             'temp_c': round(temp_c, 1) if temp_c is not None else None,
             'soc_temp_c': round(soc_temp_c, 1) if soc_temp_c is not None else None,
             'power_w': round(power_w, 1) if power_w is not None else None,
@@ -163,6 +155,8 @@ class ConsoleTelemetry:
         elif pct is not None:
             pct = round(max(0.0, min(100.0, pct)), 1)
         note = str(_pick(sources, ('note', 'mem_note')) or '')
+        if not note and (total is not None or used is not None):
+            note = 'tom-ps5-usbnet 读数'
         return {
             'used_bytes': used,
             'total_bytes': total,
@@ -171,11 +165,14 @@ class ConsoleTelemetry:
             'wired_bytes': wired,
             'used_pct': pct,
             'note': note,
+            # Native usbnet already read page-table memory; see _parse_cpu.
+            'checked': bool((hw.get('memory') or {}).get('checked')),
+            'source': str((hw.get('memory') or {}).get('source') or ''),
         }
 
-    def _parse_volumes(self, hw, engine_vols, ip):
+    def _parse_volumes(self, hw, usbnet_vols, ip):
         raw_list = []
-        for src in (hw.get('volumes'), engine_vols.get('volumes') if isinstance(engine_vols, dict) else None):
+        for src in (hw.get('volumes'), usbnet_vols.get('volumes') if isinstance(usbnet_vols, dict) else None):
             if isinstance(src, list) and src:
                 raw_list = src
                 break
@@ -337,45 +334,40 @@ class ConsoleTelemetry:
             if not force and cached and now - cached['ts'] < self.cache_ttl:
                 return dict(cached['data'], cached=True)
 
-        hw, engine_up = self._engine_get('/api/ps5/hw/info', ip, timeout=3.0)
-        hw = hw if isinstance(hw, dict) else {}
-        hw_error = str(hw.get('error') or '') if hw.get('error') or hw.get('ok') is False else ''
+        hw, usbnet_up = {}, False
+        hw_error = ''
+        try:
+            self.usbnet.require(ip, 'hw')
+            data = self.usbnet.request(ip, 'GET', '/mgmt/hw', timeout=3)
+            if isinstance(data, dict):
+                hw = data
+                usbnet_up = True
+        except UsbnetError as exc:
+            logging.debug('telemetry usbnet hw %s failed: %s', ip, exc)
+        vols = {}
+        if usbnet_up:
+            try:
+                data = self.usbnet.request(ip, 'GET', '/fs/volumes', timeout=3)
+                if isinstance(data, dict):
+                    vols = data
+            except UsbnetError as exc:
+                logging.debug('telemetry usbnet volumes %s failed: %s', ip, exc)
 
-        temps = {}
-        power_raw = {}
-        engine_vols = {}
-        fps_raw = {}
-
-        if engine_up and not hw_error:
-            cpu_hint = hw.get('cpu') if isinstance(hw.get('cpu'), dict) else hw
-            if _pick([cpu_hint], ('temp_c', 'cpu_temp', 'cpu_temp_c')) is None:
-                t, _ = self._engine_get('/api/ps5/hw/temps', ip, timeout=1.8)
-                if isinstance(t, dict):
-                    temps = t
-            if _pick([cpu_hint], ('power_w', 'cpu_power_w', 'soc_power_w')) is None:
-                p, _ = self._engine_get('/api/ps5/hw/power', ip, timeout=1.8)
-                if isinstance(p, dict):
-                    power_raw = p
-            if not isinstance(hw.get('volumes'), list):
-                v, _ = self._engine_get('/api/ps5/volumes', ip, timeout=2.0)
-                if isinstance(v, dict):
-                    engine_vols = v
-            game_hint = hw.get('game') if isinstance(hw.get('game'), dict) else hw
-            if _pick([game_hint], ('fps', 'current_fps')) is None:
-                f, _ = self._engine_get('/api/ps5/hw/fps', ip, timeout=1.2)
-                if isinstance(f, dict):
-                    fps_raw = f
-
-        cpu = self._parse_cpu(hw if not hw_error else {}, temps, power_raw)
-        memory = self._parse_memory(hw if not hw_error else {})
-        volumes = self._parse_volumes(hw if not hw_error else {}, engine_vols, ip)
-        game = self._parse_game(ip, hw if not hw_error else {}, fps_raw, power_info)
+        cpu = self._parse_cpu(hw, {}, {})
+        memory = self._parse_memory(hw)
+        if self.engine is not None:
+            try:
+                self.engine.supplement(ip, cpu, memory)
+            except Exception as exc:      # optional fallback never breaks the page
+                logging.debug('telemetry engine supplement %s failed: %s', ip, exc)
+        volumes = self._parse_volumes(hw, vols, ip)
+        game = self._parse_game(ip, hw, {}, power_info)
 
         has_hw = any(cpu[k] is not None for k in ('freq_ghz', 'temp_c', 'power_w', 'load_pct')) or any(
             memory[k] is not None for k in ('used_bytes', 'total_bytes', 'direct_bytes', 'used_pct'))
         result = {
             'host': ip,
-            'engine_available': engine_up,
+            'usbnet_available': usbnet_up,
             'has_hw': has_hw,
             'error': hw_error,
             'power_state': (power_info or {}).get('state') or '',

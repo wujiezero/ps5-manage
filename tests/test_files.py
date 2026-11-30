@@ -140,6 +140,32 @@ class ProxyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.proxy.configure('198.51.100.7')
 
+    def test_fallback_port_probe_and_port_switch(self):
+        # usbnet answers on the native IP:9190 without an adapter: a dead primary
+        # port must fall back to FALLBACK_PORT. The detected port lives in its own
+        # attribute: the configured port never changes, so a later re-probe (or a
+        # configure() to another host) tries the configured port again.
+        proxy = FileProxy('127.0.0.0/8', host='127.0.0.1', port=1, timeout=2)
+        proxy.FALLBACK_PORT = self.server.server_address[1]   # instance override; 9190 needs root here
+        self.assertEqual(proxy.volumes()['volumes'][0]['path'], '/data')
+        self.assertEqual(proxy.port, 1, 'the configured port must not be overwritten')
+        self.assertEqual(proxy._detected_port, self.server.server_address[1])
+        self.assertEqual(proxy.base(), f'http://127.0.0.1:{self.server.server_address[1]}')
+        self.assertTrue(proxy.info()['reachable'])
+        # configure() resets the detection: aimed at a dead host nothing is
+        # re-detected, so the reset is observable (connections refused fast).
+        proxy.configure('127.0.0.2')
+        self.assertIsNone(proxy._detected_port)
+        self.assertEqual(proxy.port, 1)
+        self.assertEqual(proxy.base(), 'http://127.0.0.2:1')
+
+    def test_no_file_service_message_names_both_http_ports(self):
+        proxy = FileProxy('127.0.0.0/8', host='127.0.0.1', port=1, timeout=1, ftp_port=2)
+        proxy.FALLBACK_PORT = 3
+        with self.assertRaises(FileServiceError) as ctx:
+            proxy.volumes()
+        self.assertIn('1 / 3', str(ctx.exception))
+
 
 
 class ReadOnlyRootTests(unittest.TestCase):

@@ -75,7 +75,6 @@ class Layout:
     no_services: bool = False
     no_payloads: bool = False
     no_manuals_host: bool = False
-    power_engine: bool = False
     extract: bool = False
     no_deps: bool = False
     proxy: str = ''            # http(s) proxy for GitHub downloads; '' = direct
@@ -568,6 +567,14 @@ def fetch_components(layout, runner):
             if item.get('optional'):
                 continue          # installed by its own step when asked for
             target = layout.opt / item['filename']
+            pinned_text = str(item.get('version') or '')
+            pinned = (tuple(map(int, pinned_text.split('.')))
+                      if re.fullmatch(r'[0-9]+(?:\.[0-9]+)+', pinned_text) else ())
+            installed = component_version(read_header(target))
+            if installed and pinned and installed > pinned:
+                runner.note(f'{item["filename"]} 已是 v{".".join(map(str, installed))}'
+                            f'（比安装清单的 v{".".join(map(str, pinned))} 新），保留网页更新的版本')
+                continue
             if target.exists() and sha256(target) == item['sha256'] and not layout.dry_run:
                 runner.note(f'{item["filename"]} 已是最新')
                 continue
@@ -616,35 +623,26 @@ def report_payloads(layout, runner):
     runner.note(f'插件仓库：{len(items)} 个插件')
 
 
-def install_power_engine(layout, runner):
-    """Optional: the PS5Upload engine for wake-and-sign-in and standby."""
-    if not layout.power_engine:
+def remove_power_engine(layout, runner):
+    """Idempotent upgrade step: retire a previously installed ps5upload engine.
+
+    Wake-and-sign-in and standby are done by ps5-manage itself now; the engine
+    is no longer downloaded. Old installs keep their binaries on disk (they may
+    be removed by hand), but the unit and its firewall table go.
+    """
+    unit = layout.systemd_dir / 'ps5upload-engine.service'
+    guard = layout.etc / 'ps5upload-engine-guard.nft'
+    if not unit.exists() and not guard.exists():
         return
-    print('\n[+] 电源控制引擎（PS5Upload，GPL-3.0）')
-    import platform
-    item = next(item for item in json.loads((REPO / 'components.json').read_text())['components']
-                if item['id'] == 'ps5upload-engine')
-    if platform.machine() not in ('x86_64', 'AMD64') and not layout.dry_run:
-        runner.note(f'当前架构 {platform.machine()} 没有对应的引擎包，已跳过')
-        return
-    engine_dir = layout.opt.parent / 'ps5upload-engine'
-    target = engine_dir / 'ps5upload-engine'
-    if layout.dry_run:
-        print(f'  + download {item["url"]} -> {target}')
-    elif not (target.exists() and sha256(target) == item['sha256']):
-        download(item['url'], target, item['sha256'], runner)
-        os.chmod(target, 0o755)
-    guard = (REPO / 'systemd' / 'ps5upload-engine-guard.nft').read_text()
-    runner.write(layout.etc / 'ps5upload-engine-guard.nft', guard, 0o644)
-    if layout.no_services:
-        return
-    unit = (REPO / 'systemd' / 'ps5upload-engine.service').read_text()
-    unit = unit.replace('/etc/ps5-manage/', str(layout.etc) + '/')
-    unit = unit.replace('/opt/ps5upload-engine/', str(engine_dir) + '/')
-    runner.write(layout.systemd_dir / 'ps5upload-engine.service', unit, 0o644)
+    print('\n[+] 移除不再需要的 ps5upload 电源引擎')
+    runner.run(['systemctl', 'disable', '--now', 'ps5upload-engine.service'], check=False)
+    for path in (unit, guard):
+        if path.exists() or layout.dry_run:
+            runner.run(['rm', '-f', str(path)], check=False)
+    runner.run(['nft', 'delete', 'table', 'inet', 'ps5upload_guard'], check=False)
     runner.run(['systemctl', 'daemon-reload'], check=False)
-    runner.run(['systemctl', 'enable', '--now', 'ps5upload-engine.service'], check=False)
-    runner.note('引擎只接受本机调用（127.0.0.1:19113），并由 nft 表 inet ps5upload_guard 拦截外部连接')
+    runner.note('ps5upload 引擎已停用：唤醒、待机由 ps5-manage 自己完成。'
+                '/opt/ps5upload-engine 与 /var/lib/ps5upload-engine 可手工删除；主机需要重新配对遥控游玩。')
 
 
 def install_extract(layout, runner):
@@ -682,6 +680,23 @@ def sha256(path):
         for chunk in iter(lambda: handle.read(1 << 20), b''):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def read_header(path, size=262144):
+    """The start of a downloaded component, or b'' when it is absent/unreadable."""
+    try:
+        with Path(path).open('rb') as handle:
+            return handle.read(size)
+    except OSError:
+        return b''
+
+
+def component_version(data):
+    """(major, minor, ...) from a component's VERSION constant or manifest version."""
+    if isinstance(data, str):
+        data = data.encode('ascii', 'replace')
+    match = re.search(rb'^VERSION\s*=\s*["\']([0-9]+(?:\.[0-9]+)+)["\']', data or b'', re.MULTILINE)
+    return tuple(map(int, match.group(1).decode('ascii').split('.'))) if match else ()
 
 
 def download(url, target, expected, runner):
@@ -908,7 +923,7 @@ def cmd_install(layout):
     migrate_legacy_layout(layout, runner)
     preflight(layout, runner)
     steps = [install_files, write_config, write_update_descriptor, make_certificates, make_credentials, make_nas_key,
-             fetch_components, write_firewall, install_units, install_power_engine, install_extract]
+             fetch_components, write_firewall, install_units, remove_power_engine, install_extract]
     for step in steps:
         step(layout, runner)
     health(layout, runner)
@@ -918,8 +933,12 @@ def cmd_install(layout):
 def cmd_uninstall(layout, purge=False, runner=None):
     runner = runner or Runner(layout)
     print('停止并禁用服务')
-    for unit in (*UNIT_FILES, *LEGACY_UNIT_FILES):
+    for unit in (*UNIT_FILES, *LEGACY_UNIT_FILES, 'ps5upload-engine.service'):
         runner.run(['systemctl', 'disable', '--now', unit], check=False)
+    for stale in (layout.systemd_dir / 'ps5upload-engine.service', layout.etc / 'ps5upload-engine-guard.nft'):
+        if stale.exists() or layout.dry_run:
+            runner.run(['rm', '-f', str(stale)], check=False)
+    runner.run(['nft', 'delete', 'table', 'inet', 'ps5upload_guard'], check=False)
     extra_names = ('ps5-manage-update-recovery.service',
                    'ps5-manage.service.d/update-recovery.conf',
                    'ps5-manage-repo.service.d/update-recovery.conf',
@@ -974,7 +993,7 @@ def offline_checks(layout, probes=None):
     sys.path.insert(0, str(REPO / 'server'))
     import selfcheck
     from types import SimpleNamespace
-    settings = SimpleNamespace(data_dir=layout.data, engine_url='http://127.0.0.1:19113')
+    settings = SimpleNamespace(data_dir=layout.data)
     if layout.config.exists():
         from settings import Settings
         settings = Settings.load(layout.config)
@@ -1047,7 +1066,6 @@ def build_layout(args):
                'admin': args.admin_port, 'repo': args.repo_port},
         dry_run=args.dry_run, no_firewall=args.no_firewall, no_services=args.no_services,
         no_payloads=args.no_payloads, no_manuals_host=args.no_manuals_host,
-        power_engine=getattr(args, 'with_power_engine', False),
         extract=getattr(args, 'with_extract', False),
         no_deps=getattr(args, 'no_deps', False),
         proxy=getattr(args, 'proxy', '') or '',
@@ -1076,7 +1094,7 @@ def main(argv=None):
     parser.add_argument('--no-deps', action='store_true',
                         help='不自动安装缺少的系统依赖（openssl、python3-dnspython、nftables 等），只报告')
     parser.add_argument('--with-power-engine', action='store_true',
-                        help='同时安装 PS5Upload 引擎，用于从待机唤醒并登录、进入待机（GPL-3.0，约 93MB）')
+                        help='已不需要：唤醒、待机由 ps5-manage 自己完成（此选项仅兼容旧脚本，无效果）')
     parser.add_argument('--with-extract', action='store_true',
                         help='同时安装游戏压缩包解压引擎（apt：python3-libarchive-c libunrar5 rclone fuse3）')
     parser.add_argument('--purge', action='store_true')
@@ -1087,6 +1105,8 @@ def main(argv=None):
     if args.proxy and not args.proxy.startswith(('http://', 'https://')):
         print('--proxy 只接受 http:// 或 https:// 的 HTTP 代理（urllib 不支持 SOCKS）', file=sys.stderr)
         return 2
+    if getattr(args, 'with_power_engine', False):
+        print('已不需要：唤醒、待机由 ps5-manage 自己完成（--with-power-engine 无效果）')
     layout = build_layout(args)
     try:
         if args.command in ('install', 'upgrade'):

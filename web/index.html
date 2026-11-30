@@ -164,6 +164,16 @@
         </div>
         <div class="app-bar-actions">
           <span id="connection-dot" class="sync-dot" data-tone="neutral" role="img" aria-label="同步状态未知" title="同步状态未知"></span>
+          <label id="overview-refresh-rate-wrap" class="filter-select overview-refresh" for="overview-refresh-rate" hidden title="PS5 唤醒时，按此频率自动刷新概览上的主机指标">
+            <span>刷新频率</span>
+            <select id="overview-refresh-rate" aria-label="概览自动刷新频率">
+              <option value="5000">5 秒</option>
+              <option value="10000" selected>10 秒</option>
+              <option value="30000">30 秒</option>
+              <option value="60000">60 秒</option>
+              <option value="0">不自动</option>
+            </select>
+          </label>
           <button class="button button-secondary button-icon" type="button" data-act="refresh" id="app-refresh" aria-label="刷新" title="刷新">
             <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.4-5.7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M20 4.4v5.2h-5.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
             <span class="spinner" aria-hidden="true" hidden></span>
@@ -271,7 +281,7 @@
                   <div class="telemetry-tile telemetry-tile-tall">
                     <span class="telemetry-tile-label">已用 / 总量</span>
                     <strong id="telemetry-mem-used-total" class="telemetry-tile-val telemetry-tile-stack">—</strong>
-                    <span id="telemetry-mem-note" class="telemetry-tile-sub">ps5upload 硬件读数</span>
+                    <span id="telemetry-mem-note" class="telemetry-tile-sub">tom-ps5-usbnet 读数</span>
                   </div>
                   <div class="telemetry-tile telemetry-tile-tall">
                     <span class="telemetry-tile-label">游戏显存池</span>
@@ -321,7 +331,7 @@
                     <span id="telemetry-game-state-pill" class="telemetry-game-state" hidden><span class="telemetry-live-dot" aria-hidden="true"></span>运行中</span>
                   </div>
                 </div>
-                <p id="telemetry-game-desc" class="telemetry-game-desc">打开游戏并在主机运行 ps5upload 后，此处展示帧率、标题与封面信息。</p>
+                <p id="telemetry-game-desc" class="telemetry-game-desc">打开游戏并在主机运行 tom-ps5-usbnet 后，此处展示帧率、标题与封面信息。</p>
               </article>
             </div>
           </section>
@@ -1016,7 +1026,7 @@
             <p id="library-warnings" class="field-help" hidden></p>
             <ul id="library-grid" class="library-grid" aria-label="游戏列表"></ul>
             <p id="library-empty" class="empty-state" hidden>没有找到游戏。</p>
-            <p id="library-apps-note" class="field-help">通过 PKG 安装的游戏由 ps5upload 引擎列出；引擎不可用时这里只显示扫描路径里的游戏。</p>
+            <p id="library-apps-note" class="field-help">通过 PKG 安装的游戏由主机 tom-ps5-usbnet 列出；不可用时这里只显示扫描路径里的游戏。</p>
           </section>
         </section>
 
@@ -1113,6 +1123,34 @@
               <button id="update-reload" class="button button-secondary" type="button" hidden>重新加载页面</button>
               <button id="update-check" class="button button-secondary" type="button">检查更新</button>
               <button id="update-apply" class="button button-primary" type="button" disabled hidden>更新服务</button>
+            </div>
+          </section>
+
+          <section id="host-update-card" class="card" aria-labelledby="host-update-title">
+            <header class="card-head">
+              <div><h2 id="host-update-title">WebKit 加载器 <button class="help-tip" type="button" data-help="host-update"></button></h2><p class="card-sub">从上游 ps5-webkit-autoloader 检查最新版，更新本机用户手册宿主（PS5 打开的 fake 页面）。</p></div>
+              <span id="host-update-state" class="state-chip" data-tone="neutral">未检查</span>
+            </header>
+            <dl class="info-list">
+              <div><dt>当前版本</dt><dd id="host-update-current" class="mono">读取版本…</dd></div>
+              <div><dt>上游最新</dt><dd id="host-update-latest">未检查</dd></div>
+              <div><dt>上次检查</dt><dd id="host-update-checked">尚未检查</dd></div>
+              <div><dt>用户手册服务</dt><dd id="host-update-unit" class="mono">—</dd></div>
+              <div><dt>宿主文件</dt><dd id="host-update-path" class="mono">—</dd></div>
+            </dl>
+            <p class="secondary-note update-notice">更新会替换本机用户手册宿主的 <code>host.py</code> 并重启该服务，旧版本自动备份；新版本启动失败会自动回滚。只在点击「检查上游更新」时联网。</p>
+            <p id="host-update-unsupported" class="secondary-note" hidden></p>
+            <details id="host-update-notes-wrap" class="update-notes" hidden>
+              <summary>上游发布说明</summary>
+              <pre id="host-update-notes"></pre>
+            </details>
+            <p id="host-update-progress" class="banner" role="status" aria-live="polite" hidden></p>
+            <p id="host-update-error" class="field-error" role="alert" hidden></p>
+            <div class="form-actions update-actions">
+              <a id="host-update-release" target="_blank" rel="noopener noreferrer" hidden>查看上游发布 ↗</a>
+              <button id="host-update-retry" class="button button-secondary" type="button" hidden>重试连接</button>
+              <button id="host-update-check" class="button button-secondary" type="button">检查上游更新</button>
+              <button id="host-update-apply" class="button button-primary" type="button" disabled hidden>更新宿主</button>
             </div>
           </section>
 
@@ -1220,7 +1258,7 @@
                 <ul id="restore-result" class="restore-result" aria-live="polite" hidden></ul>
               </div>
             </div>
-            <p class="footnote">不包含管理密码、登录会话、TLS 证书、活动历史与 PS5Upload 配对密钥。有传输、解压或复制任务时不能恢复。</p>
+            <p class="footnote">不包含管理密码、登录会话、TLS 证书、活动历史与 Remote Play 配对密钥。有传输、解压或复制任务时不能恢复。</p>
             <div class="form-actions">
               <button id="history-clear" class="button button-secondary button-small" type="button">
                 <span class="spinner" aria-hidden="true" hidden></span>
@@ -1724,10 +1762,10 @@
     <form id="ps5-pair-form" class="dialog-form" novalidate>
       <div class="dialog-content">
         <h2 id="ps5-pair-title">配对遥控游玩</h2>
-        <p class="dialog-subtitle">配对后才能从待机唤醒并自动登录用户。只需配对一次；主机重置、删除或新建用户、IP 变化后需要重新配对。配对密钥由电源控制引擎加密保存，不会传到页面。</p>
+        <p class="dialog-subtitle">配对后才能从待机唤醒并自动登录用户。只需配对一次；主机重置、删除或新建用户、IP 变化后需要重新配对。配对密钥加密保存在本服务器，不会传到页面。</p>
         <fieldset class="ps5-pair-mode">
           <legend class="visually-hidden">配对方式</legend>
-          <label class="nas-check"><input type="radio" name="ps5-pair-mode" value="helper" checked> <span>自动（主机已唤醒并运行 ps5upload 插件，无需 PIN）</span></label>
+          <label class="nas-check"><input type="radio" name="ps5-pair-mode" value="helper" checked> <span>自动（主机已开机并运行 tom-ps5-usbnet 0.4.0+，无需 PIN）</span></label>
           <label class="nas-check"><input type="radio" name="ps5-pair-mode" value="pin"> <span>使用 PIN（设置 › 系统 › 遥控游玩 › 链接装置）</span></label>
         </fieldset>
         <div id="ps5-pair-pin-fields" class="field-grid" hidden>

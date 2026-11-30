@@ -37,7 +37,6 @@
 
 可选步骤（显式加参数才执行）：
 
-- `--with-power-engine`：下载并校验 PS5Upload 引擎，装为 `ps5upload-engine.service`（仅 x86_64）。
 - `--with-extract`：`apt-get install python3-libarchive-c libunrar5 rclone fuse3`，用于从 NAS 解压安装游戏压缩包。
   软件源里没有 `libunrar5`（Debian 需要 non-free 组件）时跳过它并提示；装完检查 `/dev/fuse`（Proxmox LXC 要在
   「选项 → 功能」勾选 FUSE 后重启容器）和内存（4 GB 字典的包需要约 5 GB，建议给容器 6 GB）。
@@ -57,7 +56,6 @@
 --no-payloads         不下载插件，只建空仓库
 --no-manuals-host     不下载用户手册宿主
 --no-deps             不自动安装缺少的系统软件包，只报告
---with-power-engine   同时安装 PS5Upload 引擎（唤醒 / 待机，可选）
 --with-extract        同时安装游戏压缩包解压引擎（可选）
 --proxy URL           访问 GitHub 用的 HTTP 代理，例如 http://192.168.1.2:6152
 --dry-run             只打印动作

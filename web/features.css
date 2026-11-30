@@ -560,6 +560,12 @@
 .overview-band-title h2 { margin: 0; font-size: 1rem; font-weight: 650; display: inline-flex; align-items: center; gap: 6px; }
 .overview-band-meta { font-size: 0.78rem; }
 .overview-band-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.overview-refresh { min-width: 0; }
+.overview-refresh select { min-width: 78px; }
+@media (max-width: 767px) {
+  .overview-refresh > span { display: none; }
+  .overview-refresh select { min-width: 72px; min-height: 44px; padding-left: 8px; padding-right: 24px; }
+}
 .overview-host-select {
   width: auto;
   min-width: 170px;

@@ -33,7 +33,7 @@ class FakeServices:
     def unregister(self, host, title):
         self.calls.append(('unregister', title))
         if self.fail_unregister:
-            raise GameServiceError('ps5upload 卸载失败：unregister_unmount_failed')
+            raise GameServiceError('usbnet 卸载失败：unregister_unmount_failed')
         return {'refused': self.refuse, 'rc': '0x80B21B02' if self.refuse else '', 'still_present': self.still}
 
     def saves(self, host, title):
@@ -179,8 +179,8 @@ class EngineCallTests(unittest.TestCase):
                 services.delete_save('192.0.2.5', path, 'PPSA01234')
         engine.request.assert_not_called()
         services.delete_save('192.0.2.5', SAVE, 'PPSA01234')
-        engine.request.assert_called_once_with('POST', '/api/ps5/fs/delete',
-                                               {'addr': '192.0.2.5', 'path': SAVE}, timeout=600)
+        engine.request.assert_called_once_with('192.0.2.5', 'POST', '/mgmt/saves/delete',
+                                               query={'path': SAVE}, timeout=600)
 
     def test_unregister_reports_refusals(self):
         services, _ = self.services({'ok': True, 'sony_uninstall_refused': True, 'sony_uninstall_rc': '0x80B21B02',

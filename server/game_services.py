@@ -1,17 +1,19 @@
-"""Small adapter to the local PS5Upload engine's v12.4.2 management API.
+"""Game management through the tom-ps5-usbnet management API on the PS5.
 
-The engine owns AVA1 sessions and device keys. Game bytes continue to use the
-existing streamed file proxy; registration only receives the final PS5 path.
+Registration, title listing, saves and PKG installs all talk to the console's
+usbnet directly; game bytes continue to use the existing streamed file proxy.
 """
+import logging
 import os
 import posixpath
 import re
+import sqlite3
+import tempfile
 import time
-import urllib.parse
 import zipfile
 from io import BytesIO
 
-from power import PowerError
+from usbnet import UsbnetError
 
 TITLE = re.compile(r'(?:CUSA|PPSA|PCAS|PCJS|PLAS|PLJS)\d{5}\Z')
 _CHEAT_FORMATS = ('json', 'shn', 'mc4')
@@ -24,15 +26,10 @@ class GameServiceError(ValueError):
     pass
 
 
-def _is_busy(result):
-    error = str(result.get('error') or result.get('message') or result.get('reason') or '').lower()
-    return result.get('busy') is True or error == 'busy' or 'busy' in error
-
-
-# Any PS4 / PS5 title ID the engine can manage; NPXS system apps are refused.
+# Any PS4 / PS5 title ID usbnet can manage; NPXS system apps are refused.
 APP_TITLE = re.compile(r'[A-Z]{4}\d{5}\Z')
-# Save folders as the engine lists them: /user/home/<8 hex>/savedata_prospero/<TITLE> (PS5)
-# or .../savedata/<TITLE> (PS4). Nothing else may be deleted through the engine.
+# Save folders as usbnet lists them: /user/home/<8 hex>/savedata_prospero/<TITLE> (PS5)
+# or .../savedata/<TITLE> (PS4). Nothing else may be deleted through it.
 SAVE_PATH = re.compile(r'/user/home/[0-9a-f]{8}/(?:savedata_prospero|savedata)/([A-Z]{4}\d{5})\Z')
 
 
@@ -42,9 +39,6 @@ def check_app_title(title):
     return title
 
 
-# Engine phases -> the task card's steps (准备 → 传输 → 安装 → 确认).
-PACKAGE_PHASES = {'queued': 'prepare', 'resolve': 'prepare', 'deliver': 'transfer',
-                  'install': 'install', 'verify': 'verify', 'done': 'verify'}
 CHEAT_ROOT = '/data/etaHEN/cheats'
 
 
@@ -91,12 +85,6 @@ def _validate_local_source(path, extension=None):
         raise GameServiceError('源文件路径不安全')
     if extension and not path.lower().endswith(extension):
         raise GameServiceError(f'安装源必须是 {extension} 文件')
-
-
-def _validate_engine_cheat_path(path):
-    _validate_local_source(path)
-    if not path.lower().endswith(('.json', '.xml')):
-        raise GameServiceError('引擎直导只支持 JSON/XML；SHN/MC4 需要显式传输后由 etaHEN 加载')
 
 
 def _normalized_member(name):
@@ -230,30 +218,39 @@ def plan_cheat_import(file_names, title, version=None, loader='etaHEN'):
             'files': files, 'warnings': warnings}
 
 
+
+
+_DETAIL_STORAGE = {'internal': '内置存储', 'm2': 'M.2 存储', 'usb': 'USB 扩展存储', 'extended': '扩展存储'}
+
+_PKG_ERROR_TEXTS = {
+    'no_space': '主机存储空间不足',
+    'bad_pkg': '不是有效的 PKG 文件',
+    'source_unreachable': 'PS5 连不上本服务的 PKG 地址：检查 [network] host_ip 与防火墙',
+    'source_failed': 'PS5 从本服务读取 PKG 失败',
+    'source_changed': 'NAS 上的 PKG 在安装过程中被修改了',
+}
+
+
+def _usb_error(exc, prefix=''):
+    text = str(exc)
+    if getattr(exc, 'code', '') == 'outdated':
+        text = '需要 PS5 上运行 tom-ps5-usbnet 0.4.0+：' + text
+    return GameServiceError(prefix + text)
+
+
 class GameServices:
-    def __init__(self, engine, poll_interval=2.0, poll_timeout=300.0):
-        self.engine = engine
+    """Same interface as before, transported over tom-ps5-usbnet."""
+
+    def __init__(self, usbnet, poll_interval=2.0, poll_timeout=300.0):
+        self.usbnet = usbnet
         self.poll_interval = max(0.0, float(poll_interval))
         self.poll_timeout = max(0.1, float(poll_timeout))
 
-    def _request(self, method, path, body=None, timeout=20, allow_error=False):
-        try:
-            result = self.engine.request(method, path, body, timeout=timeout)
-        except PowerError as exc:
-            raise GameServiceError(
-                f'自动安装需要本机 ps5upload 引擎及 PS5 上运行的 ps5upload 插件：{exc}') from exc
-        if not isinstance(result, dict):
-            raise GameServiceError('ps5upload 引擎返回格式不正确')
-        if not allow_error and (result.get('error') or result.get('ok') is False):
-            raise GameServiceError('ps5upload：' + str(result.get('error') or '操作失败'))
-        return result
-
     def preflight(self, host):
-        query = urllib.parse.urlencode({'addr': host})
-        result = self._request('GET', '/api/ps5/hw/info?' + query)
-        if result.get('incomplete') or result.get('registered_unavailable'):
-            raise GameServiceError('ps5upload 尚不能读取主机硬件信息，请检查 PS5 插件后重试')
-        return result
+        try:
+            self.usbnet.require(host, 'apps')
+        except UsbnetError as exc:
+            raise GameServiceError('需要 PS5 上运行 tom-ps5-usbnet 0.4.0+：' + str(exc)) from exc
 
     def register(self, host, game):
         title, path = game.get('title', ''), game.get('path', '')
@@ -264,23 +261,92 @@ class GameServices:
                 or posixpath.basename(path) != title
                 or not re.match(r'^/(?:data|mnt/(?:ext|usb)\d+)/', path)):
             raise GameServiceError('游戏最终路径必须是所选存储下的游戏编号目录')
-        result = self._request('POST', '/api/ps5/app/register', {
-            'addr': host, 'src_path': path, 'patch_drm_type': False,
-        }, timeout=75)
+        try:
+            result = self.usbnet.request(host, 'POST', '/mgmt/apps/register', query={'path': path}, timeout=75)
+        except UsbnetError as exc:
+            if exc.code == 'installed':
+                storage = _DETAIL_STORAGE.get(exc.detail, '扩展存储')
+                raise GameServiceError(f'主机已经用 PKG 安装了 {title}（{storage}），不能再注册文件夹版本') from exc
+            raise _usb_error(exc) from exc
         if result.get('title_id') != title:
-            raise GameServiceError('ps5upload 注册返回的游戏编号与实际游戏不一致')
+            raise GameServiceError('注册返回的游戏编号与实际游戏不一致')
         return {'state': 'done', 'title': title, 'name': result.get('title_name') or game.get('name') or title,
                 'path': path, 'used_nullfs': bool(result.get('used_nullfs'))}
+
+    # -- installed titles, plus FW 13.x app.db additions --
+    def _appdb_additions(self, host, listed, app_dirs):
+        """FW 13.x titles from homebrew installers have no /user/appmeta: find them in app.db."""
+        try:
+            main = self.usbnet.request(host, 'GET', '/mgmt/appdb', raw=True, limit=64 << 20, timeout=30)
+        except UsbnetError as exc:
+            logging.debug('app.db download failed: %s', exc)
+            return None
+        try:
+            wal = self.usbnet.request(host, 'GET', '/mgmt/appdb', query={'part': 'wal'}, raw=True,
+                                      limit=64 << 20, timeout=30)
+        except UsbnetError as exc:
+            if exc.status != 404:
+                logging.debug('app.db-wal download failed: %s', exc)
+            wal = None
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                db_path = os.path.join(folder, 'app.db')
+                with open(db_path, 'wb') as out:
+                    out.write(main)
+                if wal:
+                    with open(os.path.join(folder, 'app.db-wal'), 'wb') as out:
+                        out.write(wal)
+                rows = []
+                conn = sqlite3.connect(db_path)
+                try:
+                    tables = [r[0] for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'")]
+                    for table in tables:
+                        try:
+                            columns = [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')]
+                        except sqlite3.Error:
+                            continue
+                        if 'titleId' not in columns:
+                            continue
+                        name_col = next((c for c in ('appName', 'titleName', 'name', 'title_name', 'canonicalTitle')
+                                         if c in columns), None)
+                        select = '"titleId"' + (f', "{name_col}"' if name_col else '')
+                        try:
+                            for row in conn.execute(f'SELECT {select} FROM "{table}"'):
+                                rows.append((row[0], row[1] if name_col and len(row) > 1 else None))
+                        except sqlite3.Error:
+                            continue
+                finally:
+                    conn.close()
+        except (sqlite3.Error, OSError) as exc:
+            logging.debug('app.db read failed: %s', exc)
+            return None
+        additions = []
+        known = {t['title'] for t in listed}
+        seen = set()
+        for title_id, name in rows:
+            if not isinstance(title_id, str) or title_id in seen or title_id in known:
+                continue
+            if not APP_TITLE.fullmatch(title_id) or title_id.startswith('NPXS'):
+                continue
+            if title_id not in app_dirs:
+                continue
+            seen.add(title_id)
+            additions.append({'title': title_id, 'name': str(name or title_id), 'origin': 'pkg',
+                              'source': '', 'image_backed': False, 'system': False})
+        return additions
 
     def installed(self, host):
         """Titles on the console now: [{title, name, origin, source, system}].
 
-        origin is 'registered' (a folder game registered by ps5upload; source is its folder,
+        origin is 'registered' (a folder game registered through usbnet; source is its folder,
         or a ShadowMount+ image mount when image_backed), 'pkg' (installed by Sony's
         installer) or 'system'.
         """
-        result = self._request('GET', '/api/ps5/apps/installed?' + urllib.parse.urlencode({'addr': host}),
-                               timeout=30)
+        try:
+            result = self.usbnet.request(host, 'GET', '/mgmt/apps', timeout=30)
+        except UsbnetError as exc:
+            raise _usb_error(exc) from exc
         titles = []
         for item in result.get('titles') or []:
             if not isinstance(item, dict) or not isinstance(item.get('title_id'), str):
@@ -289,16 +355,25 @@ class GameServices:
                            'origin': str(item.get('origin') or ''), 'source': str(item.get('source') or ''),
                            'image_backed': bool(item.get('image_backed')),
                            'system': bool(item.get('system')) or item['title_id'].startswith('NPXS')})
-        return {'titles': titles, 'incomplete': bool(result.get('incomplete')),
-                'registered_unavailable': bool(result.get('registered_unavailable'))}
+        incomplete = bool(result.get('incomplete'))
+        app_dirs = set(result.get('app_dirs') or [])
+        additions = self._appdb_additions(host, titles, app_dirs)
+        if additions is None:
+            incomplete = True
+        else:
+            titles.extend(additions)
+        return {'titles': titles, 'incomplete': incomplete, 'registered_unavailable': False}
 
     def unregister(self, host, title):
         """Remove a title's home-screen entry; for a PKG install this is Sony's uninstall."""
         check_app_title(title)
-        result = self._request('POST', '/api/ps5/app/unregister', {'addr': host, 'title_id': title},
-                               timeout=600, allow_error=True)
-        if result.get('error') or result.get('ok') is False:
-            raise GameServiceError('ps5upload 卸载失败：' + str(result.get('error') or '操作失败'))
+        try:
+            result = self.usbnet.request(host, 'POST', '/mgmt/apps/unregister',
+                                         query={'title_id': title, 'registration_only': 0}, timeout=600)
+        except UsbnetError as exc:
+            if exc.code == 'uninstall_refused':
+                return {'refused': True, 'rc': exc.detail, 'still_present': None}
+            raise _usb_error(exc) from exc
         return {'refused': bool(result.get('sony_uninstall_refused')),
                 'rc': str(result.get('sony_uninstall_rc') or ''),
                 'still_present': result.get('still_present') if isinstance(result.get('still_present'), bool) else None}
@@ -306,7 +381,10 @@ class GameServices:
     def saves(self, host, title):
         """Save folders of one title, for every user on the console."""
         check_app_title(title)
-        result = self._request('GET', '/api/ps5/saves/list?' + urllib.parse.urlencode({'addr': host}), timeout=30)
+        try:
+            result = self.usbnet.request(host, 'GET', '/mgmt/saves', query={'title_id': title}, timeout=30)
+        except UsbnetError as exc:
+            raise _usb_error(exc) from exc
         found = []
         for item in result.get('saves') or []:
             path = item.get('path') if isinstance(item, dict) else None
@@ -319,102 +397,107 @@ class GameServices:
         match = SAVE_PATH.fullmatch(path) if isinstance(path, str) else None
         if not match or match.group(1) != check_app_title(title):
             raise GameServiceError('只能删除这个游戏自己的存档文件夹')
-        self._request('POST', '/api/ps5/fs/delete', {'addr': host, 'path': path}, timeout=600)
+        try:
+            self.usbnet.request(host, 'POST', '/mgmt/saves/delete', query={'path': path}, timeout=600)
+        except UsbnetError as exc:
+            raise _usb_error(exc) from exc
 
-    def package_install(self, host, source, timeout=None, progress=None, cancel=None):
-        """Install one PKG through the engine and wait for its verdict.
+    def package_install(self, host, source, timeout=None, progress=None, cancel=None, name=None):
+        """Install one PKG from a URL served by this host and wait for the verdict.
 
-        source: a local absolute path (host_file) or {'url': 'http://...'}, the
-        form the NAS install uses: the console, or the engine as a fallback
-        proxy, reads the package with Range requests. timeout: seconds to wait
-        (default poll_timeout); progress(status) is called with every status;
-        cancel (threading.Event) stops the engine job.
+        source: {'url': 'http://...'} — the console reads the package with Range
+        requests. timeout: seconds to wait (default poll_timeout); progress(status)
+        is called with every status; cancel (threading.Event) stops the job.
         """
-        if isinstance(source, dict) and set(source) == {'url'}:
-            url = source['url']
-            if not isinstance(url, str) or not re.fullmatch(r'http://[0-9.]+:\d+/[A-Za-z0-9_./-]+', url):
-                raise GameServiceError('安装源地址无效')
-            wire, proxy = {'url': url}, True
-        else:
-            _validate_local_source(source, '.pkg')
-            wire, proxy = {'host_file': source}, False
-        started = self._request('POST', '/api/pkg/install', {
-            'ps5_addr': host,
-            'source': wire,
-            'content_id': '',
-            'options': {
-                'delete_source_copy_after': False,
-                'allow_destructive_reinstall': False,
-                'force_stream': False,
-                'console_path_fallback': False,
-                # Lets the engine relay the URL when the console cannot reach it.
-                'proxy_link': proxy,
-                'insecure_tls': False,
-            },
-        }, timeout=75, allow_error=True)
-        if _is_busy(started):
-            return {'state': 'conflict', 'error_code': 'busy', 'error': '安装任务冲突：引擎正忙',
-                    'job': started.get('job') or started.get('job_id')}
-        if started.get('error') or started.get('ok') is False:
-            return {'state': 'failed', 'error_code': 'start_failed',
-                    'error': str(started.get('error') or '安装任务未能启动')}
-        job = started.get('job') or started.get('job_id') or started.get('id')
-        if not job:
-            return {'state': 'failed', 'error_code': 'missing_job', 'error': '引擎未返回安装任务编号'}
+        if not (isinstance(source, dict) and set(source) == {'url'}):
+            raise GameServiceError('安装源必须是本服务提供的 http 地址')
+        url = source['url']
+        if not isinstance(url, str) or not re.fullmatch(r'http://[0-9.]+:\d+/[A-Za-z0-9_./-]+', url):
+            raise GameServiceError('安装源地址无效')
+        form = {'url': url}
+        if name:
+            form['name'] = str(name)[:255]
+        try:
+            self.usbnet.request(host, 'POST', '/mgmt/pkg/install', form=form, timeout=75)
+        except UsbnetError as exc:
+            if exc.code == 'busy':
+                return {'state': 'conflict', 'error_code': 'busy',
+                        'error': 'PS5 上的 tom-ps5-usbnet 正在执行另一个任务'}
+            if exc.code == 'bad_url':
+                raise GameServiceError('安装源地址无效') from exc
+            raise _usb_error(exc) from exc
         deadline = time.monotonic() + (self.poll_timeout if timeout is None else max(0.0, float(timeout)))
+        cancel_deadline = None
+        # One dropped poll must not kill the install: the console keeps going
+        # while the network recovers. Only sustained failures give up.
+        poll_failures = 0
         while True:
-            if cancel is not None and cancel.is_set():
-                self._stop(job)
-                return {'state': 'canceled', 'error_code': 'canceled', 'error': '已取消', 'job': job}
-            status = self._request('GET', '/api/pkg/install/status?' + urllib.parse.urlencode({'job': job}),
-                                   timeout=20, allow_error=True)
-            if _is_busy(status):
-                return {'state': 'conflict', 'error_code': 'busy', 'error': '安装任务冲突：引擎正忙', 'job': job}
-            if status.get('error') or status.get('ok') is False:
-                return {'state': 'failed', 'error_code': 'status_failed',
-                        'error': str(status.get('error') or '无法读取安装状态'), 'job': job}
-            phase = str(status.get('phase') or status.get('state') or '').lower()
-            verdict = str(status.get('verdict') or '').lower()
-            if progress is not None:
+            if cancel is not None and cancel.is_set() and cancel_deadline is None:
+                self._cancel_job(host)
+                cancel_deadline = time.monotonic() + 30.0
+            try:
+                status = self.usbnet.request(host, 'GET', '/fs/job', timeout=20)
+                poll_failures = 0
+            except UsbnetError as exc:
+                if exc.code in ('unreachable', 'failed', 'timeout'):
+                    poll_failures += 1
+                    if poll_failures <= 5:
+                        if self.poll_interval:
+                            if cancel is not None:
+                                cancel.wait(self.poll_interval)
+                            else:
+                                time.sleep(self.poll_interval)
+                        continue
+                    return {'state': 'failed', 'error_code': 'status_failed',
+                            'error': '无法读取主机的安装进度，安装可能仍在继续'}
+                raise _usb_error(exc) from exc
+            state = str(status.get('state') or '')
+            kind = str(status.get('kind') or '')
+            detail = str(status.get('detail') or '')
+            done_bytes = int(status.get('done') or 0)
+            if progress is not None and kind == 'pkg':
+                if state == 'running' and detail == 'promoting':
+                    phase = 'install'
+                elif state == 'running' and done_bytes > 0:
+                    phase = 'transfer'
+                elif state == 'running':
+                    phase = 'prepare'
+                else:
+                    phase = 'verify'
                 try:
-                    progress(status)
+                    progress({'state': state, 'phase': phase, 'done': done_bytes,
+                              'total': int(status.get('total') or 0), 'detail': detail,
+                              'error': str(status.get('error') or '')})
                 except Exception:
                     pass
-            if phase in ('failed', 'error') and _is_busy(status):
-                return {'state': 'conflict', 'error_code': 'busy', 'error': '安装任务冲突：引擎正忙', 'job': job}
-            if phase in ('cancelled', 'canceled'):
-                return {'state': 'canceled', 'error_code': 'canceled', 'error': '安装已取消', 'job': job}
-            if phase in ('done', 'failed', 'error', 'cancelled', 'canceled'):
-                result = dict(status)
-                result['job'] = job
-                if phase == 'done' and verdict == 'installed':
-                    result['state'] = 'done'
+            if kind == 'pkg' and state and state != 'running':
+                if state == 'done':
+                    result = dict(status)
+                    result.update(state='done', verdict='installed')
                     return result
-                if verdict == 'may_not_launch':
-                    result.update(state='warning', warning='安装完成但主机报告 may_not_launch，游戏可能无法启动')
-                else:
-                    result.update(state='failed', error=status.get('error') or
-                                  f'安装未验证成功（verdict={verdict or "missing"}）')
-                return result
+                if state == 'canceled':
+                    return {'state': 'canceled', 'error_code': 'canceled', 'error': '安装已取消'}
+                error_code = str(status.get('error') or 'install_failed')
+                text = _PKG_ERROR_TEXTS.get(error_code)
+                if text is None:
+                    if error_code == 'install_refused':
+                        text = f"主机安装器拒绝了这个 PKG（{detail}）" if detail else '主机安装器拒绝了这个 PKG'
+                    else:
+                        text = f'安装失败（{error_code}）'
+                return {'state': 'failed', 'error_code': error_code, 'error': text}
+            if cancel_deadline is not None and time.monotonic() >= cancel_deadline:
+                return {'state': 'canceled', 'error_code': 'canceled', 'error': '已取消'}
             if time.monotonic() >= deadline:
-                self._stop(job)
-                return {'state': 'failed', 'error_code': 'timeout', 'error': '安装超时，已停止引擎任务', 'job': job}
+                self._cancel_job(host)
+                return {'state': 'failed', 'error_code': 'timeout', 'error': '安装超时，已请求主机停止'}
             if self.poll_interval:
                 if cancel is not None:
                     cancel.wait(self.poll_interval)
                 else:
                     time.sleep(self.poll_interval)
 
-    def _stop(self, job):
+    def _cancel_job(self, host):
         try:
-            self._request('POST', '/api/pkg/install/stop', {'job': job}, timeout=20, allow_error=True)
-        except GameServiceError:
+            self.usbnet.request(host, 'POST', '/fs/cancel', timeout=20)
+        except UsbnetError:
             pass
-
-    def cheat_import(self, host, path):
-        _validate_engine_cheat_path(path)
-        result = self._request('POST', '/api/ps5/cheats/import', {'addr': host, 'path': path}, timeout=75)
-        result.setdefault('state', 'done')
-        return result
-
-    import_cheat = cheat_import

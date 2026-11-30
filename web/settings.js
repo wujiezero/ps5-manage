@@ -167,6 +167,174 @@ function retryUpdateConnection() {
   refreshUpdates();
 }
 
+/* ── 用户手册宿主（WebKit 加载器）上游更新 ─────────────────────────── */
+
+function hostUpdateActive() {
+  return hostUpdate.awaiting || HOST_UPDATE_ACTIVE_STATES.has(hostUpdate.data?.job?.state);
+}
+
+function renderHostUpdate() {
+  const data = hostUpdate.data;
+  const job = data?.job;
+  const active = hostUpdateActive();
+  const current = str(data?.current);
+  const version = (value) => `v${String(value).replace(/^v/, '')}`;
+  $('host-update-current').textContent = current ? version(current) : '读取版本…';
+  const latest = data?.latest ? version(data.latest) : '';
+  const latestText = data?.check_error
+    ? `检查失败${latest ? ` · 上次结果 ${latest}` : ''}`
+    : data?.available && latest ? `有更新 · ${latest}`
+      : latest ? `${latest} · 已是最新` : data?.checked_at ? '暂无发布' : '未检查';
+  $('host-update-latest').textContent = latestText;
+  $('host-update-checked').textContent = data?.checked_at ? formatTime(data.checked_at, true) : '尚未检查';
+  $('host-update-unit').textContent = str(data?.unit) || '—';
+  $('host-update-path').textContent = str(data?.host_path) || '—';
+  const chip = $('host-update-state');
+  chip.textContent = active ? (hostUpdate.timedOut ? '等待确认' : '更新中') : latestText;
+  chip.dataset.tone = data?.check_error || job?.state === 'failed' || job?.state === 'rolled_back' ? 'error'
+    : job?.state === 'done' ? 'good' : 'neutral';
+  $('host-update-check').textContent = hostUpdate.action === 'check' ? '正在检查…' : '检查上游更新';
+  $('host-update-check').disabled = !authenticated || busy || hostUpdate.loading || active || data?.supported === false;
+  $('host-update-check').setAttribute('aria-busy', String(hostUpdate.action === 'check'));
+  $('host-update-apply').textContent = hostUpdate.action === 'apply' ? '正在提交…'
+    : latest ? `更新到 ${latest}` : '更新宿主';
+  $('host-update-apply').hidden = !data?.available;
+  $('host-update-apply').disabled = !authenticated || busy || hostUpdate.loading || active
+    || !data?.supported || !data?.available || !latest;
+  $('host-update-apply').setAttribute('aria-busy', String(hostUpdate.action === 'apply'));
+  $('host-update-unsupported').textContent = data?.supported === false
+    ? str(data.unsupported_reason) || '当前安装不支持更新用户手册宿主。' : '';
+  $('host-update-unsupported').hidden = data?.supported !== false;
+  $('host-update-notes').textContent = str(data?.notes);
+  $('host-update-notes-wrap').hidden = !str(data?.notes);
+  const release = $('host-update-release');
+  const releaseUrl = str(data?.release_url);
+  // Only navigate to the upstream project's HTTPS GitHub release pages.
+  const safeRelease = /^https:\/\/github\.com\/itsPLK\/ps5-webkit-autoloader\/releases(?:[/?#]|$)/.test(releaseUrl);
+  release.hidden = !safeRelease;
+  if (safeRelease) release.setAttribute('href', releaseUrl);
+  else release.removeAttribute('href');
+  const error = hostUpdate.error || str(data?.check_error);
+  $('host-update-error').textContent = error;
+  $('host-update-error').hidden = !error;
+  const progress = $('host-update-progress');
+  let progressText = job ? HOST_UPDATE_STATE_LABELS[job.state] || '更新状态未知，请重新读取状态。' : '';
+  if (job?.version && progressText) progressText += ` · ${version(job.version)}`;
+  if (job?.error) progressText += `：${job.error}`;
+  if (hostUpdate.timedOut) progressText = '已等待 2 分钟，尚未确认更新结果。请重试连接或重新加载页面查看状态。';
+  progress.textContent = progressText;
+  progress.hidden = !progressText;
+  progress.dataset.tone = chip.dataset.tone;
+  $('host-update-retry').hidden = !hostUpdate.timedOut && !hostUpdate.error;
+  $('host-update-retry').disabled = hostUpdate.loading || !authenticated;
+}
+
+function stopHostUpdatePolling() {
+  clearTimeout(hostUpdate.timer);
+  hostUpdate.timer = null;
+}
+
+function scheduleHostUpdatePoll() {
+  stopHostUpdatePolling();
+  if (!authenticated || !hostUpdateActive()) {
+    hostUpdate.deadline = 0;
+    return;
+  }
+  if (!hostUpdate.deadline) hostUpdate.deadline = Date.now() + HOST_UPDATE_TIMEOUT_MS;
+  const remaining = hostUpdate.deadline - Date.now();
+  if (remaining <= 0 || hostUpdate.timedOut) {
+    hostUpdate.timedOut = true;
+    renderHostUpdate();
+    return;
+  }
+  hostUpdate.timer = setTimeout(() => {
+    if (Date.now() >= hostUpdate.deadline) {
+      hostUpdate.timedOut = true;
+      stopHostUpdatePolling();
+      renderHostUpdate();
+    } else refreshHostUpdate();
+  }, Math.min(HOST_UPDATE_POLL_MS, remaining));
+}
+
+async function requestHostUpdate(action = '') {
+  if (!authenticated || hostUpdate.loading) return;
+  if (action && (busy || hostUpdateActive())) return;
+  if (action === 'apply' && (!hostUpdate.data?.supported || !hostUpdate.data.available || !hostUpdate.data.latest)) return;
+  stopHostUpdatePolling();
+  hostUpdate.loading = true;
+  hostUpdate.action = action;
+  hostUpdate.error = '';
+  renderHostUpdate();
+  try {
+    const path = action ? `/api/host/updates/${action}` : '/api/host/updates';
+    const body = action === 'apply' ? { version: hostUpdate.data.latest } : action === 'check' ? {} : undefined;
+    const data = await api(path, body, action === 'apply' ? 180000 : 30000);
+    hostUpdate.data = data;
+    hostUpdate.awaiting = false;
+    if (!hostUpdateActive()) {
+      hostUpdate.deadline = 0;
+      hostUpdate.timedOut = false;
+    }
+    if (action === 'check') {
+      if (data?.check_error) toast(`检查上游更新失败：${data.check_error}`, 'error');
+      else toast(data?.available ? `发现新版用户手册宿主 v${String(data.latest).replace(/^v/, '')}。`
+        : '用户手册宿主已是最新上游版本。', 'success');
+    }
+    if (action === 'apply' && data?.job?.state === 'done') toast('用户手册宿主已更新。', 'success');
+    if (action === 'apply' && data?.job?.state === 'failed') toast(`更新失败：${data.job.error}`, 'error');
+  } catch (error) {
+    if (error.status === 401) {
+      showLogin(error.message);
+      return;
+    }
+    // An interrupted POST may already have started the worker; read status
+    // instead of repeating an install request automatically.
+    if (!error.status && (action === 'apply' || hostUpdateActive())) hostUpdate.awaiting = true;
+    else hostUpdate.error = error.message;
+  } finally {
+    hostUpdate.loading = false;
+    hostUpdate.action = '';
+    renderHostUpdate();
+    scheduleHostUpdatePoll();
+  }
+}
+
+async function loadHostUpdate() {
+  if (!authenticated || hostUpdate.loading) return;
+  hostUpdate.loading = true;
+  try {
+    hostUpdate.data = await api('/api/host/updates');
+  } catch (error) {
+    if (error.status === 401) {
+      showLogin(error.message);
+      return;
+    }
+    hostUpdate.error = error.message;
+  } finally {
+    hostUpdate.loading = false;
+    renderHostUpdate();
+    scheduleHostUpdatePoll();
+  }
+}
+
+function refreshHostUpdate() { return requestHostUpdate(); }
+function checkHostUpdate() { return requestHostUpdate('check'); }
+function applyHostUpdate() { return requestHostUpdate('apply'); }
+
+function retryHostUpdateConnection() {
+  if (hostUpdate.loading || !authenticated) return;
+  hostUpdate.timedOut = false;
+  hostUpdate.deadline = 0;
+  refreshHostUpdate();
+}
+
+function resetHostUpdatePanel() {
+  stopHostUpdatePolling();
+  Object.assign(hostUpdate, { data: null, loading: false, action: '', error: '',
+    awaiting: false, deadline: 0, timedOut: false });
+  renderHostUpdate();
+}
+
 /* ── 修改密码 ───────────────────────────────────────────────────────── */
 
 function clearPasswordErrors() {

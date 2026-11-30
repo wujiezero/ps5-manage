@@ -56,6 +56,9 @@ def _join(parent, name):
 class FileProxy:
     # Large writes are flushed to disk before the console answers.
     UPLOAD_TIMEOUT = 300
+    # usbnet answers on the adapter IP:80 in USB mode but on the native IP:9190
+    # without an adapter; the probe tries both before falling back to FTP.
+    FALLBACK_PORT = 9190
 
     def __init__(self, subnet, host='', port=FILE_PORT, timeout=10, ftp_port=FTP_PORT,
                  space_port=8888, read_roots=()):
@@ -65,6 +68,9 @@ class FileProxy:
         self.read_roots = tuple(read_roots or ())
         self.host = host
         self.port = port
+        # The port that actually answered, when it differs from the configured
+        # one; self.port itself never changes, so a re-probe always retries it.
+        self._detected_port = None
         self.ftp_port = ftp_port
         self.space_port = space_port
         self.timeout = timeout
@@ -90,18 +96,31 @@ class FileProxy:
         with self.backend_lock:
             if self.backend and time.monotonic() - self.backend_at < BACKEND_TTL:
                 return self._ftp_files() if self.backend == 'ftp' else None
-            try:
-                self._json('/fs/volumes', timeout=3)
+            answered = None
+            http_error = None
+            for port in dict.fromkeys((self.port, self.FALLBACK_PORT)):
+                try:
+                    self._json('/fs/volumes', timeout=3, port=port)
+                    answered = port
+                    break
+                except FileServiceError as exc:
+                    if http_error is None:
+                        http_error = exc
+            if answered is not None:
+                if answered != self.port:
+                    logging.info('file service on %s: using HTTP port %d', self.host, answered)
+                self._detected_port = answered
                 self.backend = 'http'
-            except FileServiceError as http_error:
+            else:
                 if not self.ftp_port:
-                    raise
+                    raise http_error
+                self._detected_port = None
                 try:
                     self._ftp_files().probe()
                 except FileServiceError:
                     self.backend = None
                     raise FileServiceError(
-                        f'PS5（{self.host}）上没有可用的文件服务：HTTP 端口 {self.port} 和 '
+                        f'PS5（{self.host}）上没有可用的文件服务：HTTP 端口 {self.port} / {self.FALLBACK_PORT} 和 '
                         f'FTP 端口 {self.ftp_port} 都无法连接。请在 PS5 上运行 zftpd（FTP）'
                         f'或 tom-ps5-usbnet 后重试。') from http_error
                 if self.backend != 'ftp':
@@ -131,15 +150,16 @@ class FileProxy:
         self.host = host
         self.last_error = None
         self.backend = None
+        self._detected_port = None
         return self.info()
 
     def base(self):
         if not self.host:
             raise FileServiceError('还没有选择 PS5 主机')
-        return f'http://{self.host}:{self.port}'
+        return f'http://{self.host}:{self._detected_port or self.port}'
 
     def info(self):
-        result = {'configured': bool(self.host), 'base': f'http://{self.host}:{self.port}' if self.host else '',
+        result = {'configured': bool(self.host), 'base': f'http://{self.host}:{self._detected_port or self.port}' if self.host else '',
                   'host': self.host or None, 'reachable': False, 'error': None, 'backend': None}
         if not self.host:
             return result
@@ -154,8 +174,8 @@ class FileProxy:
         return result
 
     # -- low level --
-    def _open(self, path, query=None, data=None, method='GET', headers=None, timeout=None):
-        url = self.base() + path
+    def _open(self, path, query=None, data=None, method='GET', headers=None, timeout=None, port=None):
+        url = f'http://{self.host}:{port}' + path if port else self.base() + path
         if query:
             url += ('&' if '?' in url else '?') + urllib.parse.urlencode(query)
         request = urllib.request.Request(url, data=data, method=method,
@@ -170,10 +190,10 @@ class FileProxy:
         except (urllib.error.URLError, socket.timeout, OSError) as exc:
             raise FileServiceError(f'无法连接 PS5 文件服务（{self.host}）：{exc}') from exc
 
-    def _json(self, path, query=None, data=None, method='GET', timeout=None):
+    def _json(self, path, query=None, data=None, method='GET', timeout=None, port=None):
         with self._open(path, query, (json.dumps(data).encode() if data is not None else None), method,
                         {'Content-Type': 'application/json'} if data is not None else None,
-                        timeout=timeout) as response:
+                        timeout=timeout, port=port) as response:
             body = response.read(4 << 20)
         if not body:
             return {}

@@ -14,7 +14,7 @@ from files import FileServiceError, FileProxy
 from nas import NasError, NasStore, SecretBox, TransferManager, check_connection, client_for, \
     clean_path, smb_available, unrar_engine_available
 from notify import Notifier, NotifyStore
-from power import EngineClient, PowerError, PowerManager
+from power import PairingStore, PowerError, PowerManager
 from game_services import GameServices, parse_cheat_zip, write_cheats
 from game_sources import plan_sources
 from library import Library, LibraryError
@@ -24,6 +24,8 @@ from pkg_host import PkgHost
 from ps5 import ConsoleError, HostManager
 from ps5_services import PortScanner
 from telemetry import ConsoleTelemetry
+from engine_telemetry import EngineTelemetry
+from usbnet import UsbnetClient
 
 MAX_JSON = 32 * 1024
 CHUNK = 64 * 1024
@@ -43,8 +45,8 @@ class ConsoleAPI:
         self.file_manager = settings.file_manager
         self.nas = NasStore(settings.data_dir / 'nas.json',
                             getattr(settings, 'secret_key_path', None))
-        self.engine = EngineClient(getattr(settings, 'engine_url', 'http://127.0.0.1:19113'))
-        self.game_services = GameServices(self.engine)
+        self.usbnet = UsbnetClient(candidates=self._usbnet_candidates)
+        self.game_services = GameServices(self.usbnet)
         # Started on the first PKG install; reachable only by the console and this host.
         host_ip = getattr(settings, 'host_ip', '') or '127.0.0.1'
         self.pkg_host = PkgHost(host_ip, getattr(settings, 'pkg_port', 8090), self.nas, client_for)
@@ -53,7 +55,8 @@ class ConsoleAPI:
                                          state_path=settings.data_dir / 'transfers.json',
                                          retries=getattr(settings, 'transfer_retries', 3),
                                          pkg_host=self.pkg_host)
-        self.power = PowerManager(self.engine, self.ps5.validate_ip)
+        self.power = PowerManager(self.usbnet, PairingStore(settings.data_dir / 'rp-pairings.json', self.nas.box),
+                                  self.ps5.validate_ip)
         # titles is attached by the server once its TitleCatalog exists.
         self.library = Library(self.files, settings.data_dir,
                                getattr(settings, 'game_dirs', None) or ('games', 'homebrew', 'etaHEN/games'))
@@ -61,8 +64,8 @@ class ConsoleAPI:
         self.notify_store = NotifyStore(settings.data_dir / 'notify.json', self.nas.box)
         self.notifier = Notifier(self.notify_store, state_path=settings.data_dir / 'notify-state.json')
         self.port_scanner = PortScanner(self.ps5.validate_ip)
-        self.telemetry = ConsoleTelemetry(self.engine, files=self.files, library=self.library,
-                                          data_dir=settings.data_dir)
+        self.telemetry = ConsoleTelemetry(self.usbnet, files=self.files, library=self.library,
+                                          data_dir=settings.data_dir, engine=EngineTelemetry())
         self.transfers.listeners.append(self.notifier.job_finished)
         self.transfers.listeners.append(self._migrated)
         if self.files.host:
@@ -72,6 +75,23 @@ class ConsoleAPI:
             # empty after every restart until someone presses "rescan".
             extra = [self.files.host] if self.files.host else []
             self.ps5.discovery.scan_in_background(extra)
+
+    def _usbnet_candidates(self):
+        """Alternate addresses of the same console: FileProxy's host first, then known hosts."""
+        hosts = []
+        if self.files.host:
+            hosts.append(self.files.host)
+        for host in self.ps5.discovery.snapshot().get('hosts') or []:
+            ip = str(host.get('ip') or '')
+            if ip:
+                hosts.append(ip)
+        valid = []
+        for ip in hosts:
+            try:
+                valid.append(self.ps5.validate_ip(ip))
+            except (ValueError, TypeError):
+                continue
+        return valid
 
     def _restore(self):
         try:
@@ -250,7 +270,7 @@ class ConsoleAPI:
     def _get_ps5_telemetry(self, handler):
         ip = self._primary_host(self._arg(handler, 'ip'))
         if not ip:
-            handler.send_body(200, {'host': '', 'engine_available': False, 'has_hw': False,
+            handler.send_body(200, {'host': '', 'usbnet_available': False, 'has_hw': False,
                                     'cpu': {}, 'memory': {}, 'volumes': [], 'game': {'running': False}})
             return
         force = self._arg(handler, 'force') in ('1', 'true', 'yes')
@@ -258,7 +278,7 @@ class ConsoleAPI:
             with self.telemetry.lock:
                 cached = self.telemetry.cache.get(ip)
             payload = dict(cached['data']) if cached else {
-                'host': ip, 'engine_available': True, 'has_hw': False,
+                'host': ip, 'usbnet_available': True, 'has_hw': False,
                 'cpu': {}, 'memory': {}, 'volumes': [], 'game': {'running': False},
             }
             payload.update(cached=True, skipped_busy=True)
@@ -353,7 +373,7 @@ class ConsoleAPI:
         handler.send_body(200, self.library.scan(refresh=refresh))
 
     def _get_library_apps(self, handler):
-        """What the ps5upload engine says is installed; never fails the page when the engine is away."""
+        """What the console's tom-ps5-usbnet says is installed; never fails the page when it is away."""
         host = self._arg(handler, 'host') or self.files.host
         if not host:
             handler.send_body(200, {'available': False, 'error': '还没有选择 PS5 主机', 'titles': []})
@@ -750,16 +770,13 @@ class ConsoleAPI:
 
     def _with_power(self, overview):
         """Add pairing / wake progress to each host; cheap local calls only."""
-        engine = self.power.engine_info()
-        paired = self.power.paired_hosts() if engine['available'] else set()
+        paired = self.power.store.hosts()
         with self.power.lock:
             jobs = {ip: dict(job) for ip, job in self.power.jobs.items()}
         for host in overview.get('hosts', []):
             power = host.setdefault('power', {})
             power['paired'] = host['ip'] in paired
-            power['engine'] = engine['available']
             power['job'] = jobs.get(host['ip'])
-        overview['power_engine'] = engine
         return overview
 
     def _ok(self, handler, result):

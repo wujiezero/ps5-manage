@@ -65,6 +65,47 @@
   本机服务事件不进 Top 列表）；`GET /api/activity/export?from=&to=`（CSV，UTF-8 带 BOM，最多 5 万行，
   以 `= + - @` 开头的单元格前加 `'` 防止表格软件当公式执行）；`POST /api/activity/history/clear`。
 - 配置备份不包含这个数据库。
+## WebKit 加载器（用户手册宿主）更新
+
+`server/host_updates.py` 只在管理员点击「设置 → WebKit 加载器 → 检查上游更新」时访问
+`api.github.com/repos/itsPLK/ps5-webkit-autoloader/releases/latest`，要求是正式发布、附件为
+`webkit-autoloader-host_v<版本>.py`，并带 GitHub 发布的 `digest: sha256:...`；检查结果缓存在
+`<data>/host-updates/release.json`，页面不自动轮询上游。
+
+更新时管理服务把校验过的新文件暂存到 `<data>/host-updates/<任务>/host.py`，再通过
+`systemd-run` 启动临时单元 `ps5-host-update-<任务>` 运行 `server/host_update_worker.py`。
+管理服务带 `ProtectSystem=strict`，不能写程序目录，实际替换在临时单元里完成：
+
+1. 再校验暂存文件的 SHA-256、大小和 `VERSION`；
+2. 运行 `python3 host.py --help`，确认现有 unit 用到的参数仍被支持；
+3. 备份旧 `host.py` 到 `<data>/host-updates/backup/`，原子替换目标文件；
+4. `systemctl restart <host unit>` 并要求连续保持 active；
+5. 成功写 `done`；重启失败或启动后退出则恢复备份、再次重启并写 `rolled_back`。
+   回滚也失败时写 `failed` 和 `rollback_error`，详情在 `journalctl -u ps5-host-update-<任务>`。
+
+目标 `host.py` 和 unit 名不是写死的：先读 `systemctl show -p ExecStart <host unit>` 的 argv，
+再退回标准路径 `program_dir/host.py`、`/opt/ps5-manage`、`/opt/ps5-jb-server`、
+`/opt/ps5-manager`、`/opt/ps5-host`。任务状态保存在 `<data>/host-updates/status.json`，
+管理服务重启后页面仍能读到；超过 180 秒没有进展且临时单元已退出时，按实际安装的版本判定
+`done` / `rolled_back` / `failed`，避免永远卡在「更新中」。
+
+## 概览硬件读数
+
+`server/telemetry.py` 读 tom-ps5-usbnet 的 `/mgmt/hw` 与 `/fs/volumes`。从 **usbnet 0.4.1** 起，硬件字段由主机
+payload 自己读取，不再需要可选的 ps5upload 引擎：
+
+| 字段 | usbnet 0.4.1 的来源 |
+| --- | --- |
+| CPU 频率 / 核心 | `sceKernelGetCpuCoreClock`，不可用时从 `/dev/mp1` 读 SMU 目标频率；`hw.ncpu` 给出 16 逻辑核心 |
+| 内存总量 / 占用 | `get_page_table_stats` 的页表 total/free；失败时退回 `hw.pagesize` × 页数 sysctl，再退回 16 GiB |
+| Swap / 常驻 | `vm.swap_total` / `vm.swap_avail` 与 `vm.stats.vm.v_wire_count` |
+| 温度 / 功耗 / 风扇 | Sony `sceKernel*` 传感器（原有字段） |
+| CPU 负载 | `sceKernelGetCpuUsageAll`；零售固件/部分版本不可用时返回 null，页面显示「—」 |
+
+payload 在 JSON 里带 `load_checked` / `checked`，表示已经尝试过对应读取；`server/telemetry.py` 保留这两个标志。
+`server/engine_telemetry.py` 是可选的旧 payload（0.4.0 及更早）兼容兜底：只有这些标志不存在且字段为空时才访问
+本机 ps5upload 引擎；0.4.1 的响应不会发起任何引擎请求，后续可删除这个兜底。
+
 ## PS5 控制通道
 
 | 组件 | 端口 | 协议 |
@@ -102,14 +143,16 @@
   `HTTP/1.1 200 Ok`（开机）或 `620 Server Standby`（待机）；无回复视为关机或未开启遥控游玩。
   扫描时对子网广播，`host-name` / `system-version` 用于显示主机名与固件。
 - 唤醒必须是 wake-login：DDP WAKEUP 后主机处于“等待遥控游玩客户端”状态，5 分钟没有会话就以
-  `RemotePlayConnectTimeout` 退回待机。会话与登录由 PS5Upload 引擎实现（独立进程，GPL-3.0），
-  本服务 `server/power.py` 只在 127.0.0.1 调用它的 `/api/ps5/power/{pair,wake-login,control}`，
-  唤醒在后台线程执行，期间用 DDP 报告“正在启动 / 正在登录”，页面轮询 `/api/ps5/power`。
-- 进入待机：引擎经 PS5 上 ps5upload 插件（AVA1 9120）调用 `sceSystemStateMgrEnterStandby`。
-- 配对：主机开机且插件在跑时由插件提供 PSN 账号并完成 PIN 握手（免 PIN）；否则用链接装置 PIN + 账号 ID。
-  密钥由引擎封存在 `/var/lib/private/ps5upload-engine`，本服务只读取“哪些主机已配对”。
-- 隔离：引擎绑定 0.0.0.0 并自行拒绝非回环请求；`ps5upload-engine.service` 以 DynamicUser 运行，
-  启动前加载 nft 表 `inet ps5upload_guard` 丢弃非 `lo` 的 19113 连接。
+  `RemotePlayConnectTimeout` 退回待机。会话与登录由本服务自己实现（`server/remoteplay.py`，
+  移植自 playactor，ISC）：`server/power.py` 的唤醒在后台线程执行，一边按约 2 秒间隔发 DDP WAKEUP
+  （DDP 报开机即停），一边建立遥控游玩控制会话并登录（会话初始化只进行一次，主机未启动完时
+  只重试控制连接），期间用 DDP 报告“正在启动 / 正在登录”，页面轮询 `/api/ps5/power`。
+- 进入待机：优先经 PS5 上 tom-ps5-usbnet 的 `POST /mgmt/power/standby`（插件直接调用
+  `sceSystemStateMgrEnterStandby`，无需配对）；插件不在时退回遥控游玩会话的 Standby 命令。
+- 配对：主机开机且 tom-ps5-usbnet 在跑时由它的 `POST /mgmt/rp/pin` 生成 PIN 并提供 PSN 账号
+  （免输 PIN，`pending` 时最多重试 3 次，结束后尽力 `POST /mgmt/rp/cancel`）；否则用链接装置 PIN + 账号 ID。
+  密钥用 NAS 同一把 SecretBox 密钥封存在 `<data>/rp-pairings.json`（0600，按主机 IP 作 AAD），
+  页面只读取“哪些主机已配对”。
 - pldmgr 的 `/shutdown` 只退出 pldmgr 自身，不是关机。
 
 ## 插件仓库的上游更新与历史版本
@@ -166,8 +209,8 @@
 没有时（以及镜像游戏）取 ShadowMount+ 的 `/data/shadowmount/icon-cache/<编号>-*.jpg`，限 PNG / JPEG 文件头和 2 MiB，
 存到 `<data>/library-icons/`（最多 1000 张）。
 
-PKG 安装的游戏和「哪些文件夹注册过图标」来自 ps5upload 引擎的 `GET /api/ps5/apps/installed`（`GET /api/library/apps`，
-引擎不可用时返回 `available: false`，页面照常显示文件夹）。迁移（`server/migrate.py`）和卸载（`server/uninstall.py`）
+PKG 安装的游戏和「哪些文件夹注册过图标」来自主机 tom-ps5-usbnet 的 `GET /mgmt/apps`（`GET /api/library/apps`，
+usbnet 不可用时返回 `available: false`，页面照常显示文件夹）。迁移（`server/migrate.py`）和卸载（`server/uninstall.py`）
 是 `TransferManager` 的 `migrate` / `uninstall` 任务，和 NAS 任务共用一个队列，细节见 [文件管理](file-manager.md)。
 
 ## 会话与登录
@@ -203,7 +246,7 @@ PKG 安装的游戏和「哪些文件夹注册过图标」来自 ps5upload 引�
 | conntrack | `conntrack -C` 能否执行 |
 | PS5 网络指向 | 每台已知 PS5：最近的 DNS 记录里有没有它（主 DNS 指向本机）、连接表里有没有它的出网连接（默认网关指向本机） |
 | IPv6 绕过风险 | `ip -6 route show default` 非空时提示「可能」绕过（启发式） |
-| 可选组件 | 解压引擎、unrar 引擎、SMB、电源引擎是否可用（未装为「跳过」并给出安装参数），代理配置是否有效 |
+| 可选组件 | 解压引擎、unrar 引擎、SMB 是否可用（未装为「跳过」并给出安装参数），代理配置是否有效 |
 | 资源与服务 | 数据目录剩余空间（低于 200 MB 提示）、日志目录可写、三个 systemd 服务状态 |
 
 结果里只有状态、说明和建议，代理地址按 `netproxy.masked()` 隐去账号。`install.sh doctor` 复用其中不依赖服务运行的四项
@@ -240,7 +283,7 @@ Webhook 地址、Bark 设备密钥、ntfy 主题与令牌、Telegram 机器人�
 | `repo/payloads/*`、`repo/versions/<sha256>` | 勾选「包含插件文件」时加入 |
 | `manifest.json` | 格式版本、服务版本、时间、每个成员的大小和 SHA-256 |
 
-管理密码、会话、TLS 证书、活动历史、PS5Upload 配对密钥都不进备份。
+管理密码、会话、TLS 证书、活动历史、Remote Play 配对密钥都不进备份。
 
 - 含密钥的备份整体加密成 `.ps5bak`：文件头 `PS5JBBK1` + 版本 + scrypt 参数（N=2^15、r=8、p=1）+ 16 字节盐 + 12 字节 nonce，
   后面是 AES-256-GCM 密文和 16 字节标签，文件头作为附加认证数据。读取时只接受 N 在 2^14–2^17、r=8、p=1，

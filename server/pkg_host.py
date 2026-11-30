@@ -1,19 +1,19 @@
-"""Serve a PKG that lives on a NAS to the PS5 installer, without a local copy.
+"""Serve a PKG that lives on a NAS to the PS5's tom-ps5-usbnet, without a local copy.
 
-The PS5Upload engine accepts {"url": ...} as an install source; the console's
-installer (or, as a fallback, the engine's own proxy) then reads the package
-with HTTP Range requests. This module is that URL:
+usbnet's POST /mgmt/pkg/install accepts a URL; the console then reads the
+package with HTTP Range requests. This module is that URL:
 
     http://<host_ip>:<pkg_port>/p/<token>.pkg
 
 - One random token per install job, valid only while the job runs (and never
   longer than MAX_AGE); revoked as soon as the job ends.
-- Only the target PS5 and this host itself (the engine probes and may proxy)
-  may read it; everyone else gets 403, unknown tokens 404.
+- Only the target PS5 (the adapter IP can differ from the native one, so both
+  are allowed) and this host itself may read it; everyone else gets 403,
+  unknown tokens 404.
 - Read only: GET and HEAD, single byte ranges, nothing else. Every request
   opens its own NAS reader at the requested offset and streams 1 MiB chunks.
-- Strong ETag and Last-Modified, because the engine and the console check
-  that the file does not change between ranges.
+- Strong ETag and Last-Modified, because usbnet checks that the file does not
+  change between ranges.
 
 The listener starts on first use and stays up; with no published token it
 answers 404 to everything.

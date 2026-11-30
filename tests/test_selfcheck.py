@@ -103,7 +103,7 @@ class FakeProbes:
 def settings(**extra):
     base = dict(host_ip=HOST, subnet='192.0.2.0/24', dns_port=53, https_port=443, repo_port=8080,
                 cert_dir=Path('/etc/ps5-manage/tls'), data_dir=Path('/var/lib/ps5-manage'),
-                interface='eth0', upstream_dns='192.0.2.1', engine_url='http://127.0.0.1:19113')
+                interface='eth0', upstream_dns='192.0.2.1')
     base.update(extra)
     return SimpleNamespace(**base)
 
@@ -211,12 +211,11 @@ class CheckTests(unittest.TestCase):
 
     def test_missing_components_are_skipped_with_install_hints_and_proxy_is_masked(self):
         status = netproxy.status({'HTTPS_PROXY': 'http://user:hunter2-secret@192.0.2.3:3128'})
-        probes = FakeProbes(found={'libarchive': False, 'unrar': False, 'smb': True}, engine=None,
+        probes = FakeProbes(found={'libarchive': False, 'unrar': False, 'smb': True},
                             proxy_status=status)
         outcome = single('components', context(probes))
         self.assertEqual(outcome['status'], 'skip')
         self.assertIn('--with-extract', outcome['fix'])
-        self.assertIn('--with-power-engine', outcome['fix'])
         self.assertNotIn('hunter2', json.dumps(outcome, ensure_ascii=False))
         self.assertIn('***@', outcome['detail'])
 

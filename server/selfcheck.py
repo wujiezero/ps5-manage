@@ -111,10 +111,6 @@ class Probes:
             found['smb'] = False
         return found
 
-    def engine_version(self, url):
-        from power import EngineClient
-        return EngineClient(url, timeout=2).version()
-
     def proxy(self):
         import netproxy
         return netproxy.status()
@@ -359,15 +355,9 @@ def check_ipv6(ctx):
 
 def check_components(ctx):
     found = ctx.probes.modules()
-    engine_url = ctx.get('engine_url', 'http://127.0.0.1:19113')
-    try:
-        found['engine'] = bool(ctx.probes.engine_version(engine_url))
-    except Exception:
-        found['engine'] = False
     labels = (('libarchive', '解压引擎', 'install.sh --with-extract'),
               ('unrar', 'unrar 引擎', 'install.sh --with-extract（另需 libunrar5、rclone、fuse3）'),
-              ('smb', 'SMB', 'sudo apt install python3-smbc'),
-              ('engine', '电源引擎', 'install.sh --with-power-engine'))
+              ('smb', 'SMB', 'sudo apt install python3-smbc'))
     parts = [f'{label}{"可用" if found.get(key) else "未安装"}' for key, label, _ in labels]
     fixes = [f'{label}：{how}' for key, label, how in labels if not found.get(key)]
     status = 'ok' if not fixes else 'skip'

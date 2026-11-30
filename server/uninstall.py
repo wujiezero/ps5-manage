@@ -4,12 +4,12 @@ TransferManager runs these as 'uninstall' jobs. Two kinds of game:
 
 - a game folder or image file (.ffpfsc and friends) on /data, /mnt/ext* or
   /mnt/usb* (what the library lists): its home-screen entry is removed through
-  the ps5upload engine, but only when the engine says the title was registered
+  the console's tom-ps5-usbnet, but only when usbnet says the title was registered
   from this very folder (for an image: from a ShadowMount+ image mount); a PKG
   install or a registration from another copy of the same title is left alone.
   Then the folder or file is deleted through FileProxy;
-- a PKG install (origin 'pkg' in the engine's list): the engine runs Sony's
-  uninstall (sceAppInstUtilAppUninstall), which removes the app and its icon.
+- a PKG install (origin 'pkg' in usbnet's list): usbnet runs Sony's uninstall
+  (sceAppInstUtilAppUninstall), which removes the app and its icon.
 
 Afterwards, optionally, the title's cheat files under /data/etaHEN/cheats and its
 save folders (/user/home/<user>/savedata_prospero|savedata/<title>, through the
@@ -155,12 +155,12 @@ class UninstallJobs:
             except Exception as exc:
                 engine_error = str(exc)[:200]
         elif title:
-            engine_error = '没有配置 ps5upload 引擎'
+            engine_error = 'PS5 上没有运行 tom-ps5-usbnet'
         entries = [item for item in (installed or {}).get('titles', []) if item['title'] == title]
         unregister = False
         if job['origin'] == 'pkg':
             if installed is None:
-                raise UninstallError(f'卸载 PKG 安装的游戏需要 ps5upload 引擎：{engine_error}')
+                raise UninstallError(f'卸载 PKG 安装的游戏需要 PS5 上运行 tom-ps5-usbnet：{engine_error}')
             if not any(item['origin'] == 'pkg' for item in entries):
                 raise UninstallError(f'主机上没有以 PKG 安装的 {title}，请刷新后重试')
             unregister = True
@@ -202,7 +202,7 @@ class UninstallJobs:
         if job['delete_saves'] and title:
             self._set(job, phase='saves')
             if services is None or installed is None:
-                self._uninstall_note(job, 'warnings', f'存档没有删除：需要 ps5upload 引擎（{engine_error}）')
+                self._uninstall_note(job, 'warnings', f'存档没有删除：需要 PS5 上运行 tom-ps5-usbnet（{engine_error}）')
             else:
                 try:
                     self._delete_saves(job, services)

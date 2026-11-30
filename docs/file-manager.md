@@ -127,13 +127,13 @@ PS5 上的 ShadowMount+ 只认两种形态：单文件镜像（`PPSAxxxxx.ffpfsc
 2. `POST /api/nas/extract {id, path|paths, dest, mode, auto_register, host, title}`：`mode` 为 `install`（在 `dest` 下新建游戏文件夹）或
    `merge`（把内容覆盖进 `dest` 这个已有游戏文件夹）。服务会先只读规划选中的源，补齐同组分卷；`install` 时按归档内
    `eboot.bin + sce_sys/param.json|param.sfo` 的真实元数据定位游戏根，无论外面有几层 wrapper，最终固定为
-   `dest/<title ID>/`。`auto_register` 默认开启，解压成功后调用本机 ps5upload engine 的 `/api/ps5/app/register`
+   `dest/<title ID>/`。`auto_register` 默认开启，解压成功后调用主机 tom-ps5-usbnet 的 `POST /mgmt/apps/register`
    添加主屏幕图标；注册失败不会撤销已完成的文件安装，而是以 `done_with_warnings` 返回。
 3. 任务里各分卷依次 `client.open()`，拼成一条字节流交给 libarchive（`stream_reader`）；每解出一个文件就直接
    `FileProxy.upload` 到 PS5 上的 `<父目录>/.extract-<任务 ID>/…`，不落服务器磁盘。进度按已读取的压缩包字节计。
 4. 全部写完后：按真实游戏根目录执行一次同盘改名到 `dest/<title ID>`；旁边的 `.pkg`/金手指 ZIP 作为独立 sidecar 保留，README 等无关 wrapper 文件丢弃；合并模式逐项覆盖。
-   同盘改名是瞬间完成的。任何失败或取消都删除整个 `.extract-*` 目录。PKG-only 归档不会被伪装成可运行 dump，应走 ps5upload 的
-   `/api/pkg/install` 并等待 `phase=done, verdict=installed`；金手指 ZIP 只会被安全解析并给出 etaHEN 文件布局计划，SHN/MC4 不会被错误当 JSON 导入。
+   同盘改名是瞬间完成的。任何失败或取消都删除整个 `.extract-*` 目录。PKG-only 归档不会被伪装成可运行 dump，应走 tom-ps5-usbnet 的
+   `POST /mgmt/pkg/install` 并等待 `/fs/job` 报 `done`；金手指 ZIP 只会被安全解析并给出 etaHEN 文件布局计划，SHN/MC4 不会被错误当 JSON 导入。
 
 **为什么要有自己的包头解析器（`Rar5Scanner`）**：Debian 12 的 libarchive 3.6.2 读固实（solid）多卷包时会
 静默少掉最后几个条目且不报错（2026-11-10 用 `archive_read_open_filenames` 复现，与拼接方式无关）。解析器与
@@ -178,39 +178,32 @@ CUSA36464.rar（32 MB 字典，libarchive）64 MB/s；CUSA20499（4 GB 字典，
 
 ## PKG 安装与金手指导入
 
-**调研结论（2026-11-12 按当时的 PS5Upload 引擎 v12.4.2 源码；2026-11-20 在 v12.6.14 引擎二进制里复核，
-接口与字段仍在，未在运行中的引擎上探测）**：
-`engine/crates/ps5upload-engine/src/install/deliver.rs` 的安装源是
-`enum Source { ConsolePath, HostFile, Remote { connection, path }, Url }`，按 snake_case 序列化，
-所以 `POST /api/pkg/install` 的 `source` 可以写成 `{"url": "http://…"}`，即计划里的**方案 A**，
-不需要把 PKG 先落到本机或 PS5 上。
+**安装传输（usbnet 管理接口，需 0.4.0+）**：`POST /mgmt/pkg/install` 的表单 `url` 指向本服务
+`server/pkg_host.py` 在 `[ps5] pkg_port`（默认 8090，0 关闭）上开的只读端点，不需要把 PKG 先落到本机或 PS5 上。
 
-- 引擎先用 `Range: bytes=0-0` 探测，要求 206 + `Content-Range` 里的总长度，之后带 `If-Range` /
-  `Last-Modified` 分段读；地址超过 127 个字符时引擎会自己做短链。
-- 主机能直接访问该地址时由主机自己拉取；不行时（`options.proxy_link = true`）由引擎中转。
-- 状态：`GET /api/pkg/install/status?job=` 返回 `phase`（resolve / deliver / install / verify / done / failed）、
-  `verdict`（installed / may_not_launch / failed / unverified）、`metrics.served_bytes` 和 `reason`（如 busy）。
-  取消：`POST /api/pkg/install/stop {job}`。
-
-**实现**：`server/pkg_host.py` 在 `[ps5] pkg_port`（默认 8090，0 关闭）上开一个只读端点，
-首次安装时才开始监听。每个任务一个随机令牌（`/p/<令牌>.pkg`），任务结束立即作废，最长 24 小时；
-只接受目标 PS5、本机回环和本机地址（引擎中转时的来源）；只有 GET / HEAD 和单段 Range，
-每个请求按偏移从 NAS 重新打开（WebDAV 用 Range，SMB 用 seek，FTP 用 REST），不占本机磁盘。
-任务卡片显示「准备 → 传输 → 安装 → 确认」：resolve → 准备，deliver → 传输，install → 安装，verify → 确认。
-`may_not_launch` 记为「完成（有提醒）」，引擎正忙记为可重试的失败。超时按大小估算（约 2 MiB/s 加 5 分钟，至少 10 分钟），
-超时或取消都会请求引擎停止。
+- usbnet 先用 `Range` 探测，校验 PKG 头、总长度与 ETag，之后每个安装器区间一次 GET、带 `If-Range`
+  流式转发；中途断线按已收偏移重连续传，ETag 变了按 `source_changed` 失败。usbnet 优先经 USB 网卡
+  拉取，所以允许的来源要同时包含主机的 native IP 和 USB 网卡 IP。
+- 每个任务一个随机令牌（`/p/<令牌>.pkg`），任务结束立即作废，最长 24 小时；只有 GET / HEAD 和单段
+  Range，每个请求按偏移从 NAS 重新打开（WebDAV 用 Range，SMB 用 seek，FTP 用 REST），不占本机磁盘。
+  `public_ip` 是回环地址时拒绝发起安装（提示配置 `[network] host_ip`）。
+- 进度与取消：轮询 `GET /fs/job`（`kind == 'pkg'`），`detail == 'promoting'` 显示为「安装」，
+  已传字节大于 0 显示为「传输」，否则「准备」；取消发 `POST /fs/cancel`。`no_space` / `bad_pkg` /
+  `source_unreachable` / `source_failed` / `source_changed` / `install_refused` 各有中文原因；
+  `busy`（usbnet 正在执行另一个任务）记为可重试的失败。超时按大小估算（约 2 MiB/s 加 5 分钟，
+  至少 10 分钟），超时或取消都会请求主机停止。
 
 接口：`GET /api/nas/plan?id=&paths=` 预览选中项的类型（archive / folder / package）和同目录金手指；
 `POST /api/nas/install {id, paths, dest, mode, host, cheats}` 按类型分发：RAR 走流式解压，
-已解压文件夹走传输 + 注册，PKG 走引擎安装。`/api/nas/extract` 保持不变。
+已解压文件夹走传输 + 注册，PKG 走 usbnet 安装。`/api/nas/extract` 保持不变。
 
-**金手指**不经过引擎：`POST /api/nas/cheats {id, path, title?, version?}` 从 NAS 读 ZIP（≤16 MiB）进内存，
+**金手指**不经过 usbnet：`POST /api/nas/cheats {id, path, title?, version?}` 从 NAS 读 ZIP（≤16 MiB）进内存，
 `POST /api/files/cheats?title=&version=` 直接收浏览器上传的 ZIP（原始请求体，≤16 MiB）。两者都按
 etaHEN 的布局（`json` / `shn` / `mc4`）把文件写到 `/data/etaHEN/cheats/<格式>/<文件名>`，逐级建目录、同名覆盖；
 路径穿越、缺少标题 ID、标题 ID 与所选游戏不符的成员只记提醒。解压安装时可勾选「同时导入金手指」，
 失败只把任务标成「完成（有提醒）」。导入后要在 etaHEN 里重新加载金手指才会生效。
 
-**需真机验证**：装一个真实 PKG 并能启动（主机直连与引擎中转两种情况）；导入一份金手指后 etaHEN 能识别。
+**需真机验证**：装一个真实 PKG 并能启动（native IP 与 USB 网卡两条路径）；导入一份金手指后 etaHEN 能识别。
 
 ## PS5 → NAS 备份
 
@@ -253,7 +246,7 @@ WebDAV 的流式 `PUT` 不能在 401 质询后重发，所以写入前先用一�
    （扩展名不再是 `.ffpfsc` 等），ShadowMount+ / etaHEN 都不会扫到半截游戏；
 3. 校验：暂存副本的总字节数（文件夹还要文件数）必须与原来的一致；
 4. 同盘改名放到位，然后删除原来的那份（`keep_source` 时保留）；
-5. 以游戏编号命名的文件夹可在新位置重新注册主屏幕图标（ps5upload 引擎）；镜像游戏由 ShadowMount+ 自己挂载、注册。
+5. 以游戏编号命名的文件夹可在新位置重新注册主屏幕图标（主机 tom-ps5-usbnet）；镜像游戏由 ShadowMount+ 自己挂载、注册。
 
 第 4 步改名之前的任何失败或取消都删除暂存目录，原文件夹不动；`/fs/job` 报失败、10 分钟没有进展、连续 30 次读不到进度都算失败。
 改名之后游戏已完整在目标位置，原文件夹删不掉或注册失败只记为「完成（有提醒）」。失败的任务可以「重试」。
@@ -271,28 +264,27 @@ ShadowMount+ 是否自动卸下旧挂载、挂上新位置。
 `POST /api/library/uninstall {items, delete_cheats, delete_saves, host}`：`items` 里是游戏库的游戏 `{path}`（文件夹或镜像文件），
 或 PKG 安装的游戏 `{origin: "pkg", title}`；`delete_cheats` 默认开，`delete_saves` 默认关。
 
-用到 ps5upload 引擎的四个接口（2026-11-12 按 v12.4.16 源码核对，2026-11-20 在 v12.6.14 引擎二进制里确认这四个接口仍在，
-`engine/crates/ps5upload-engine` 与 `payload/src/register.c`）：
+用到主机 tom-ps5-usbnet 的四个管理接口（contract 见 tom-ps5-usbnet 的 README「管理接口」，需 0.4.0+）：
 
 | 接口 | 用途 |
 | --- | --- |
-| `GET /api/ps5/apps/installed?addr=` | 每个标题的 `origin`（`registered` / `pkg` / `system`）和注册时的 `source` 文件夹 |
-| `POST /api/ps5/app/unregister {addr, title_id}` | 本服务注册的文件夹游戏：卸下 nullfs、删 `mount.lnk` 和 `/user/appmeta/<id>`；然后调用 Sony 的 `sceAppInstUtilAppUninstall` 清掉主屏幕图标和 app.db 记录（PKG 安装的游戏就是整个卸载）。返回 `sony_uninstall_refused`、`still_present` |
-| `GET /api/ps5/saves/list?addr=` | 所有用户的存档文件夹 `/user/home/<8 位十六进制>/savedata_prospero/<编号>`（PS5）或 `…/savedata/<编号>`（PS4） |
-| `POST /api/ps5/fs/delete {addr, path}` | 只用来删上面这两种存档路径，且编号必须是所卸载的游戏（`game_services.SAVE_PATH`） |
+| `GET /mgmt/apps` | 每个标题的 `origin`（`registered` / `pkg` / `system`）和注册时的 `source` 文件夹 |
+| `POST /mgmt/apps/unregister?title_id=` | 本服务注册的文件夹游戏：卸下 nullfs、删 `mount.lnk` 和 `/user/appmeta/<id>`；然后调用 Sony 的 `sceAppInstUtilAppUninstall` 清掉主屏幕图标和 app.db 记录（PKG 安装的游戏就是整个卸载）。返回 `sony_uninstall_refused`、`still_present` |
+| `GET /mgmt/saves?title_id=` | 所有用户的存档文件夹 `/user/home/<8 位十六进制>/savedata_prospero/<编号>`（PS5）或 `…/savedata/<编号>`（PS4） |
+| `POST /mgmt/saves/delete?path=` | 只用来删上面这两种存档路径，且编号必须是所卸载的游戏（`game_services.SAVE_PATH`） |
 
 步骤：检查 → 移除图标 → 删除游戏文件夹（`FileProxy.delete`；超时后继续等文件夹消失，最多 30 分钟）→
 删除 `/data/etaHEN/cheats/{json,shn,mc4}/` 下文件名含该编号的文件 → （勾选时）删除存档。
 
-- 文件夹游戏只在引擎显示图标**是从这个文件夹注册的**（`origin == registered` 且 `source` 是这个文件夹或其下级）时才调用卸载接口；
+- 文件夹游戏只在 usbnet 显示图标**是从这个文件夹注册的**（`origin == registered` 且 `source` 是这个文件夹或其下级）时才调用卸载接口；
   同编号的图标属于另一份游戏或 PKG 安装时保留不动，任务里提醒。没注册过图标的文件夹直接删除。
-- 镜像游戏：引擎显示该编号是从 ShadowMount+ 的镜像挂载（`image_backed`，`source` 在 `/mnt/shadowmnt/` 下）注册的时候移除图标，
+- 镜像游戏：usbnet 显示该编号是从 ShadowMount+ 的镜像挂载（`image_backed`，`source` 在 `/mnt/shadowmnt/` 下）注册的时候移除图标，
   然后删除镜像文件。
 - 移除图标失败（例如游戏正在运行、卸载 nullfs 失败）时任务失败，什么都不删。
 - 主机拒绝卸载或卸载后仍在「设置 → 存储」里列出：PKG 游戏记为失败；文件夹游戏照常删除，记为「完成（有提醒）」。
-- 引擎不可用时文件夹游戏仍会删除，图标和存档跳过并提醒；PKG 游戏需要引擎。系统应用（NPXS）不能卸载。
+- usbnet 不可用时文件夹游戏仍会删除，图标和存档跳过并提醒；PKG 游戏需要 usbnet。系统应用（NPXS）不能卸载。
 
-**需真机验证**：引擎的 `unregister` 对 ShadowMount+ 挂载的镜像游戏是否成功；直接删除存档文件夹后，「设置 → 存档数据」里是否还留有条目（存档数据库在
+**需真机验证**：usbnet 的 `unregister` 对 ShadowMount+ 挂载的镜像游戏是否成功；直接删除存档文件夹后，「设置 → 存档数据」里是否还留有条目（存档数据库在
 `/system_data/savedata_prospero/<用户>/db/user/savedata.db`，本服务不改它）；FTP 后备删除一个几万文件的游戏文件夹要多久。
 
 ## 游戏名称（标题 ID → 游戏名）

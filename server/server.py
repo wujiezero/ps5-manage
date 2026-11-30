@@ -37,6 +37,7 @@ from titles import TitleCatalog, proxy_reader
 from dns_service import DNSPolicy, LimitedThreads, diagnostic_error, start_dns
 from policy import ConfigStore, Firewall, LOCAL_DOMAINS
 from plugin_updates import PluginUpdates, PluginUpdateError
+from host_updates import HostUpdates, HostUpdateError
 from version import VERSION, WEB_FILE_PATTERN, version_info
 from updates import UpdateManager, UpdateError, ACTIVE as UPDATE_ACTIVE
 
@@ -1006,6 +1007,13 @@ class AdminHandler(BaseHTTPRequestHandler):
         else:
             self.send_body(200, updater.status())
 
+    def get_host_updates(self):
+        updater = getattr(self.server.app, 'host_updates', None)
+        if updater is None:
+            self.send_body(503, {'error': '用户手册宿主更新未启用'})
+        else:
+            self.send_body(200, updater.status())
+
     def get_state(self):
         try:
             self.send_body(200, {**self.server.app.state(), 'csrf': self.session['csrf']})
@@ -1270,6 +1278,22 @@ class AdminHandler(BaseHTTPRequestHandler):
                 raise UpdateError('请指定检查结果中的目标版本')
             self.send_body(200, updater.apply(body['version']))
 
+    def post_host_updates(self, body):
+        updater = getattr(self.server.app, 'host_updates', None)
+        if updater is None:
+            self.send_body(503, {'error': '用户手册宿主更新未启用'})
+            return
+        if self.path.split('?', 1)[0].endswith('/check'):
+            self.send_body(200, updater.check())
+            return
+        if set(body) != {'version'} or not isinstance(body.get('version'), str):
+            raise HostUpdateError('请指定检查结果中的目标版本')
+        service = getattr(self.server.app, 'updates', None)
+        if service is not None and (service.status().get('job') or {}).get('state') in UPDATE_ACTIVE:
+            self.send_body(409, {'error': '管理服务正在升级，请完成后再更新用户手册宿主'})
+            return
+        self.send_body(200, updater.apply(body['version']))
+
     def post_logout(self, body):
         self.server.auth.logout(self.token())
         self.send_body(200, {'ok': True}, cookie='ps5_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax')
@@ -1522,6 +1546,7 @@ CONSOLE_PREFIXES = ('/api/ps5', '/api/files', '/api/nas', '/api/transfers', '/ap
 GET_ROUTES = {
     '/api/version': Route('get_version', auth=None, exact=True),
     '/api/updates': Route('get_updates', exact=True),
+    '/api/host/updates': Route('get_host_updates', exact=True),
     '/api/state': Route('get_state', exact=True),
     '/api/repo': Route('get_repo', exact=True),
     '/api/titles': Route('handle_titles'),
@@ -1556,6 +1581,8 @@ POST_ROUTES = {
     '/api/allow': _json_route('post_allow'),
     '/api/updates/check': _json_route('post_updates'),
     '/api/updates/apply': _json_route('post_updates'),
+    '/api/host/updates/check': _json_route('post_host_updates'),
+    '/api/host/updates/apply': _json_route('post_host_updates'),
     '/api/repo/upstream/check': _json_route('post_upstream_check'),
     '/api/repo/update': _json_route('post_repo_update', tracked=True),
     '/api/repo/delete': _json_route('post_repo_delete', tracked=True),
@@ -1655,6 +1682,16 @@ def diagnostic_report(server):
             job = status.get('job') or {}
             lines.append('服务更新：最新 {} · 任务 {} {}'.format(
                 status.get('latest') or '未检查', job.get('state') or '无', job.get('error') or '').rstrip())
+        except Exception:
+            pass
+    host_updater = getattr(app, 'host_updates', None)
+    if host_updater is not None:
+        try:
+            status = host_updater.status()
+            job = status.get('job') or {}
+            lines.append('WebKit 加载器：当前 {} · 上游 {} · 任务 {} {}'.format(
+                status.get('current') or '未知', status.get('latest') or '未检查',
+                job.get('state') or '无', job.get('error') or '').rstrip())
         except Exception:
             pass
     checker = getattr(app, 'selfcheck', None)
@@ -1776,6 +1813,9 @@ def main():
     admin.plugin_updates = PluginUpdates(admin.repo, data / 'plugin-upstream.json',
                                          url=settings.plugin_upstream)
     admin.app.updates = UpdateManager(data, busy=lambda: update_busy(admin.app.console))
+    program_dir = Path(__file__).resolve().parent
+    host_unit = admin.app.units()['host']['name'] + '.service'
+    admin.app.host_updates = HostUpdates(data, unit=host_unit, program_dir=program_dir)
     admin.credentials_path = data / 'credentials.json'
     admin.static_dir = settings.static_dir
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

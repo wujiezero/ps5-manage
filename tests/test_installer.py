@@ -44,6 +44,14 @@ def load_installer():
     return module
 
 
+class ComponentVersionTests(unittest.TestCase):
+    def test_web_updated_component_version_is_read_from_header(self):
+        module = load_installer()
+        self.assertEqual(module.component_version(b'#!/usr/bin/env python3\nVERSION = "0.8.5"\n'),
+                         (0, 8, 5))
+        self.assertEqual(module.component_version(b'#!/usr/bin/env python3\n'), ())
+
+
 class InstallerDryRunTests(unittest.TestCase):
     def run_installer(self, *args):
         return subprocess.run([sys.executable, str(INSTALLER), *args],

@@ -65,12 +65,16 @@ function showSection(section, options = {}) {
   $('app-rollback').hidden = section !== 'policy';
   $('app-upload').hidden = section !== 'repository';
   $('app-refresh').hidden = !(section === 'overview' || section === 'activity' || section === 'repository');
+  const refreshRate = $('overview-refresh-rate-wrap');
+  if (refreshRate) refreshRate.hidden = section !== 'overview';
   window.scrollTo({ top: 0, behavior: 'auto' });
   // 路由变化时把焦点移到页面标题：既不画整列焦点框，也让读屏软件读到新页面。
   if (options.moveFocus && !dialogsOpen()) {
     const title = $('app-title');
     if (title) title.focus({ preventScroll: true });
   }
+  if (section === 'overview') startOverviewAutoRefresh({ immediate: !overviewTelemetryAt });
+  else stopOverviewAutoRefresh();
   if (section === 'activity' && !activity.loaded) refreshActivity();
   if (section === 'repository' && !repo.loaded) refreshRepo();
   if (section === 'library' && !library.loaded) loadLibrary();
@@ -79,6 +83,7 @@ function showSection(section, options = {}) {
     if (!notifyState.loaded) loadNotify();
     if (!updates.current) loadVersion();
     refreshUpdates();
+    loadHostUpdate();
     startLogs();
   } else stopLogs();
   if (section === 'ps5') {
@@ -122,6 +127,7 @@ function showLogin(message = '', clearDraft = false) {
   csrf = '';
   stopPolling();
   stopUpdatePolling();
+  stopOverviewAutoRefresh();
   stopLogs();
   updates.generation += 1;
   Object.assign(updates, { data: null, loading: false, action: '', error: '', reconnect: false,
@@ -142,6 +148,7 @@ function showLogin(message = '', clearDraft = false) {
   resetActivityPanel();
   resetPs5Panel();
   resetFilesPanel();
+  resetHostUpdatePanel();
   if (location.hash) {
     try { history.replaceState(null, '', location.pathname); } catch { /* ignore */ }
   }
@@ -197,6 +204,7 @@ function updateControls() {
   updatePs5Controls();
   updateFilesControls();
   renderUpdates();
+  renderHostUpdate();
 }
 
 function updateRepoControls() {

@@ -14,6 +14,15 @@ const UPDATE_STATE_LABELS = { queued: '等待更新', downloading: '正在下载
   done: '更新完成', rolled_back: '更新未完成，已回滚到原版本', failed: '更新失败' };
 const updates = { current: '', data: null, loading: false, action: '', error: '', reconnect: false,
   awaiting: false, deadline: 0, timedOut: false, timer: null, generation: 0 };
+const HOST_UPDATE_POLL_MS = 2000;
+const HOST_UPDATE_TIMEOUT_MS = 2 * 60 * 1000;
+const HOST_UPDATE_ACTIVE_STATES = new Set(['queued', 'downloading', 'backing_up', 'installing', 'restarting', 'verifying']);
+const HOST_UPDATE_STATE_LABELS = { queued: '等待更新', downloading: '正在下载上游版本',
+  backing_up: '正在备份旧版宿主', installing: '正在替换宿主',
+  restarting: '正在重启用户手册服务', verifying: '正在确认服务状态',
+  done: '更新完成', rolled_back: '更新未完成，已回滚到原版本', failed: '更新失败' };
+const hostUpdate = { data: null, loading: false, action: '', error: '', timer: null,
+  awaiting: false, deadline: 0, timedOut: false };
 const PASSWORD_MIN = 10;
 const PASSWORD_SUCCESS = '密码已更新，其它设备上的登录已失效';
 const UPLOAD_MAX = 64 * 1024 * 1024;

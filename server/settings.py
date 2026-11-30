@@ -87,7 +87,6 @@ class Settings:
     game_dirs: tuple = DEFAULT_GAME_DIRS
     # Extra read-only console folders for PS5 -> NAS backups; empty by default (paths unconfirmed).
     backup_roots: tuple = ()
-    engine_url: str = 'http://127.0.0.1:19113'
     ps5_control: bool = True
     file_manager: bool = True
     max_upload: int = 64 << 20          # plugin repository uploads (held in memory)
@@ -173,7 +172,6 @@ class Settings:
             pkg_port=max(0, min(65535, int(pick('ps5', 'pkg_port', 'PS5JB_PKG_PORT', 8090)))),
             game_dirs=tuple(clean_dirs(pick('ps5', 'game_dirs', 'PS5JB_GAME_DIRS', list(DEFAULT_GAME_DIRS)))),
             backup_roots=tuple(clean_roots(pick('ps5', 'backup_roots', 'PS5JB_BACKUP_ROOTS', []))),
-            engine_url=str(pick('ps5', 'engine_url', 'PS5JB_ENGINE_URL', 'http://127.0.0.1:19113')),
             ps5_control=flag('ps5', 'control', 'PS5JB_PS5_CONTROL', True),
             file_manager=flag('ps5', 'file_manager', 'PS5JB_FILE_MANAGER', True),
             max_upload=int(pick('limits', 'max_upload', 'PS5JB_MAX_UPLOAD', 64 << 20)),
