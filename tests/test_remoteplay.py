@@ -90,14 +90,29 @@ class FakeConsole:
         self.packets = []
         self.udp_seen = []
         self._stop = threading.Event()
-        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.udp.bind(('127.0.0.1', 0))
+        # UDP and TCP do not share a port namespace. Pick a free TCP port
+        # first (the bind that used to fail under load), then retry if the
+        # same UDP port is already taken.
+        last_error = None
+        for _ in range(50):
+            tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            tcp.bind(('127.0.0.1', 0))
+            port = tcp.getsockname()[1]
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                udp.bind(('127.0.0.1', port))
+            except OSError as exc:
+                last_error = exc
+                udp.close()
+                tcp.close()
+                continue
+            self.tcp, self.udp, self.port = tcp, udp, port
+            break
+        else:
+            raise last_error
         self.udp.settimeout(0.5)
-        self.port = self.udp.getsockname()[1]
-        self.tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.tcp.bind(('127.0.0.1', self.port))
         self.tcp.listen(8)
         self.tcp.settimeout(0.5)
         self.threads = [threading.Thread(target=self._udp_loop, daemon=True),
