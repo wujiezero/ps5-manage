@@ -295,6 +295,24 @@
 .files-table td.files-time-col { color: var(--mut); font-size: 0.75rem; text-align: right; font-variant-numeric: tabular-nums; }
 .files-name { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
 .files-name .icon { flex: 0 0 auto; color: var(--faint); }
+.nas-order-badge {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 99px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1;
+}
+.nas-order-badge[hidden] { display: none; }
+.nas-install-seq { margin-top: 12px; }
+.nas-install-seq .ps5-seq-row { grid-template-columns: 28px minmax(0, 1fr) auto; }
 .nas-row-action { flex: 0 0 auto; margin-left: auto; }
 .files-name .icon.folder,
 .files-dest-item .icon.folder { color: var(--warn); fill: var(--warn-soft); stroke: currentColor; }

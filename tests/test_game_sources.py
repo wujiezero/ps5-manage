@@ -123,6 +123,19 @@ class SourceTests(unittest.TestCase):
     def test_multiple_packages_require_explicit_choice(self):
         self.rejects(FakeClient(['/dl/base.pkg', '/dl/update.pkg']), ['/dl'], '多个.*PKG')
 
+    def test_multiple_explicit_packages_preserve_selection_order(self):
+        client = FakeClient(['/dl/CUSA12345_dlc.pkg', '/dl/CUSA12345_base.pkg', '/dl/CUSA12345_patch.fpkg',
+                             '/dl/readme.txt'])
+        result = self.plan(client, ['/dl/CUSA12345_base.pkg', '/dl/CUSA12345_patch.fpkg', '/dl/CUSA12345_dlc.pkg'])
+        self.assertEqual(result['kind'], 'package')
+        self.assertEqual(result['path'], '/dl/CUSA12345_base.pkg')
+        self.assertEqual(result['paths'], [
+            '/dl/CUSA12345_base.pkg', '/dl/CUSA12345_patch.fpkg', '/dl/CUSA12345_dlc.pkg',
+        ])
+        self.assertEqual([item['path'] for item in result['items']], result['paths'])
+        self.assertEqual(result['title_hint'], 'CUSA12345')
+        self.rejects(client, ['/dl/CUSA12345_base.pkg', '/dl/readme.txt'], 'PKG')
+
     def test_missing_volume_rejected(self):
         self.rejects(FakeClient(['/dl/game.part02.rar']), ['/dl/game.part02.rar'], '缺少分卷')
 

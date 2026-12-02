@@ -1067,6 +1067,8 @@ class TransferManager(MigrationJobs, UninstallJobs):
     BACKUP_MODES = ('mirror', 'snapshot')
     # Largest cheat ZIP read from the NAS into memory.
     CHEAT_ZIP_LIMIT = 16 << 20
+    PACKAGE_BATCH_LIMIT = 50
+    EXTRACT_BATCH_LIMIT = 20
 
     # Waits before the 1st, 2nd, 3rd… automatic retry of one file (seconds).
     RETRY_DELAYS = (2, 5, 15)
@@ -1244,8 +1246,7 @@ class TransferManager(MigrationJobs, UninstallJobs):
         self._enqueue(job)
         return self.snapshot_one(ident)
 
-    def start_package(self, nas_id, path, host=None, title=''):
-        """Queue a PKG install: the console reads the file from the NAS through pkg_host."""
+    def _validate_package_env(self, host):
         if self.game_services is None or self.pkg_host is None:
             raise ValueError('PKG 安装不可用：需要 PS5 上运行 tom-ps5-usbnet')
         if not getattr(self.pkg_host, 'enabled', True):
@@ -1253,37 +1254,66 @@ class TransferManager(MigrationJobs, UninstallJobs):
         public_ip = str(getattr(self.pkg_host, 'public_ip', '') or '')
         if public_ip.startswith('127.') or public_ip in ('', '0.0.0.0', '::1'):
             raise ValueError('PKG 安装需要配置本机局域网地址（[network] host_ip）')
-        config = self.store.get(nas_id)
-        path = clean_path(path)
-        if not path.lower().endswith(('.pkg', '.fpkg')):
-            raise ValueError('请选择一个 .pkg 或 .fpkg 文件')
         host = host or self.host or getattr(self.files, 'host', '')
         if not host:
             raise ValueError('请先选择 PS5 主机')
+        return host
+
+    def start_packages(self, nas_id, items, host=None):
+        """Validate and queue one or more PKG installs in the exact order given."""
+        host = self._validate_package_env(host)
+        config = self.store.get(nas_id)
+        if not isinstance(items, (list, tuple)) or not 0 < len(items) <= self.PACKAGE_BATCH_LIMIT:
+            raise ValueError(f'请选择 1–{self.PACKAGE_BATCH_LIMIT} 个 .pkg 或 .fpkg 文件')
+        planned, seen = [], set()
+        for raw in items:
+            if isinstance(raw, dict):
+                raw_path, title = raw.get('path'), raw.get('title') or ''
+            elif isinstance(raw, (list, tuple)) and len(raw) == 2:
+                raw_path, title = raw
+            else:
+                raw_path, title = raw, ''
+            path = clean_path(raw_path)
+            if not path.lower().endswith(('.pkg', '.fpkg')):
+                raise ValueError('请选择一个 .pkg 或 .fpkg 文件')
+            if path in seen:
+                raise ValueError('不能重复选择同一个 PKG 文件')
+            seen.add(path)
+            planned.append((path, str(title or '')))
         client = self.client_factory(config)
+        verified = []
         try:
-            info = client.stat(path)
+            for path, title in planned:
+                info = client.stat(path)
+                if info.get('dir') or not info.get('size'):
+                    raise ValueError('所选 PKG 不存在或是空文件')
+                verified.append((path, title, info))
         finally:
             try:
                 client.close()
             except Exception:
                 pass
-        if info.get('dir') or not info.get('size'):
-            raise ValueError('所选 PKG 不存在或是空文件')
-        ident = uuid.uuid4().hex[:10]
-        name = path.rsplit('/', 1)[-1]
-        job = {'id': ident, 'kind': 'package', 'source': config['name'], 'nas_id': nas_id,
-               'protocol': config['protocol'], 'name': name, 'paths': [path], 'dest': '',
-               'overwrite': 'skip', 'state': 'queued', 'phase': 'prepare',
-               'files_total': 1, 'files_done': 0, 'files_skipped': 0, 'files_failed': 0,
-               'bytes_total': int(info['size']), 'bytes_done': 0, 'current': name,
-               'current_size': int(info['size']), 'current_done': 0, 'mtime': info.get('mtime') or 0,
-               'created': time.time(), 'started': None, 'finished': None, 'elapsed': 0, 'speed': 0,
-               'eta': None, 'percent': 0, 'error': '', 'error_code': '', 'errors': [], 'warning': '',
-               'verdict': '', 'host': host, 'title': str(title or ''),
-               'retries': 0, 'resumed': 0}
-        self._enqueue(job)
-        return self.snapshot_one(ident)
+        now = time.time()
+        jobs = []
+        for path, title, info in verified:
+            ident = uuid.uuid4().hex[:10]
+            name = path.rsplit('/', 1)[-1]
+            jobs.append({'id': ident, 'kind': 'package', 'source': config['name'], 'nas_id': nas_id,
+                         'protocol': config['protocol'], 'name': name, 'paths': [path], 'dest': '',
+                         'overwrite': 'skip', 'state': 'queued', 'phase': 'prepare',
+                         'files_total': 1, 'files_done': 0, 'files_skipped': 0, 'files_failed': 0,
+                         'bytes_total': int(info['size']), 'bytes_done': 0, 'current': name,
+                         'current_size': int(info['size']), 'current_done': 0, 'mtime': info.get('mtime') or 0,
+                         'created': now, 'started': None, 'finished': None, 'elapsed': 0, 'speed': 0,
+                         'eta': None, 'percent': 0, 'error': '', 'error_code': '', 'errors': [], 'warning': '',
+                         'verdict': '', 'host': host, 'title': title,
+                         'retries': 0, 'resumed': 0})
+        self._enqueue_many(jobs)
+        return [self.snapshot_one(job['id']) for job in jobs]
+
+    def start_package(self, nas_id, path, host=None, title=''):
+        """Queue a PKG install: the console reads the file from the NAS through pkg_host."""
+        return self.start_packages(nas_id, [(path, title)], host=host)[0]
 
     def _execute_package(self, job, cancel):
         self._set(job, state='running', started=time.time(), phase='prepare')
@@ -1309,7 +1339,8 @@ class TransferManager(MigrationJobs, UninstallJobs):
             if served > seen[0]:
                 self._progress(job, served - seen[0], served, samples)
                 seen[0] = served
-            self._set(job, phase=phase)
+            extra = {'speed': 0, 'eta': None} if phase in ('install', 'verify') else {}
+            self._set(job, phase=phase, **extra)
 
         try:
             result = self.game_services.package_install(job['host'], {'url': url},
@@ -1543,53 +1574,90 @@ class TransferManager(MigrationJobs, UninstallJobs):
                 'solid': info['solid'], 'engine': info['engine'], 'folder': folder or '/',
                 'memory': archive.unrar_memory(info['dictionary']) if info['engine'] == 'unrar' else 0}
 
-    def start_extract(self, nas_id, path, dest, mode='install', auto_register=False,
-                      host=None, title='', cheats=None):
+    def start_extracts(self, nas_id, items, dest, mode='install', auto_register=False, host=None):
+        """Validate and queue one or more archive extractions in exact order."""
         if mode not in ('install', 'merge'):
             raise ValueError('安装方式只能是新建游戏文件夹或合并到已有文件夹')
-        cheats = [clean_path(item) for item in (cheats or [])]
-        if len(cheats) > 10 or any(not item.lower().endswith('.zip') for item in cheats):
-            raise ValueError('金手指只能是 1–10 个 ZIP 文件')
+        if not isinstance(items, (list, tuple)) or not 0 < len(items) <= self.EXTRACT_BATCH_LIMIT:
+            raise ValueError(f'请选择 1–{self.EXTRACT_BATCH_LIMIT} 个要解压安装的压缩包')
         if not isinstance(dest, str) or not dest.startswith('/'):
             raise ValueError('请选择 PS5 上的目标文件夹')
         dest = dest.rstrip('/') or '/'
+        planned_items = []
+        for raw in items:
+            if isinstance(raw, str):
+                raw_path, title, raw_cheats = raw, '', None
+            elif isinstance(raw, dict):
+                raw_path = raw.get('path')
+                title = str(raw.get('title') or '')
+                raw_cheats = raw.get('cheats')
+            else:
+                raise ValueError('压缩包项格式不正确')
+            cheats = [clean_path(item) for item in (raw_cheats or [])]
+            if len(cheats) > 10 or any(not item.lower().endswith('.zip') for item in cheats):
+                raise ValueError('金手指只能是 1–10 个 ZIP 文件')
+            planned_items.append((raw_path, title, cheats))
         listed = self.files.list(dest)          # validates the whitelist and that it exists
         volume = VOLUME_PATTERN.match(dest)
         if mode == 'merge' and volume and dest == volume.group(0).rstrip('/'):
             raise ValueError('合并时请选中已有的游戏文件夹，而不是存储卷根目录')
-        info = self.inspect_archive(nas_id, path)
         names = {entry['name'] for entry in listed.get('entries', [])}
-        if mode == 'install' and info['title'] and info['title'] in names:
-            raise ValueError(f'{dest} 下已经有 {info["title"]}。如果这是补丁或 DLC，'
-                             f'请选择“合并到已有游戏文件夹”，目标选 {info["title"]} 文件夹')
+        inspected, seen_archives, planned_titles = [], set(), set()
+        for raw_path, title, cheats in planned_items:
+            info = self.inspect_archive(nas_id, raw_path)
+            key = (info['folder'], info['base'])
+            if key in seen_archives:
+                raise ValueError(f'不能重复选择同一个压缩包：{info["base"]}')
+            seen_archives.add(key)
+            if mode == 'install' and info['title'] and info['title'] in names:
+                raise ValueError(f'{dest} 下已经有 {info["title"]}。如果这是补丁或 DLC，'
+                                 f'请选择“合并到已有游戏文件夹”，目标选 {info["title"]} 文件夹')
+            if mode == 'install' and info['title']:
+                if info['title'] in planned_titles:
+                    raise ValueError(f'所选压缩包都对应 {info["title"]}，新建文件夹会冲突；'
+                                     f'如果其中有补丁或 DLC，请单独选“合并到已有游戏文件夹”')
+                planned_titles.add(info['title'])
+            inspected.append((info, title, cheats))
         free = self._free_space(dest)
-        need = info['unpacked'] or info['bytes']
+        need = sum(info['unpacked'] or info['bytes'] for info, _, _ in inspected)
         if free is not None and free < need:
-            what = '解压后' if info['unpacked'] else '压缩包'
+            what = '解压后' if any(info['unpacked'] for info, _, _ in inspected) else '压缩包'
             raise ValueError(f'目标存储剩余 {free / 2 ** 30:.1f} GB，放不下{what} '
                              f'{need / 2 ** 30:.1f} GB 的内容')
-        ident = uuid.uuid4().hex[:10]
-        # Hidden folder the archive is unpacked into before the final rename.
+        protocol = self.store.get(nas_id)['protocol']
+        resolved_host = host or self.host or getattr(self.files, 'host', '')
         staging_parent = dest if mode == 'install' else posixpath.dirname(dest.rstrip('/'))
-        job = {'id': ident, 'kind': 'extract', 'source': info['source'], 'nas_id': nas_id,
-               'staging': posixpath.join(staging_parent, f'.extract-{ident}'),
-               'protocol': self.store.get(nas_id)['protocol'],
-               'name': info['base'] + (f'（{info["parts"]} 个分卷）' if info['parts'] > 1 else ''),
-               'paths': [item['path'] for item in info['volumes']], 'volumes': info['volumes'],
-               'base': info['base'], 'dest': dest, 'mode': mode, 'overwrite': 'overwrite',
-               'state': 'queued', 'files_total': info['files'] or 0, 'files_done': 0, 'files_skipped': 0,
-               # unrar reports unpacked bytes, libarchive archive bytes read.
-               'files_failed': 0, 'bytes_total': (info['unpacked'] or 0) if info['engine'] == 'unrar'
-               else info['bytes'], 'bytes_done': 0, 'current': '',
-               'current_size': 0, 'current_done': 0, 'created': time.time(), 'started': None,
-               'finished': None, 'elapsed': 0, 'speed': 0, 'eta': None, 'percent': 0,
-               'error': '', 'errors': [], 'result_path': '', 'title': title or info['title'], 'note': '',
-               'engine': info['engine'], 'memory': info['memory'], 'folder': info['folder'],
-                'auto_register': bool(auto_register), 'registration_error': '',
-                'registration': None, 'host': host or self.host or getattr(self.files, 'host', ''),
-                'cheats': cheats, 'cheat_result': None, 'cheat_error': ''}
-        self._enqueue(job)
-        return self.snapshot_one(ident)
+        now = time.time()
+        jobs = []
+        for info, title, cheats in inspected:
+            ident = uuid.uuid4().hex[:10]
+            # Hidden folder the archive is unpacked into before the final rename.
+            jobs.append({'id': ident, 'kind': 'extract', 'source': info['source'], 'nas_id': nas_id,
+                         'staging': posixpath.join(staging_parent, f'.extract-{ident}'),
+                         'protocol': protocol,
+                         'name': info['base'] + (f'（{info["parts"]} 个分卷）' if info['parts'] > 1 else ''),
+                         'paths': [item['path'] for item in info['volumes']], 'volumes': info['volumes'],
+                         'base': info['base'], 'dest': dest, 'mode': mode, 'overwrite': 'overwrite',
+                         'state': 'queued', 'files_total': info['files'] or 0, 'files_done': 0, 'files_skipped': 0,
+                         # unrar reports unpacked bytes, libarchive archive bytes read.
+                         'files_failed': 0, 'bytes_total': (info['unpacked'] or 0) if info['engine'] == 'unrar'
+                         else info['bytes'], 'bytes_done': 0, 'current': '',
+                         'current_size': 0, 'current_done': 0, 'created': now, 'started': None,
+                         'finished': None, 'elapsed': 0, 'speed': 0, 'eta': None, 'percent': 0,
+                         'error': '', 'errors': [], 'result_path': '', 'title': title or info['title'], 'note': '',
+                         'engine': info['engine'], 'memory': info['memory'], 'folder': info['folder'],
+                         'auto_register': bool(auto_register), 'registration_error': '',
+                         'registration': None, 'host': resolved_host,
+                         'cheats': cheats, 'cheat_result': None, 'cheat_error': ''})
+        self._enqueue_many(jobs)
+        return [self.snapshot_one(job['id']) for job in jobs]
+
+    def start_extract(self, nas_id, path, dest, mode='install', auto_register=False,
+                      host=None, title='', cheats=None):
+        return self.start_extracts(
+            nas_id, [{'path': path, 'title': title, 'cheats': cheats}], dest,
+            mode=mode, auto_register=auto_register, host=host,
+        )[0]
 
     def _free_space(self, dest):
         try:
@@ -1604,17 +1672,23 @@ class TransferManager(MigrationJobs, UninstallJobs):
                     best = (root, volume.get('free'))
         return best[1] if best and isinstance(best[1], (int, float)) else None
 
-    def _enqueue(self, job):
-        ident = job['id']
+    def _enqueue_many(self, jobs):
+        if not jobs:
+            return
         with self.lock:
-            self.jobs[ident] = job
-            self.cancels[ident] = threading.Event()
-            self.queue.append(ident)
+            for job in jobs:
+                ident = job['id']
+                self.jobs[ident] = job
+                self.cancels[ident] = threading.Event()
+                self.queue.append(ident)
             self._trim()
             if self.worker is None or not self.worker.is_alive():
                 self.worker = threading.Thread(target=self._run, daemon=True, name='nas-transfer')
                 self.worker.start()
         self._persist(force=True)
+
+    def _enqueue(self, job):
+        self._enqueue_many([job])
 
     def snapshot_one(self, ident):
         with self.lock:
@@ -1628,7 +1702,9 @@ class TransferManager(MigrationJobs, UninstallJobs):
 
     def snapshot(self):
         with self.lock:
-            return [self.snapshot_one(ident) for ident in reversed(self.jobs)]
+            active = [ident for ident, job in self.jobs.items() if job['state'] not in TERMINAL]
+            finished = [ident for ident, job in reversed(self.jobs.items()) if job['state'] in TERMINAL]
+            return [self.snapshot_one(ident) for ident in active + finished]
 
     def cancel(self, ident):
         with self.lock:

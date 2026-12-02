@@ -203,7 +203,7 @@ function bindEvents() {
   $('xfer-pill').addEventListener('click', () => toggleFilesDrawer());
   document.addEventListener('pointerdown', (event) => {
     if (!files.drawer || dialogsOpen()) return;
-    if (event.target.closest('#xfer-dock, [data-files-transfers], #nas-send, #nas-extract, #files-upload, dialog')) return;
+    if (event.target.closest('#xfer-dock, [data-files-transfers], #nas-send, #nas-install, #nas-extract, #files-upload, dialog')) return;
     toggleFilesDrawer(false);
   });
   document.addEventListener('keydown', (event) => {
@@ -273,6 +273,7 @@ function bindEvents() {
   $('files-delete-dialog').addEventListener('cancel', (event) => { if (files.busy) event.preventDefault(); });
   $('files-dest-dialog').addEventListener('cancel', (event) => { if (files.busy) event.preventDefault(); });
   $('files-host-dialog').addEventListener('cancel', (event) => { if (files.configBusy) event.preventDefault(); });
+  if ($('nas-install-dialog')) $('nas-install-dialog').addEventListener('cancel', (event) => { if (nasInstall.busy) event.preventDefault(); });
   $('files-delete-dialog').addEventListener('close', () => { files.deleteTarget = null; });
   $('files-overwrite-dialog').addEventListener('close', () => {
     if (!filesOverwritePending) return;
@@ -298,6 +299,8 @@ function bindEvents() {
       if (dialog === $('files-delete-dialog') && files.busy) return;
       if (dialog === $('files-dest-dialog') && files.busy) return;
       if (dialog === $('files-host-dialog') && files.configBusy) return;
+      if (dialog === $('nas-install-dialog') && nasInstall.busy) return;
+      if (dialog === $('nas-dialog') && nas.busy) return;
       if (dialog === $('cheats-delete-dialog') && cheatsState.busy) return;
       if (dialog === $('saves-restore-dialog') && savesState.busy) return;
       if (dialog === $('saves-copy-dialog') && savesState.busy) return;

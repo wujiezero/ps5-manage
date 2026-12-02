@@ -878,11 +878,43 @@ class ConsoleAPI:
     def _post_nas_extract(self, handler, body, path):
         auto_register = bool(body.get('auto_register', True))
         host = self._resolve_host(body.get('host'))
-        selected = body.get('paths') or ([body.get('path')] if body.get('path') else [])
+        raw_items = body.get('items')
         try:
             config = self.nas.get(body.get('id'))
         except NasError:
             config = None
+        if isinstance(raw_items, list) and raw_items:
+            if len(raw_items) > self.transfers.EXTRACT_BATCH_LIMIT:
+                raise ValueError(f'一次最多选择 {self.transfers.EXTRACT_BATCH_LIMIT} 个要解压安装的压缩包')
+            source_client = client_for(config) if config else None
+            planned = []
+            try:
+                for entry in raw_items:
+                    if isinstance(entry, str):
+                        entry = {'path': entry}
+                    if not isinstance(entry, dict):
+                        raise ValueError('压缩包项格式不正确')
+                    selected = entry.get('paths') or ([entry.get('path')] if entry.get('path') else [])
+                    plan = plan_sources(source_client, selected)
+                    if plan.get('kind') != 'archive':
+                        raise ValueError('所选源不是 RAR 分卷；PKG 和已解压的游戏文件夹请用「安装」（/api/nas/install）')
+                    planned.append({
+                        'path': plan['path'],
+                        'title': entry.get('title') or plan.get('title_hint') or '',
+                        'cheats': self._chosen_cheats(entry, plan),
+                    })
+            finally:
+                if source_client is not None:
+                    source_client.close()
+            if auto_register:
+                self.game_services.preflight(host)
+            jobs = self.transfers.start_extracts(
+                body.get('id'), planned, body.get('dest'), body.get('mode') or 'install',
+                auto_register=auto_register, host=host,
+            )
+            handler.send_body(200, {'ok': True, 'job': jobs[0], 'jobs': jobs})
+            return
+        selected = body.get('paths') or ([body.get('path')] if body.get('path') else [])
         source_client = client_for(config) if config else None
         try:
             plan = plan_sources(source_client, selected)
@@ -893,11 +925,12 @@ class ConsoleAPI:
             raise ValueError('所选源不是 RAR 分卷；PKG 和已解压的游戏文件夹请用「安装」（/api/nas/install）')
         if auto_register:
             self.game_services.preflight(host)
-        handler.send_body(200, {'ok': True, 'job': self.transfers.start_extract(
+        job = self.transfers.start_extract(
             body.get('id'), plan['path'], body.get('dest'), body.get('mode') or 'install',
             auto_register=auto_register, host=host,
             title=body.get('title') or plan.get('title_hint') or '',
-            cheats=self._chosen_cheats(body, plan))})
+            cheats=self._chosen_cheats(body, plan))
+        handler.send_body(200, {'ok': True, 'job': job, 'jobs': [job]})
 
     @staticmethod
     def _chosen_cheats(body, plan):
@@ -925,22 +958,34 @@ class ConsoleAPI:
         auto_register = bool(body.get('auto_register', True))
         if kind == 'package':
             self.game_services.preflight(host, 'pkg_url')
-            job = self.transfers.start_package(body.get('id'), plan['path'], host=host, title=title)
+            items = plan.get('items') or [{'path': plan['path'], 'title_hint': title}]
+            if len(items) > 1:
+                jobs = self.transfers.start_packages(
+                    body.get('id'),
+                    [(item['path'], item.get('title_hint') or '') for item in items],
+                    host=host,
+                )
+                job = jobs[0]
+            else:
+                job = self.transfers.start_package(body.get('id'), plan['path'], host=host, title=title)
+                jobs = [job]
         elif kind == 'archive':
             if auto_register:
                 self.game_services.preflight(host)
             job = self.transfers.start_extract(body.get('id'), plan['path'], body.get('dest'),
                                                body.get('mode') or 'install', auto_register=auto_register,
                                                host=host, title=title, cheats=self._chosen_cheats(body, plan))
+            jobs = [job]
         elif kind == 'folder':
             if auto_register:
                 self.game_services.preflight(host)
             job = self.transfers.start(body.get('id'), [plan['path']], body.get('dest'),
                                        body.get('overwrite') or 'skip', auto_register=auto_register,
                                        host=host, title=title)
+            jobs = [job]
         else:
             raise ValueError('未识别到可安装的游戏')
-        handler.send_body(200, {'ok': True, 'kind': kind, 'job': job})
+        handler.send_body(200, {'ok': True, 'kind': kind, 'job': job, 'jobs': jobs})
 
     def _post_nas_backup(self, handler, body, path):
         host = self._resolve_host(body.get('host'))
@@ -949,10 +994,19 @@ class ConsoleAPI:
             host=host)})
 
     def _post_nas_cheats(self, handler, body, path):
+        raw_paths = body.get('paths')
+        if raw_paths is not None:
+            if not isinstance(raw_paths, list) or not 0 < len(raw_paths) <= 50:
+                raise ValueError('请选择 1–50 个金手指 ZIP 文件')
+            paths = [clean_path(item) for item in raw_paths]
+            if len(set(paths)) != len(paths):
+                raise ValueError('不能重复选择同一个金手指 ZIP 文件')
+        else:
+            paths = [body.get('path')]
         config = self.nas.get(body.get('id'))
         client = client_for(config)
         try:
-            result = self.transfers.import_cheats(client, [body.get('path')], title=body.get('title'),
+            result = self.transfers.import_cheats(client, paths, title=body.get('title'),
                                                   version=body.get('version') or None)
         finally:
             client.close()

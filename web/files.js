@@ -44,7 +44,10 @@ const filesKindLabel = (kind) => ({
   upload: '上传',
   download: '下载',
   copy: '复制',
-  move: '移动'
+  move: '移动',
+  pkg: 'PKG 安装',
+  package: 'PKG 安装',
+  install: 'PKG 安装'
 }[String(kind || '').toLowerCase()] || '任务');
 
 const formatFileTime = (seconds) => {
@@ -144,6 +147,8 @@ function normalizeFilesTransfers(data) {
       id: str(entry.id),
       kind: str(entry.kind) || 'upload',
       name: str(entry.name) || '未命名任务',
+      path: str(entry.path),
+      client: str(entry.client),
       size: Number.isFinite(size) && size >= 0 ? size : null,
       done: Number.isFinite(done) && done >= 0 ? done : null,
       state: str(entry.state) || 'active',
@@ -987,6 +992,7 @@ function openFilesDest(mode, entry) {
   $('files-dest-overwrite-row').hidden = true;
   $('files-dest-extract-row').hidden = true;
   $('files-dest-cheats-row').hidden = true;
+  if ($('files-dest-queue')) $('files-dest-queue').hidden = true;
   $('files-dest-archive').hidden = true;
   $('files-dest-space').hidden = true;
   $('files-dest-title').textContent = mode === 'move' ? '移动到…' : '复制到…';
@@ -1141,16 +1147,10 @@ async function confirmFilesDest() {
 
 async function filesTransfersTick() {
   if (!authenticated || filesPollBusy) return;
-  if (!files.drawer && !files.jobActive && !files.uploading && !nasJobsActive()) return;
+  if (!files.drawer && !files.jobActive && !files.uploading && !nasJobsActive() && !filesTransfersActive()) return;
   filesPollBusy = true;
   const requestEpoch = epoch;
   try {
-    if (files.drawer || files.uploading) {
-      const data = await api('/api/files/transfers');
-      if (requestEpoch !== epoch) return;
-      files.transfers = normalizeFilesTransfers(data);
-      files.transfersError = '';
-    }
     if (files.drawer || nasJobsActive()) {
       const data = await api('/api/transfers');
       if (requestEpoch !== epoch) return;
@@ -1161,18 +1161,37 @@ async function filesTransfersTick() {
         libraryJobsSettled();
       }
     }
+    if (files.drawer || files.uploading || filesTransfersActive()) {
+      const data = await api('/api/files/transfers');
+      if (requestEpoch !== epoch) return;
+      files.transfers = normalizeFilesTransfers(data);
+      for (const item of files.transfers) {
+        if (XFER_ACTIVE.has(String(item.state).toLowerCase())) files.clearedTransferKeys.delete(remoteTransferKey(item));
+      }
+      files.transfersError = '';
+    }
     if (files.drawer || files.jobActive) {
       const data = await api('/api/files/job');
       if (requestEpoch !== epoch) return;
       const job = normalizeFilesJob(data);
       const terminal = ['idle', 'done', 'failed', 'canceled'].includes(job.state);
-      files.job = job.state === 'idle' && !files.jobActive ? null : job;
-      if (!terminal) files.jobActive = true;
-      if (terminal && files.jobActive) {
+      const covered = isFilesJobCoveredByNas(job, nasJobs);
+      if (!terminal) files.clearedJobSig = '';
+      if (covered) {
+        files.job = job.state === 'idle' ? null : job;
+        if (!files.refreshOnJobEnd) files.jobActive = false;
+      } else if (terminal && filesJobSignature(job) === files.clearedJobSig) {
+        files.job = null;
         files.jobActive = false;
-        if (files.refreshOnJobEnd) {
-          files.refreshOnJobEnd = false;
-          refreshFilesPage({ manual: false });
+      } else {
+        files.job = job.state === 'idle' && !files.jobActive ? null : job;
+        if (!terminal) files.jobActive = true;
+        if (terminal && files.jobActive) {
+          files.jobActive = false;
+          if (files.refreshOnJobEnd) {
+            files.refreshOnJobEnd = false;
+            refreshFilesPage({ manual: false });
+          }
         }
       }
     }
@@ -1192,7 +1211,7 @@ async function filesTransfersTick() {
 }
 
 function ensureFilesPolling() {
-  const should = authenticated && (files.drawer || files.jobActive || files.uploading || nasJobsActive());
+  const should = authenticated && (files.drawer || files.jobActive || files.uploading || nasJobsActive() || filesTransfersActive());
   if (should && !filesPollTimer) filesPollTimer = setInterval(filesTransfersTick, 1000);
   else if (!should && filesPollTimer) {
     clearInterval(filesPollTimer);
@@ -1235,8 +1254,152 @@ const formatDuration = (seconds) => {
 };
 const formatRate = (bytesPerSecond) => (bytesPerSecond > 0 ? `${formatBytes(bytesPerSecond)}/s` : '—');
 const XFER_ACTIVE = new Set(['wait', 'run', 'sync', 'queued', 'scanning', 'running', 'copying', 'moving', 'active', 'pending', 'wait-confirm']);
+const XFER_MOVING = new Set(['run', 'running', 'copying', 'moving', 'active']);
+const XFER_QUEUED = new Set(['wait', 'queued', 'pending', 'wait-confirm']);
 const XFER_LABEL = { wait: '等待', run: '传输中', sync: '正在落盘', queued: '排队中', scanning: '正在统计文件', running: '传输中', copying: '复制中', moving: '移动中', active: '进行中', pending: '等待', done: '完成', done_with_warnings: '完成（有提醒）', interrupted: '已中断', fail: '失败', failed: '失败', cancel: '已取消', canceled: '已取消', skip: '已跳过', 'wait-confirm': '等待确认' };
 const XFER_KIND = { upload: '上传', copy: '复制', move: '移动', nas: 'NAS → PS5', extract: '解压安装', package: 'PKG 安装', backup: 'PS5 → NAS', migrate: '游戏迁移', uninstall: '游戏卸载', remote: 'PS5' };
+const PKG_TOKEN_NAME = /^[A-Za-z0-9_-]{16,64}\.pkg$/i;
+const PKG_REMOTE_KINDS = new Set(['pkg', 'package', 'install']);
+
+function fileBaseName(value) {
+  const clean = str(value).replace(/\/+$/, '');
+  if (!clean) return '';
+  const idx = clean.lastIndexOf('/');
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
+
+function filesJobSignature(job) {
+  if (!job) return '';
+  return [job.kind, job.state, job.name, job.done, job.total, job.error].join('|');
+}
+
+function remoteTransferKey(item) {
+  if (!item) return '';
+  return `remote:${item.id || `${String(item.kind || '').toLowerCase()}:${item.name || ''}:${item.size ?? ''}`}`;
+}
+
+function filesTransfersActive() {
+  return Array.isArray(files.transfers) && files.transfers.some((item) => item && XFER_ACTIVE.has(String(item.state).toLowerCase()));
+}
+
+function nasJobNameSet(job) {
+  const names = new Set();
+  const add = (value) => {
+    const base = fileBaseName(value).toLowerCase();
+    if (base) names.add(base);
+  };
+  add(job.name);
+  add(job.current);
+  add(job.staging);
+  add(job.target);
+  if (Array.isArray(job.paths)) for (const path of job.paths) add(path);
+  return names;
+}
+
+function isFilesJobCoveredByNas(job, jobs) {
+  if (!job || job.state === 'idle' || !Array.isArray(jobs) || !jobs.length) return false;
+  const kind = String(job.kind || '').toLowerCase();
+  const state = String(job.state || '').toLowerCase();
+  const active = XFER_ACTIVE.has(state);
+  const name = str(job.name);
+  const base = fileBaseName(name).toLowerCase();
+  const total = Number(job.total) || 0;
+
+  for (const item of jobs) {
+    if (!item) continue;
+    const itemRunning = item.state === 'running' || item.state === 'scanning';
+    if (item.kind === 'package') {
+      if (active && itemRunning) return true;
+      if (PKG_REMOTE_KINDS.has(kind)) return true;
+      if (base && nasJobNameSet(item).has(base)) return true;
+      if (PKG_TOKEN_NAME.test(fileBaseName(name))) return true;
+      if (total > 0 && total === Number(item.bytes_total)) return true;
+    }
+    if (item.kind === 'migrate') {
+      if (active && itemRunning && ['copy', 'move', ''].includes(kind)) return true;
+      if (name.includes('.migrate-') || name.includes('.migrating')) return true;
+      if (base && nasJobNameSet(item).has(base)) return true;
+    }
+  }
+  return false;
+}
+
+function remoteMatchesFileJob(item, fileJob) {
+  if (!item || !fileJob || fileJob.state === 'idle') return false;
+  const itemKind = String(item.kind || '').toLowerCase();
+  const jobKind = String(fileJob.kind || '').toLowerCase();
+  const itemState = String(item.state || '').toLowerCase();
+  const jobState = String(fileJob.state || '').toLowerCase();
+  const itemActive = XFER_ACTIVE.has(itemState);
+  const jobActive = XFER_ACTIVE.has(jobState);
+  const itemBase = fileBaseName(item.path || item.name).toLowerCase();
+  const jobBase = fileBaseName(fileJob.name).toLowerCase();
+  const sameFamily = (jobKind === 'move' && itemKind === 'move')
+    || ((jobKind === 'copy' || !jobKind) && (itemKind === 'copy' || !itemKind))
+    || (PKG_REMOTE_KINDS.has(jobKind) && (PKG_REMOTE_KINDS.has(itemKind) || itemKind === 'copy' || itemKind === 'download'));
+  if (itemActive && jobActive && sameFamily) return true;
+  if (itemBase && jobBase && itemBase === jobBase && ['copy', 'move', 'pkg', 'package', 'install', 'download', ''].includes(itemKind)) return true;
+  if (Number(item.size) > 0 && Number(fileJob.total) > 0 && Number(item.size) === Number(fileJob.total) && sameFamily) return true;
+  return false;
+}
+
+function isRemoteTransferCovered(item, { jobs = [], fileJob = null, fileJobCovered = false, uploads = [], localNames = null } = {}) {
+  if (!item) return true;
+  const itemKind = String(item.kind || '').toLowerCase();
+  const itemState = String(item.state || '').toLowerCase();
+  const itemActive = XFER_ACTIVE.has(itemState);
+  const itemName = str(item.name);
+  const itemPath = str(item.path);
+  const itemClient = str(item.client).toLowerCase();
+  const itemBase = fileBaseName(itemPath || itemName);
+  const itemBaseLower = itemBase.toLowerCase();
+  const itemSize = Number(item.size) || 0;
+
+  const uploadNames = localNames || new Set(uploads.map((task) => fileBaseName(task.name).toLowerCase()).filter(Boolean));
+  if (itemKind === 'upload') {
+    if (uploadNames.has(itemName.toLowerCase()) || (itemBaseLower && uploadNames.has(itemBaseLower))) return true;
+    if (itemActive && itemClient === 'ps5manage' && uploads.some((task) => XFER_ACTIVE.has(task.state))) return true;
+  }
+
+  for (const job of jobs) {
+    if (!job) continue;
+    const jobRunning = job.state === 'running' || job.state === 'scanning';
+    const names = nasJobNameSet(job);
+    if (job.kind === 'package') {
+      if (PKG_REMOTE_KINDS.has(itemKind)) return true;
+      if (jobRunning && itemActive && ['copy', ''].includes(itemKind)) return true;
+      if (jobRunning && itemActive && itemKind === 'download' && (
+        itemBaseLower.endsWith('.pkg') || itemBaseLower.endsWith('.fpkg')
+        || PKG_TOKEN_NAME.test(itemBase) || (itemSize > 0 && itemSize === Number(job.bytes_total))
+        || (itemBaseLower && names.has(itemBaseLower))
+      )) return true;
+      if (PKG_TOKEN_NAME.test(itemBase)) return true;
+      if (itemBaseLower && names.has(itemBaseLower)) return true;
+      if (itemSize > 0 && itemSize === Number(job.bytes_total) && ['copy', 'download', ''].includes(itemKind)) return true;
+    } else if (job.kind === 'migrate') {
+      if (jobRunning && itemActive && ['copy', 'move', ''].includes(itemKind)) return true;
+      if (itemName.includes('.migrate-') || itemName.includes('.migrating') || itemPath.includes('.migrate-') || itemPath.includes('.migrating')) return true;
+      if (itemBaseLower && names.has(itemBaseLower)) return true;
+    } else if (job.kind === 'nas' || job.kind === 'extract') {
+      if (itemKind === 'upload') {
+        if (itemClient === 'ps5manage') return true;
+        if (itemPath.includes('/.extract-') || itemName.includes('.extract-')) return true;
+        if (jobRunning && itemActive && (!itemClient || itemClient === 'ps5manage')) return true;
+        if (itemBaseLower && names.has(itemBaseLower)) return true;
+      }
+    } else if (job.kind === 'backup') {
+      if (itemKind === 'download') {
+        if (jobRunning && itemActive && (!itemClient || itemClient === 'ps5manage')) return true;
+        if (itemBaseLower && names.has(itemBaseLower)) return true;
+      }
+    }
+  }
+
+  if (fileJob && fileJob.state !== 'idle' && remoteMatchesFileJob(item, fileJob)) {
+    return true;
+  }
+  return false;
+}
 
 function filesTransferTasks() {
   const tasks = [];
@@ -1275,13 +1438,20 @@ function filesTransferTasks() {
     });
   }
   const job = files.job;
-  if (job && job.state !== 'idle') {
-    tasks.push({
-      key: 'copy-job', kind: job.kind === 'move' ? 'move' : 'copy', name: job.name || (job.kind === 'move' ? '移动任务' : '复制任务'),
+  const jobCovered = isFilesJobCoveredByNas(job, nasJobs);
+  const jobCleared = Boolean(job && !XFER_ACTIVE.has(String(job.state).toLowerCase()) && filesJobSignature(job) === files.clearedJobSig);
+  let copyJobTask = null;
+  if (job && job.state !== 'idle' && !jobCovered && !jobCleared) {
+    const rawKind = String(job.kind || '').toLowerCase();
+    const mappedKind = rawKind === 'move' ? 'move' : PKG_REMOTE_KINDS.has(rawKind) ? 'package' : 'copy';
+    const fallbackName = mappedKind === 'move' ? '移动任务' : mappedKind === 'package' ? 'PKG 安装' : '复制任务';
+    copyJobTask = {
+      key: 'copy-job', kind: mappedKind, name: job.name || fallbackName,
       state: job.state, sub: '在 PS5 上执行', done: job.done, total: job.total, speed: job.speed,
       elapsed: job.elapsed, eta: job.speed > 0 && job.total && job.done !== null ? (job.total - job.done) / job.speed : null,
       error: job.error, cancel: files.jobActive ? cancelFilesJob : null
-    });
+    };
+    tasks.push(copyJobTask);
   }
   for (const task of files.uploads) {
     const end = task.finished || Date.now();
@@ -1295,11 +1465,24 @@ function filesTransferTasks() {
       cancel: ['wait', 'run'].includes(task.state) ? () => cancelFilesUpload(task) : null
     });
   }
-  const localNames = new Set(files.uploads.map((task) => task.name));
+  const localNames = new Set(files.uploads.map((task) => fileBaseName(task.name).toLowerCase()).filter(Boolean));
+  const seenRemote = new Set();
   for (const item of files.transfers) {
-    if (String(item.kind).toLowerCase() === 'upload' && localNames.has(item.name)) continue;
+    const remoteKey = remoteTransferKey(item);
+    if (seenRemote.has(remoteKey)) continue;
+    seenRemote.add(remoteKey);
+    const state = String(item.state).toLowerCase();
+    if (!XFER_ACTIVE.has(state) && files.clearedTransferKeys && files.clearedTransferKeys.has(remoteKey)) continue;
+    if (copyJobTask && !copyJobTask.speed && XFER_ACTIVE.has(state) && remoteMatchesFileJob(item, job)
+        && Number.isFinite(item.speed) && item.speed > 0) {
+      copyJobTask.speed = item.speed * 1048576;
+      if (copyJobTask.total && copyJobTask.done !== null) {
+        copyJobTask.eta = (copyJobTask.total - copyJobTask.done) / copyJobTask.speed;
+      }
+    }
+    if (isRemoteTransferCovered(item, { jobs: nasJobs, fileJob: job, fileJobCovered: jobCovered, uploads: files.uploads, localNames })) continue;
     tasks.push({
-      key: `remote:${item.id || item.name}`, kind: 'remote', name: item.name, state: String(item.state).toLowerCase(),
+      key: remoteKey, kind: 'remote', name: item.name, state,
       sub: filesKindLabel(item.kind), done: item.done, total: item.size,
       speed: Number.isFinite(item.speed) && item.speed > 0 ? item.speed * 1048576 : 0,
       elapsed: item.ms > 0 ? item.ms / 1000 : null, eta: null, error: '', cancel: null
@@ -1484,13 +1667,21 @@ function renderFilesTransfers() {
 
   const total = active.reduce((sum, task) => sum + (Number(task.total) || 0), 0);
   const done = active.reduce((sum, task) => sum + Math.min(Number(task.done) || 0, Number(task.total) || 0), 0);
-  const speed = active.reduce((sum, task) => sum + (Number(task.speed) || 0), 0);
+  const moving = active.filter((task) => XFER_MOVING.has(task.state));
+  const speed = moving.reduce((sum, task) => sum + Math.max(0, Number(task.speed) || 0), 0);
+  const queuedCount = active.filter((task) => XFER_QUEUED.has(task.state)).length;
+  const runningCount = active.length - queuedCount;
   const percent = total > 0 ? Math.min(100, (done / total) * 100) : active.length ? 0 : 100;
+  const percentText = percent.toFixed(percent < 10 && percent > 0 ? 1 : 0);
   $('xfer-ring-fill').style.strokeDashoffset = String(100 - percent);
   const failed = tasks.filter((task) => ['fail', 'failed'].includes(task.state)).length;
   dock.dataset.tone = active.length ? 'active' : failed ? 'error' : 'idle';
   if (active.length) {
-    $('xfer-pill-title').textContent = `${active.length} 个任务进行中 · ${percent.toFixed(percent < 10 && percent > 0 ? 1 : 0)}%`;
+    $('xfer-pill-title').textContent = queuedCount > 0 && runningCount > 0
+      ? `${runningCount} 个进行中 · ${queuedCount} 个排队 · ${percentText}%`
+      : queuedCount > 0 && runningCount === 0
+        ? `${queuedCount} 个任务排队中`
+        : `${active.length} 个任务进行中 · ${percentText}%`;
     const eta = speed > 0 && total > done ? ` · 约 ${formatDuration((total - done) / speed)}` : '';
     $('xfer-pill-sub').textContent = `${formatRate(speed)}${total ? ` · 剩余 ${formatBytes(total - done)}` : ''}${eta}`;
   } else {
@@ -1498,7 +1689,11 @@ function renderFilesTransfers() {
     $('xfer-pill-sub').textContent = tasks.length ? `共 ${tasks.length} 项，点开查看` : '暂无任务';
   }
   $('xfer-panel-sub').textContent = active.length
-    ? `${active.length} 个进行中 · ${formatRate(speed)}`
+    ? (queuedCount > 0 && runningCount > 0
+      ? `${runningCount} 个进行中 · ${queuedCount} 个排队 · ${formatRate(speed)}`
+      : queuedCount > 0 && runningCount === 0
+        ? `${queuedCount} 个排队中`
+        : `${active.length} 个进行中 · ${formatRate(speed)}`)
     : tasks.length ? `${tasks.length} 项已结束` : '上传、复制/移动与 NAS 传输';
 
   const list = $('files-transfers-list');
@@ -1545,7 +1740,16 @@ function cancelFilesUpload(task) {
 
 async function clearFilesTransfers() {
   files.uploads = files.uploads.filter((task) => XFER_ACTIVE.has(task.state));
-  if (files.job && !files.jobActive) files.job = null;
+  if (files.job && !XFER_ACTIVE.has(String(files.job.state).toLowerCase())) {
+    files.clearedJobSig = filesJobSignature(files.job);
+    files.job = null;
+  }
+  const activeTransfers = [];
+  for (const item of files.transfers) {
+    if (XFER_ACTIVE.has(String(item.state).toLowerCase())) activeTransfers.push(item);
+    else if (files.clearedTransferKeys) files.clearedTransferKeys.add(remoteTransferKey(item));
+  }
+  files.transfers = activeTransfers;
   nasJobs = nasJobs.filter((job) => XFER_ACTIVE.has(job.state));
   renderFilesTransfers();
   try {
@@ -1861,8 +2065,10 @@ function resetFilesPanel() {
   files.uploadXhr = null;
   files.transfers = [];
   files.transfersError = '';
+  if (files.clearedTransferKeys) files.clearedTransferKeys.clear();
   files.job = null;
   files.jobActive = false;
+  files.clearedJobSig = '';
   files.refreshOnJobEnd = false;
   files.drawer = false;
   files.renderedKey = '';

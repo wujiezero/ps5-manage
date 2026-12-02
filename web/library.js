@@ -290,9 +290,7 @@ function syncAllBox(listId, allId) {
 }
 
 function startedJobs(jobs, message) {
-  const list = Array.isArray(jobs) ? jobs.filter((job) => job && job.id) : [];
-  const ids = new Set(list.map((job) => job.id));
-  nasJobs = [...list, ...nasJobs.filter((job) => !ids.has(job.id))];
+  mergeNasJobs(jobs);
   toast(message, 'success');
   files.drawer = true;
   renderFilesTransfers();

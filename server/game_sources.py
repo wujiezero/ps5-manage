@@ -291,7 +291,18 @@ def plan_sources(client, paths):
             raise SourceError(f'找不到 NAS 路径：{rar_paths[0]}')
         return _archive_result(client, by_name[name], entries, zip_paths)
     if pkg_paths:
-        if len(pkg_paths) != 1 or zip_paths:
-            raise SourceError('请选择一个 PKG；多个 PKG 不能自动判断安装顺序')
-        return _package_result({'path': pkg_paths[0], 'name': posixpath.basename(pkg_paths[0])})
+        if other_paths or zip_paths:
+            raise SourceError('PKG 安装只能选择 .pkg 或 .fpkg 文件')
+        if len(pkg_paths) == 1:
+            return _package_result({'path': pkg_paths[0], 'name': posixpath.basename(pkg_paths[0])})
+        items = [_package_result({'path': path, 'name': posixpath.basename(path)}) for path in pkg_paths]
+        return {
+            'kind': 'package',
+            'path': items[0]['path'],
+            'paths': [item['path'] for item in items],
+            'items': items,
+            'base': items[0]['base'],
+            'cheats': [],
+            'title_hint': items[0]['title_hint'],
+        }
     raise SourceError('未识别到游戏，请选择 RAR、PKG 或已解压游戏文件夹')

@@ -927,6 +927,96 @@ class PackageJobTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'ZIP'):
             manager.start_extract(self.ident, '/games/a.rar', '/data', cheats=['/games/a.txt'])
 
+    def test_start_packages_queues_serially_in_order_and_clears_install_phase_speed(self):
+        tree = {
+            **self.TREE,
+            '/games/01_base.pkg': b'A' * 4096,
+            '/games/02_patch.pkg': b'B' * 2048,
+            '/games/03_dlc.fpkg': b'C' * 1024,
+        }
+        order = []
+        gate = threading.Event()
+        first_started = threading.Event()
+        install_speeds = []
+
+        class OrderedInstaller:
+            def package_install(self, host, source, timeout=None, progress=None, cancel=None, name=None):
+                order.append(name)
+                if len(order) == 1:
+                    first_started.set()
+                    gate.wait(5)
+                progress({'phase': 'transfer', 'done': 1024})
+                progress({'phase': 'install', 'done': 1024})
+                return {'state': 'done', 'verdict': 'installed'}
+
+        manager = TransferManager(self.store, self.ps5, client_factory=lambda config: FakeClient(tree),
+                                  game_services=OrderedInstaller(), pkg_host=self.pkg, host='192.0.2.5')
+        jobs = manager.start_packages(self.ident, [
+            ('/games/01_base.pkg', 'CUSA12345'),
+            ('/games/02_patch.pkg', 'CUSA12345'),
+            ('/games/03_dlc.fpkg', 'CUSA12345'),
+        ])
+        self.assertEqual([j['name'] for j in jobs], ['01_base.pkg', '02_patch.pkg', '03_dlc.fpkg'])
+        self.assertTrue(first_started.wait(5))
+        # Snapshot returns active jobs in FIFO execution order (running first, then queued in order).
+        snap = manager.snapshot()
+        self.assertEqual([j['name'] for j in snap[:3]], ['01_base.pkg', '02_patch.pkg', '03_dlc.fpkg'])
+        self.assertEqual([j['state'] for j in snap[:3]], ['running', 'queued', 'queued'])
+        gate.set()
+        for job in jobs:
+            finished = wait(manager, job['id'])
+            self.assertEqual(finished['state'], 'done')
+            install_speeds.append(finished['speed'])
+        self.assertEqual(order, ['01_base.pkg', '02_patch.pkg', '03_dlc.fpkg'])
+        self.assertEqual(install_speeds, [0, 0, 0])
+
+    def test_start_packages_validates_atomically_before_queueing(self):
+        tree = {**self.TREE, '/games/ok.pkg': b'P' * 4096}
+        manager = TransferManager(self.store, self.ps5, client_factory=lambda config: FakeClient(tree),
+                                  game_services=FakeInstaller({'state': 'done'}), pkg_host=self.pkg, host='192.0.2.5')
+        with self.assertRaisesRegex(ValueError, '重复'):
+            manager.start_packages(self.ident, ['/games/ok.pkg', '/games/ok.pkg'])
+        with self.assertRaises(NasError):
+            manager.start_packages(self.ident, ['/games/ok.pkg', '/games/missing.pkg'])
+        self.assertEqual(manager.snapshot(), [])
+
+    def test_start_extracts_validates_conflicts_space_and_queues_in_order(self):
+        manager = self.manager(None)
+        infos = {
+            '/games/a.rar': {'base': 'a', 'format': 'RAR5', 'parts': 1, 'volumes': [{'name': 'a.rar', 'path': '/games/a.rar', 'size': 400}],
+                             'bytes': 400, 'title': 'PPSA00001', 'top': 'PPSA00001', 'dictionary': 0, 'source': 'NAS',
+                             'files': 2, 'unpacked': 600, 'checked': True, 'solid': False, 'engine': 'libarchive',
+                             'folder': '/games', 'memory': 0},
+            '/games/b.rar': {'base': 'b', 'format': 'RAR5', 'parts': 1, 'volumes': [{'name': 'b.rar', 'path': '/games/b.rar', 'size': 400}],
+                             'bytes': 400, 'title': 'PPSA00002', 'top': 'PPSA00002', 'dictionary': 0, 'source': 'NAS',
+                             'files': 2, 'unpacked': 600, 'checked': True, 'solid': False, 'engine': 'libarchive',
+                             'folder': '/games', 'memory': 0},
+            '/games/dup.rar': {'base': 'dup', 'format': 'RAR5', 'parts': 1, 'volumes': [{'name': 'dup.rar', 'path': '/games/dup.rar', 'size': 100}],
+                               'bytes': 100, 'title': 'PPSA00001', 'top': 'PPSA00001', 'dictionary': 0, 'source': 'NAS',
+                               'files': 1, 'unpacked': 100, 'checked': True, 'solid': False, 'engine': 'libarchive',
+                               'folder': '/games', 'memory': 0},
+        }
+        self.ps5.volumes = lambda: {'volumes': [{'path': '/data', 'free': 1000}]}
+        with mock.patch.object(manager, 'inspect_archive', side_effect=lambda nid, p: dict(infos[p])):
+            with self.assertRaisesRegex(ValueError, 'PPSA00001.*冲突'):
+                manager.start_extracts(self.ident, ['/games/a.rar', '/games/dup.rar'], '/data')
+            with self.assertRaisesRegex(ValueError, '放不下'):
+                manager.start_extracts(self.ident, ['/games/a.rar', '/games/b.rar'], '/data')
+            self.assertEqual(manager.snapshot(), [])
+            self.ps5.volumes = lambda: {'volumes': [{'path': '/data', 'free': 5000}]}
+            with mock.patch.object(manager, '_enqueue_many') as enqueue_many:
+                # Provide jobs in manager.jobs so snapshot_one succeeds
+                def fake_enqueue(jobs):
+                    for job in jobs:
+                        manager.jobs[job['id']] = job
+                enqueue_many.side_effect = fake_enqueue
+                queued = manager.start_extracts(self.ident, [
+                    {'path': '/games/b.rar', 'title': 'PPSA00002'},
+                    {'path': '/games/a.rar', 'title': 'PPSA00001'},
+                ], '/data')
+                self.assertEqual([j['base'] for j in queued], ['b', 'a'])
+                enqueue_many.assert_called_once()
+
 
 class WriteDav(BaseHTTPRequestHandler):
     """In-memory WebDAV with writes (server.tree: path -> bytes or None for folders)."""

@@ -138,7 +138,7 @@
 
   /* 文件工具栏：主操作带文字，其余为图标按钮，一行放下 */
   .files-toolbar { gap: 6px; }
-  #files-upload, #nas-send, #nas-extract { flex: 1 1 auto; }
+  #files-upload, #nas-send, #nas-install, #nas-extract { flex: 1 1 auto; }
   #files-mkdir, #nas-edit, .files-toolbar [data-files-transfers] {
     position: relative;
     width: 44px;

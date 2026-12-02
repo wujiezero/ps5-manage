@@ -320,6 +320,83 @@ class ConsoleAPITests(unittest.TestCase):
         self.assertEqual(importer.call_args.args[1], ['/g/a cheat.zip'])
         factory.return_value.close.assert_called_once()
 
+    def test_install_multi_packages_preflights_once_and_queues_in_order(self):
+        calls = []
+
+        class Services:
+            def preflight(self, host, feature='apps'):
+                calls.append((host, feature))
+
+        self.api.game_services = Services()
+        plan = {
+            'kind': 'package', 'path': '/g/01.pkg', 'paths': ['/g/01.pkg', '/g/02.pkg'],
+            'items': [{'path': '/g/01.pkg', 'title_hint': 'CUSA12345'},
+                      {'path': '/g/02.pkg', 'title_hint': 'CUSA12345'}],
+            'title_hint': 'CUSA12345', 'cheats': [],
+        }
+        try:
+            with (mock.patch.object(self.api, '_plan', return_value=plan),
+                  mock.patch.object(self.api.transfers, 'start_packages',
+                                    return_value=[{'id': 'p1'}, {'id': 'p2'}]) as start_many):
+                data, headers = json_body({'id': 'nas', 'paths': ['/g/01.pkg', '/g/02.pkg'], 'host': '127.0.0.1'})
+                handler = StubHandler('/api/nas/install', data, headers)
+                self.api.handle_post(handler, '/api/nas/install')
+        finally:
+            self.api.game_services = None
+        self.assertEqual(handler.status, 200)
+        self.assertEqual(calls, [('127.0.0.1', 'pkg_url')])
+        start_many.assert_called_once_with('nas', [('/g/01.pkg', 'CUSA12345'), ('/g/02.pkg', 'CUSA12345')],
+                                           host='127.0.0.1')
+        self.assertEqual([j['id'] for j in handler.payload['jobs']], ['p1', 'p2'])
+        self.assertEqual(handler.payload['job']['id'], 'p1')
+
+    def test_nas_cheats_batch_paths_and_duplicate_rejection(self):
+        result = {'written': ['/data/etaHEN/cheats/json/a.json'], 'warnings': [], 'note': 'n'}
+        with (mock.patch.object(self.api.nas, 'get', return_value={'protocol': 'ftp'}),
+              mock.patch('api_console.client_for'),
+              mock.patch.object(self.api.transfers, 'import_cheats', return_value=result) as importer):
+            data, headers = json_body({'id': 'n1', 'paths': ['/g/2 cheat.zip', '/g/1 cheat.zip']})
+            handler = StubHandler('/api/nas/cheats', data, headers)
+            self.api.handle_post(handler, '/api/nas/cheats')
+            self.assertEqual(handler.status, 200)
+            self.assertEqual(importer.call_args.args[1], ['/g/2 cheat.zip', '/g/1 cheat.zip'])
+            dup_data, dup_headers = json_body({'id': 'n1', 'paths': ['/g/1 cheat.zip', '/g/1 cheat.zip']})
+            dup_handler = StubHandler('/api/nas/cheats', dup_data, dup_headers)
+            self.api.handle_post(dup_handler, '/api/nas/cheats')
+            self.assertEqual(dup_handler.status, 400)
+
+    def test_extract_batch_items_preflights_once_and_queues_ordered(self):
+        calls = []
+
+        class Services:
+            def preflight(self, host, feature='apps'):
+                calls.append((host, feature))
+
+        self.api.game_services = Services()
+        plans = {
+            '/g/b.rar': {'kind': 'archive', 'path': '/g/b.rar', 'title_hint': 'PPSA00002', 'cheats': []},
+            '/g/a.rar': {'kind': 'archive', 'path': '/g/a.rar', 'title_hint': 'PPSA00001', 'cheats': ['/g/a cheat.zip']},
+        }
+        try:
+            with (mock.patch('api_console.plan_sources', side_effect=lambda client, paths: plans[paths[0]]),
+                  mock.patch.object(self.api.transfers, 'start_extracts',
+                                    return_value=[{'id': 'e1'}, {'id': 'e2'}]) as start_many):
+                data, headers = json_body({
+                    'id': 'nas', 'dest': '/data', 'host': '127.0.0.1', 'auto_register': True,
+                    'items': [{'path': '/g/b.rar'}, {'path': '/g/a.rar', 'cheats': ['/g/a cheat.zip']}],
+                })
+                handler = StubHandler('/api/nas/extract', data, headers)
+                self.api.handle_post(handler, '/api/nas/extract')
+        finally:
+            self.api.game_services = None
+        self.assertEqual(handler.status, 200)
+        self.assertEqual(calls, [('127.0.0.1', 'apps')])
+        self.assertEqual(start_many.call_args.args[1], [
+            {'path': '/g/b.rar', 'title': 'PPSA00002', 'cheats': []},
+            {'path': '/g/a.rar', 'title': 'PPSA00001', 'cheats': ['/g/a cheat.zip']},
+        ])
+        self.assertEqual([j['id'] for j in handler.payload['jobs']], ['e1', 'e2'])
+
     def test_backup_route_and_read_only_connections(self):
         with mock.patch.object(self.api.transfers, 'start_backup', return_value={'id': 'b1'}) as start:
             data, headers = json_body({'id': 'n1', 'paths': ['/data/savedata'], 'dest': '/ps5', 'mode': 'snapshot'})

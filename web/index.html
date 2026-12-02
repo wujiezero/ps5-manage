@@ -58,6 +58,7 @@
     <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6"/><path d="M9.7 9.5a2.4 2.4 0 1 1 3.3 2.2c-.6.3-1 .8-1 1.5v.5"/><path d="M12 16.6h.01"/></symbol>
     <symbol id="i-host" viewBox="0 0 24 24"><rect x="3.4" y="4.6" width="17.2" height="11.2" rx="2.2"/><path d="M8.2 19.6h7.6M12 15.8v3.8"/></symbol>
     <symbol id="i-cheats" viewBox="0 0 24 24"><path d="M4.5 19.5 14 10M12.2 6.8l1.6-3 1.6 3 3 1.6-3 1.6-1.6 3-1.6-3-3-1.6 3-1.6Z"/><path d="M18.5 14.5l.8 1.5 1.5.8-1.5.8-.8 1.5-.8-1.5-1.5-.8 1.5-.8.8-1.5Z"/></symbol>
+    <symbol id="i-package" viewBox="0 0 24 24"><path d="M12 3.4 4.2 7.4v9.2L12 20.6l7.8-4V7.4L12 3.4Z"/><path d="M4.2 7.4 12 11.4l7.8-4M12 11.4v9.2M8.1 5.4l7.8 4"/></symbol>
     <symbol id="i-saves" viewBox="0 0 24 24"><path d="M5.2 3.8h10.8l2.8 2.8v12.2a1.4 1.4 0 0 1-1.4 1.4H5.2a1.4 1.4 0 0 1-1.4-1.4V5.2a1.4 1.4 0 0 1 1.4-1.4Z"/><path d="M8 3.8v5.2h7.6V3.8M7.6 20.2v-6.2h8.8v6.2"/></symbol>
   </svg>
 
@@ -989,9 +990,13 @@
                     <svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg>
                     <span class="button-label">传到 PS5</span>
                   </button>
-                  <button id="nas-extract" class="button button-secondary" type="button" aria-label="把选中的分卷压缩包解压安装到 PS5" disabled>
+                  <button id="nas-install" class="button button-secondary" type="button" aria-label="按顺序安装选中的 PKG 或导入金手指" disabled>
+                    <svg class="icon" aria-hidden="true"><use href="#i-package"></use></svg>
+                    <span id="nas-install-label" class="button-label">安装 PKG</span>
+                  </button>
+                  <button id="nas-extract" class="button button-secondary" type="button" aria-label="把选中的分卷压缩包按顺序解压安装到 PS5" disabled>
                     <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
-                    <span class="button-label">解压安装</span>
+                    <span id="nas-extract-label" class="button-label">解压安装</span>
                   </button>
                   <button class="help-tip" type="button" data-help="nas-extract"></button>
                   <button id="nas-refresh" class="button button-secondary button-icon" type="button" aria-label="刷新 NAS 文件列表" title="刷新">
@@ -2332,6 +2337,7 @@
         </span>
       </div>
       <div id="files-dest-list" class="files-dest-list" role="group" aria-label="目标文件夹"></div>
+      <ol id="files-dest-queue" class="ps5-autoload-seq nas-install-seq" aria-label="解压安装顺序" hidden></ol>
       <p id="files-dest-archive" class="field-help" hidden></p>
       <p id="files-dest-space" class="field-help" hidden></p>
       <label id="files-dest-extract-row" class="files-dest-option" for="files-dest-extract-mode" hidden>安装方式
@@ -2357,6 +2363,25 @@
       <button id="files-dest-confirm" class="button button-primary" type="button" aria-label="确认复制或移动到所选文件夹">
         <span class="spinner" aria-hidden="true" hidden></span>
         <span class="button-label">复制到这里</span>
+      </button>
+    </div>
+  </dialog>
+
+  <dialog id="nas-install-dialog" class="dialog dialog-wide" aria-labelledby="nas-install-title" aria-describedby="nas-install-description">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="dialog-content">
+      <h2 id="nas-install-title">按顺序安装 PKG</h2>
+      <p id="nas-install-description" class="dialog-subtitle"></p>
+      <ol id="nas-install-items" class="ps5-autoload-seq nas-install-seq" aria-label="安装顺序"></ol>
+      <p id="nas-install-summary" class="field-help" hidden></p>
+      <p id="nas-install-note" class="field-help" hidden></p>
+      <p id="nas-install-error" class="field-error" role="alert" hidden></p>
+    </div>
+    <div class="dialog-actions">
+      <button id="nas-install-cancel" class="button button-secondary" type="button">取消</button>
+      <button id="nas-install-confirm" class="button button-primary" type="button">
+        <span class="spinner" aria-hidden="true" hidden></span>
+        <span class="button-label">开始安装</span>
       </button>
     </div>
   </dialog>

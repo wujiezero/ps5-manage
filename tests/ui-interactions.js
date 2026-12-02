@@ -22,6 +22,16 @@ class Element {
   }
   append(...nodes) { this.children.push(...nodes.flatMap((node) => node.tagName === 'fragment' ? node.children : [node])); }
   replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+  insertBefore(node, ref) {
+    const existing = this.children.indexOf(node);
+    if (existing >= 0) this.children.splice(existing, 1);
+    const at = ref ? this.children.indexOf(ref) : -1;
+    if (at >= 0) this.children.splice(at, 0, node);
+    else this.children.push(node);
+    return node;
+  }
+  remove() {}
+  get childNodes() { return [...this.children]; }
   setAttribute(name, value) { this.attributes[name] = value; }
   removeAttribute(name) { delete this.attributes[name]; }
   addEventListener(type, listener) {
@@ -77,8 +87,11 @@ function fixture(extra = {}) {
       setActivityFilter, renderRepo, renderPs5Catalog,
       files, filesRow, nasRow, filesVisibleEntries, titleIdOf, titleNames, flushTitleNames, normalizeFilesEntries,
       filesVolumeLabel, filesVolumeIcon, renderFilesVolumes, NAS_PACKAGE,
-      nas, nasArchiveSelection, extractTask, packageTask, filesTransferTasks, filesTransferCard, normalizePs5,
-      setNasJobs(value) { nasJobs = value; },
+      nas, nasArchiveSelection, nasArchiveSelections, nasInstallSelection, nasInstall, openNasInstallDialog,
+      moveNasInstallItem, removeNasInstallItem, updateNasControls, mergeNasJobs,
+      extractTask, packageTask, filesTransferTasks, filesTransferCard, renderFilesTransfers, clearFilesTransfers,
+      isFilesJobCoveredByNas, isRemoteTransferCovered, normalizeFilesTransfers, normalizeFilesJob, normalizePs5,
+      setNasJobs(value) { nasJobs = value; }, getNasJobs() { return nasJobs; },
       renderRestoreResult, backupFilename, renderSelfcheck, renderNotify, notifyState, normalizeNotify,
       renderQueryLogs, renderLogs, logs,
       library, normalizeLibrary, libraryCard, libraryVisible, renderLibrary, backupSources, backupTask,
@@ -1282,4 +1295,163 @@ test('ps5 profile account panel renders activation slots, np-fake-signin readine
   assert.match(ui.node('ps5-account-readiness').textContent, /假登录数据写入/);
   assert.equal(ui.node('ps5-np-signin').disabled, false);
   assert.equal(ui.node('ps5-np-undo').hidden, false);
+});
+
+test('NAS multi-select preserves check order for PKGs/cheats/RARs and allows reordering before serial install', () => {
+  const ui = fixture();
+  ui.setAuthenticated(true);
+  ui.files.info = { reachable: true, host: '192.168.1.50' };
+  ui.nas.connections = [{ id: 'n1', name: '群晖', protocol: 'smb', host: '192.168.1.20' }];
+  ui.nas.activeId = 'n1';
+  ui.nas.entries = [
+    { name: '01_base.pkg', path: '/g/01_base.pkg', dir: false, size: 1000 },
+    { name: '02_patch.fpkg', path: '/g/02_patch.fpkg', dir: false, size: 500 },
+    { name: 'CUSA12345 金手指.zip', path: '/g/CUSA12345 金手指.zip', dir: false, size: 200 },
+    { name: 'readme.txt', path: '/g/readme.txt', dir: false, size: 10 },
+    { name: 'GameA.part01.rar', path: '/g/GameA.part01.rar', dir: false, size: 300 },
+    { name: 'GameA.part02.rar', path: '/g/GameA.part02.rar', dir: false, size: 300 },
+    { name: 'GameB.rar', path: '/g/GameB.rar', dir: false, size: 400 }
+  ];
+
+  // Check in custom order: patch -> base -> cheat -> unrelated file
+  ui.nas.selected.add('/g/02_patch.fpkg');
+  ui.nas.selected.add('/g/01_base.pkg');
+  ui.nas.selected.add('/g/CUSA12345 金手指.zip');
+  ui.nas.selected.add('/g/readme.txt');
+  const sel = ui.nasInstallSelection();
+  assert.deepEqual(Array.from(sel.items, (it) => it.entry.name), ['02_patch.fpkg', '01_base.pkg', 'CUSA12345 金手指.zip']);
+  assert.deepEqual(Array.from(sel.packages, (e) => e.name), ['02_patch.fpkg', '01_base.pkg']);
+  assert.deepEqual(Array.from(sel.cheats, (e) => e.name), ['CUSA12345 金手指.zip']);
+  assert.deepEqual(Array.from(sel.ignored, (e) => e.name), ['readme.txt']);
+  ui.updateNasControls();
+  assert.equal(ui.node('nas-install').disabled, false);
+  assert.equal(ui.node('nas-install-label').textContent, '顺序安装（3）');
+
+  // Open dialog and reorder base ahead of patch, then remove cheat
+  ui.openNasInstallDialog(sel.items, { ignored: sel.ignored.length, clearSelection: true });
+  assert.equal(ui.node('nas-install-dialog').open, true);
+  assert.match(ui.node('nas-install-note').textContent, /已自动忽略 1 个/);
+  ui.moveNasInstallItem(1, -1);
+  assert.deepEqual(Array.from(ui.nasInstall.items, (it) => it.entry.name), ['01_base.pkg', '02_patch.fpkg', 'CUSA12345 金手指.zip']);
+  ui.removeNasInstallItem(2);
+  assert.deepEqual(Array.from(ui.nasInstall.items, (it) => it.entry.name), ['01_base.pkg', '02_patch.fpkg']);
+  assert.match(ui.node('nas-install-title').textContent, /按顺序安装 2 个 PKG/);
+
+  // Multi-RAR selection deduplicates same-group volumes and preserves order across archives
+  ui.nas.selected.clear();
+  ui.nas.selected.add('/g/GameB.rar');
+  ui.nas.selected.add('/g/GameA.part01.rar');
+  ui.nas.selected.add('/g/GameA.part02.rar');
+  assert.deepEqual(Array.from(ui.nasArchiveSelections(), (e) => e.name), ['GameB.rar', 'GameA.part01.rar']);
+  ui.updateNasControls();
+  assert.equal(ui.node('nas-extract').disabled, false);
+  assert.equal(ui.node('nas-extract-label').textContent, '解压安装（2）');
+  ui.nas.selected.add('/g/readme.txt');
+  assert.deepEqual(Array.from(ui.nasArchiveSelections()), [], 'mixed non-archive disables extract batch');
+});
+
+test('PKG install deduplicates console shadow copy/transfer tasks and avoids double-counting total speed', async () => {
+  const ui = fixture();
+  ui.setAuthenticated(true);
+  const MB = 1048576;
+  // 1 PKG install running in nasJobs + shadow /fs/job (kind=pkg) + shadow /fs/transfers (copy + pkg)
+  ui.setNasJobs([{
+    id: 'pkg1', kind: 'package', name: 'CUSA12345.pkg', paths: ['/g/CUSA12345.pkg'], source: '群晖',
+    host: '192.168.1.50', state: 'running', phase: 'transfer',
+    bytes_done: 500 * MB, bytes_total: 1000 * MB, speed: 100 * MB, elapsed: 5, eta: 5, errors: []
+  }]);
+  ui.files.job = ui.normalizeFilesJob({
+    kind: 'pkg', state: 'running', name: 'CUSA12345.pkg', done: 500 * MB, total: 1000 * MB, speed: 100 * MB
+  });
+  ui.files.transfers = ui.normalizeFilesTransfers({
+    transfers: [
+      { id: 't1', kind: 'copy', name: 'CUSA12345.pkg', size: 1000 * MB, done: 500 * MB, state: 'active', speed: 100 },
+      { id: 't2', kind: 'pkg', name: 'abcdef0123456789abcdef.pkg', size: 1000 * MB, done: 500 * MB, state: 'active', speed: 100 }
+    ]
+  });
+
+  const tasks = ui.filesTransferTasks();
+  assert.equal(tasks.length, 1, 'only the authoritative PKG install task should be shown');
+  assert.equal(tasks[0].kind, 'package');
+  assert.equal(tasks[0].speed, 100 * MB);
+
+  ui.renderFilesTransfers();
+  assert.equal(ui.node('xfer-pill-title').textContent, '1 个任务进行中 · 50%');
+  assert.match(ui.node('xfer-pill-sub').textContent, /^100\.0 MB\/s/);
+  assert.equal(ui.node('xfer-panel-sub').textContent, '1 个进行中 · 100.0 MB/s');
+
+  // Serial PKG queue: 1 running + 2 queued should report running vs queued and not sum queued speeds
+  ui.mergeNasJobs([
+    { id: 'pkg2', kind: 'package', name: '02_patch.pkg', paths: ['/g/02_patch.pkg'], source: '群晖',
+      host: '192.168.1.50', state: 'queued', phase: 'prepare',
+      bytes_done: 0, bytes_total: 200 * MB, speed: 50 * MB, elapsed: 0, eta: null, errors: [] },
+    { id: 'pkg3', kind: 'package', name: '03_dlc.pkg', paths: ['/g/03_dlc.pkg'], source: '群晖',
+      host: '192.168.1.50', state: 'queued', phase: 'prepare',
+      bytes_done: 0, bytes_total: 300 * MB, speed: 0, elapsed: 0, eta: null, errors: [] }
+  ]);
+  assert.deepEqual(Array.from(ui.getNasJobs(), (j) => j.id), ['pkg1', 'pkg2', 'pkg3'], 'mergeNasJobs keeps FIFO active order');
+  ui.renderFilesTransfers();
+  assert.match(ui.node('xfer-pill-title').textContent, /1 个进行中 · 2 个排队/);
+  assert.match(ui.node('xfer-pill-sub').textContent, /^100\.0 MB\/s/);
+  assert.equal(ui.node('xfer-panel-sub').textContent, '1 个进行中 · 2 个排队 · 100.0 MB/s');
+
+  // Promote/install phase reports 0 transfer speed
+  ui.setNasJobs([{
+    id: 'pkg1', kind: 'package', name: 'CUSA12345.pkg', paths: ['/g/CUSA12345.pkg'], source: '群晖',
+    host: '192.168.1.50', state: 'running', phase: 'install',
+    bytes_done: 1000 * MB, bytes_total: 1000 * MB, speed: 100 * MB, elapsed: 12, eta: 2, errors: []
+  }]);
+  assert.equal(ui.filesTransferTasks()[0].speed, 0);
+
+  // Migrate and NAS/extract/backup jobs also deduplicate console-side shadow tasks
+  ui.setNasJobs([{
+    id: 'mig1', kind: 'migrate', name: 'PPSA01234', paths: ['/data/games/PPSA01234'], target: '/mnt/ext0/games/PPSA01234',
+    state: 'running', phase: 'copy', bytes_done: 200 * MB, bytes_total: 1000 * MB, speed: 90 * MB, elapsed: 2, eta: 9, errors: []
+  }]);
+  ui.files.job = ui.normalizeFilesJob({ kind: 'copy', state: 'copying', name: '.migrate-PPSA01234', done: 200 * MB, total: 1000 * MB, speed: 90 * MB });
+  ui.files.transfers = ui.normalizeFilesTransfers({
+    transfers: [{ id: 'm1', kind: 'copy', name: '.migrate-PPSA01234', size: 1000 * MB, done: 200 * MB, state: 'active', speed: 90 }]
+  });
+  assert.equal(ui.filesTransferTasks().length, 1, 'migrate hides shadow /fs/job and /fs/transfers');
+
+  ui.setNasJobs([{
+    id: 'ext1', kind: 'extract', name: 'Game.rar', source: '群晖', dest: '/mnt/ext0/games', mode: 'install',
+    state: 'running', current: 'eboot.bin', bytes_done: 50 * MB, bytes_total: 100 * MB, speed: 60 * MB, elapsed: 1, eta: 1, errors: []
+  }]);
+  ui.files.job = null;
+  ui.files.transfers = ui.normalizeFilesTransfers({
+    transfers: [
+      { id: 'u1', kind: 'upload', name: 'eboot.bin', path: '/mnt/ext0/games/.extract-ext1/eboot.bin', client: 'ps5manage', size: 50 * MB, done: 25 * MB, state: 'active', speed: 60 },
+      { id: 'u2', kind: 'upload', name: 'external.bin', client: 'other-client', size: 10 * MB, done: 5 * MB, state: 'active', speed: 10 }
+    ]
+  });
+  const extTasks = ui.filesTransferTasks();
+  assert.equal(extTasks.length, 2, 'ps5manage shadow upload is hidden while unrelated external client transfer remains visible');
+  assert.deepEqual(Array.from(extTasks, (t) => t.kind), ['extract', 'remote']);
+
+  // Standalone manual PS5 copy keeps 1 copy-job card and borrows speed from matching remote transfer
+  ui.setNasJobs([]);
+  ui.files.job = ui.normalizeFilesJob({ kind: 'copy', state: 'copying', name: 'movie.mkv', done: 100 * MB, total: 500 * MB, speed: 0 });
+  ui.files.jobActive = true;
+  ui.files.transfers = ui.normalizeFilesTransfers({
+    transfers: [{ id: 'c1', kind: 'copy', name: 'movie.mkv', size: 500 * MB, done: 100 * MB, state: 'active', speed: 80 }]
+  });
+  const manual = ui.filesTransferTasks();
+  assert.equal(manual.length, 1);
+  assert.equal(manual[0].key, 'copy-job');
+  assert.equal(manual[0].speed, 80 * MB);
+
+  // Clearing finished PS5 job and remote transfer remembers them so polling cannot resurrect them
+  ui.files.job = ui.normalizeFilesJob({ kind: 'copy', state: 'done', name: 'movie.mkv', done: 500 * MB, total: 500 * MB, speed: 0 });
+  ui.files.jobActive = false;
+  ui.files.transfers = ui.normalizeFilesTransfers({
+    transfers: [{ id: 'c2', kind: 'download', name: 'other.bin', size: 100, done: 100, state: 'done', speed: 0 }]
+  });
+  await ui.clearFilesTransfers();
+  // Simulate next poll returning the same terminal PS5 job and remote transfer
+  ui.files.job = ui.normalizeFilesJob({ kind: 'copy', state: 'done', name: 'movie.mkv', done: 500 * MB, total: 500 * MB, speed: 0 });
+  ui.files.transfers = ui.normalizeFilesTransfers({
+    transfers: [{ id: 'c2', kind: 'download', name: 'other.bin', size: 100, done: 100, state: 'done', speed: 0 }]
+  });
+  assert.equal(ui.filesTransferTasks().length, 0, 'cleared terminal console jobs stay hidden');
 });
