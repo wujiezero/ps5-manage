@@ -29,6 +29,7 @@ class FakeUsbnet:
         self.backup_fail = False
         self.backup_calls = 0
         self.signin_bodies = []
+        self.signin_queries = []
 
     def cached(self, host):
         return {'features': sorted(self.features)}
@@ -73,11 +74,13 @@ class FakeUsbnet:
             return {'ok': True, 'uid': self.uid, 'slot': 1, 'created': True}
         if method == 'POST' and path == '/mgmt/profile/np/signin':
             self.signin_bodies.append(body)
+            self.signin_queries.append(dict(query))
             self.np_state.update(
                 online_id=self.username, dob='1983-04-12', auth_dat=bool(body),
                 signed_in=True, sub_account=2, age=38, login_flag=6,
             )
             return {'ok': True, 'slot': int(query.get('slot') or 1), 'uid': self.uid,
+                    'country': query.get('region') or 'us', 'locale': 'ja-JP' if query.get('region') == 'jp' else 'en-US',
                     'auth_written': bool(body), 'config_written': True, 'signed_in': True}
         if method == 'POST' and path == '/mgmt/profile/np/restore':
             if not self.np_state['backup']:
@@ -198,13 +201,17 @@ class ProfileManagerTests(unittest.TestCase):
             self.assertIsNone(extract_auth_dat(b'\x7fELF' + b'\x00' * 4096))
 
             pm.save_signin_payload(elf, 'np-fake-signin-ps5.elf')
-            res = pm.fake_signin('192.0.2.50')
+            res = pm.fake_signin('192.0.2.50', region='JP')
             self.assertTrue(res['verified'])
             self.assertEqual(res['method'], 'usbnet')
+            self.assertEqual(res['country'], 'jp')
             self.assertTrue(res['auth_written'])
             self.assertEqual(sent, [])                 # elfldr NOT used when native np_signin is present
             self.assertEqual(usbnet.backup_calls, 1)
             self.assertEqual(usbnet.signin_bodies, [bytes(auth_blob)])
+            self.assertEqual(usbnet.signin_queries[-1].get('region'), 'jp')
+            with self.assertRaises(ProfileError):
+                pm.fake_signin('192.0.2.50', region='bad!')
 
             # Also works without any ELF on disk (uses native path without auth_dat body)
             pm.payload_path.unlink()

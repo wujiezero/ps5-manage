@@ -18,6 +18,11 @@ function resetPs5ProfilePanel() {
   ps5ProfileState.data = null;
   ps5ProfileState.error = '';
   ps5ProfileState.notice = '';
+  const regionSelect = $('ps5-np-region');
+  if (regionSelect) {
+    delete regionSelect.dataset.userPicked;
+    regionSelect.value = '';
+  }
 }
 
 function ps5ProfileReadinessText(data) {
@@ -55,10 +60,12 @@ function renderPs5AccountBody(host) {
   const errNode = $('ps5-account-error');
   const noteNode = $('ps5-account-notice');
   const readyNode = $('ps5-account-readiness');
+  const regionWarnNode = $('ps5-account-region-warn');
   const slotWarnNode = $('ps5-account-slot-warn');
   const noBakNode = $('ps5-account-no-backup');
   const slotsBody = $('ps5-account-slots-body');
   const payloadInfo = $('ps5-np-payload-info');
+  const regionSelect = $('ps5-np-region');
   const npFacts = $('ps5-np-facts');
   const signinBtn = $('ps5-np-signin');
   const undoBtn = $('ps5-np-undo');
@@ -77,6 +84,22 @@ function renderPs5AccountBody(host) {
   if (readyNode) {
     readyNode.textContent = !host || !host.online ? '主机离线，无法读取账号信息。' : ready.text;
     readyNode.dataset.tone = !host || !host.online ? 'neutral' : ready.tone;
+  }
+  const hasSyslang = Boolean(
+    host && Array.isArray(host.installed)
+    && host.installed.some(name => /syslang/i.test(String(name || '')))
+  );
+  if (regionSelect && hasSyslang && !regionSelect.dataset.userPicked) {
+    regionSelect.value = 'jp';
+  }
+  if (regionWarnNode) {
+    if (hasSyslang) {
+      regionWarnNode.textContent = '检测到主机安装了 syslang 改语言插件（常见于日版锁区/锁日语主机）：请务必将假登录地区设为「日本 jp」（已自动选中），否则写入非日区信息后重启可能导致该本地账号被 PS5 系统清除。如重启后账号仍消失，请临时关闭 syslang 自启，在原日文语言下激活并假登录一次即可。';
+      regionWarnNode.hidden = false;
+    } else {
+      regionWarnNode.textContent = '';
+      regionWarnNode.hidden = true;
+    }
   }
   if (slotWarnNode) {
     slotWarnNode.textContent = data && data.slot_warning ? data.slot_warning : '';
@@ -325,10 +348,12 @@ async function runPs5FakeSignIn() {
   ps5ProfileState.notice = '';
   buttonBusy('ps5-np-signin', true, '备份并假登录中…');
   try {
+    const region = $('ps5-np-region') ? $('ps5-np-region').value.trim() : '';
     const res = await api('/api/ps5/profile/np/signin', {
       ip: host.ip,
       slot: data.target.slot,
-      uid: data.target.uid
+      uid: data.target.uid,
+      region
     }, 45000);
     if (res.profile) ps5ProfileState.data = res.profile;
     ps5ProfileState.notice = res.note || '已发送假登录载荷，请重启 PS5。';
@@ -382,6 +407,12 @@ function bindPs5ProfileEvents() {
   });
   $('ps5-np-signin').addEventListener('click', runPs5FakeSignIn);
   $('ps5-np-undo').addEventListener('click', undoPs5FakeSignIn);
+  const regionSelect = $('ps5-np-region');
+  if (regionSelect) {
+    regionSelect.addEventListener('change', () => {
+      regionSelect.dataset.userPicked = '1';
+    });
+  }
   const goAccount = $('ps5-pair-go-account');
   if (goAccount) {
     goAccount.addEventListener('click', () => {

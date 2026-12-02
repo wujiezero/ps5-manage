@@ -269,13 +269,13 @@
     {
       "id": "tom-ps5-usbnet",
       "name": "tom-ps5-usbnet",
-      "filename": "tom-ps5-usbnet_v0.4.4.elf",
-      "url": "https://github.com/wujiezero/tom-ps5-usbnet/releases/download/v0.4.4/tom-ps5-usbnet.elf",
-      "version": "v0.4.4",
+      "filename": "tom-ps5-usbnet_v0.4.5.elf",
+      "url": "https://github.com/wujiezero/tom-ps5-usbnet/releases/download/v0.4.5/tom-ps5-usbnet.elf",
+      "version": "v0.4.5",
       "category": "Networking",
       "description": "PS5 USB 2.5G 网卡驱动与高速 HTTP 文件/管理服务（支持硬件遥测、PKG 安装、游戏注册、免 PIN 配对与离线激活/假登录 PSN）。",
       "author": "wujiezero",
-      "checksum": "51b36c46836aec1fccf4b63b8a812e18492599e00b3346262b687b97a09e65e9"
+      "checksum": "b1330533d23dd7956c6d558d758732b87a54f147cf9f51db5dec51f608aedbed"
     },
     {
       "id": "zftpd",

@@ -819,7 +819,8 @@ class ConsoleAPI:
 
     def _post_profile_np_signin(self, handler, body, path):
         handler.send_body(200, self.profile.fake_signin(
-            body.get('ip'), slot=body.get('slot') or 0, uid=body.get('uid') or 0))
+            body.get('ip'), slot=body.get('slot') or 0, uid=body.get('uid') or 0,
+            region=body.get('region') or ''))
 
     def _post_profile_np_restore(self, handler, body, path):
         handler.send_body(200, self.profile.undo_signin(

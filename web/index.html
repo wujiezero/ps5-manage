@@ -858,6 +858,7 @@
                 </button>
               </div>
               <p id="ps5-account-readiness" class="banner" role="status"></p>
+              <p id="ps5-account-region-warn" class="banner banner-warning" role="status" hidden></p>
               <p id="ps5-account-slot-warn" class="banner banner-warning" role="status" hidden></p>
               <p id="ps5-account-no-backup" class="banner banner-warning" role="status" hidden>检测到该账号带有 np-fake-signin 模板生日（1983-04-12）且主机上没有备份记录。如果打开游戏提示需要暂时停用主机限制，请到 PS5「设置 → 家人和家长控制 → PS5 主机限制」（默认密码 0000）解除限制。</p>
               <p id="ps5-account-error" class="banner banner-error" role="alert" hidden></p>
@@ -893,6 +894,20 @@
                   <span id="ps5-np-facts" class="field-help mono"></span>
                 </div>
                 <p id="ps5-np-payload-info" class="field-help"></p>
+                <div class="cs-jobs-head">
+                  <label class="cs-inline-check" for="ps5-np-region">
+                    <span>假登录地区（日版锁区机必选 jp）：</span>
+                    <select id="ps5-np-region">
+                      <option value="">自动（跟随主机语言）</option>
+                      <option value="jp">日本 (jp / ja-JP · 日版锁区机必选)</option>
+                      <option value="us">美国 (us / en-US)</option>
+                      <option value="tw">中国台湾 (tw / zh-TW)</option>
+                      <option value="cn">中国大陆 (cn / zh-CN)</option>
+                      <option value="gb">英国 (gb / en-GB)</option>
+                      <option value="kr">韩国 (kr / ko-KR)</option>
+                    </select>
+                  </label>
+                </div>
                 <input id="ps5-np-upload-input" type="file" accept=".elf,.bin" hidden>
                 <div class="cs-row-actions">
                   <button id="ps5-np-signin" class="button button-primary button-small" type="button" disabled>

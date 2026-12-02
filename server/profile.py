@@ -396,11 +396,14 @@ class ProfileManager:
             return
         ElfldrClient(self._elf_host(ip), self.elf_port, timeout=15).run_bytes(data)
 
-    def fake_signin(self, ip, slot=0, uid=0):
+    def fake_signin(self, ip, slot=0, uid=0, region=''):
         """Back up NP state, apply fake PSN sign-in (native usbnet 0.4.4+ or elfldr), and verify."""
         ip = self.validate_ip(ip)
         ep = self._require_profile(ip)
         native_signin = self._has_native_signin(ip, ep)
+        clean_region = str(region or '').strip().lower()
+        if clean_region and (len(clean_region) != 2 or not clean_region.isascii() or not clean_region.isalpha()):
+            raise ProfileError('账号地区代码无效：请留空或使用两位国家代码（如 jp、us、tw、cn）')
         state_before = self.inspect(ip)
         target = state_before.get('target') or {}
         use_slot = int(slot or target.get('slot') or 0)
@@ -432,10 +435,13 @@ class ProfileManager:
 
         if native_signin:
             auth_blob = extract_auth_dat(elf_bytes) if elf_bytes else None
+            signin_query = {'slot': str(use_slot), 'uid': str(use_uid)}
+            if clean_region:
+                signin_query['region'] = clean_region
             try:
                 signin_res = self.usbnet.request(
                     ip, 'POST', '/mgmt/profile/np/signin',
-                    query={'slot': str(use_slot), 'uid': str(use_uid)},
+                    query=signin_query,
                     body=auth_blob,
                     content_type='application/octet-stream' if auth_blob is not None else None,
                     timeout=30,
@@ -461,6 +467,8 @@ class ProfileManager:
                 'verified': verified,
                 'method': 'usbnet',
                 'payload': elf_name or 'builtin',
+                'country': str(signin_res.get('country') or clean_region),
+                'locale': str(signin_res.get('locale') or ''),
                 'auth_written': bool(signin_res.get('auth_written')),
                 'slot': use_slot,
                 'uid': use_uid,
