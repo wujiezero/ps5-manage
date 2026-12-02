@@ -630,6 +630,7 @@ function renderPs5Detail(options = {}) {
   syncPs5Tabs();
   if (ps5Tab === 'catalog') renderPs5Catalog(host, options);
   else if (ps5Tab === 'running') renderPs5Running(host, options);
+  else if (ps5Tab === 'account') renderPs5Account(host, options);
   else renderPs5Autoload(host, options);
   updatePs5Controls();
 }
@@ -647,6 +648,7 @@ function selectPs5Host(ip) {
   if (ps5SelectedIp !== ip) {
     ps5SelectedIp = ip;
     ps5Draft = null;
+    resetPs5ProfilePanel();
     ps5InlineError = null;
     ps5CatalogKey = '';
     ps5RunningKey = '';
@@ -1708,6 +1710,8 @@ function resetPs5Panel() {
   ps5RunningKey = '';
   ps5AutoloadKey = '';
   ps5HostErrors.clear();
+  for (const timer of ps5PowerPolls.values()) clearTimeout(timer);
+  ps5PowerPolls.clear();
   setPs5Error('');
   setPs5AddError('');
   $('ps5-add-ip').value = '';
@@ -1738,6 +1742,7 @@ function ps5CatalogRefreshHook() {
 /* ── PS5 电源：唤醒 / 待机 / 配对 ─────────────────────────────────── */
 
 const ps5PowerPolls = new Map();
+let ps5PowerBusy = false;
 
 async function wakePs5(ip) {
   if (!authenticated) return;
@@ -1758,13 +1763,18 @@ async function wakePs5(ip) {
 function watchPs5Power(ip) {
   if (ps5PowerPolls.has(ip)) return;
   const started = Date.now();
+  const pollEpoch = epoch;
   const tick = async () => {
-    if (!authenticated || Date.now() - started > 180000) {
+    if (!authenticated || pollEpoch !== epoch || Date.now() - started > 180000) {
       ps5PowerPolls.delete(ip);
       return;
     }
     try {
       const status = await api(`/api/ps5/power?ip=${encodeURIComponent(ip)}`);
+      if (!authenticated || pollEpoch !== epoch) {
+        ps5PowerPolls.delete(ip);
+        return;
+      }
       const job = status.job || {};
       const host = ps5HostByIp(ip);
       if (host) {
@@ -1779,7 +1789,7 @@ function watchPs5Power(ip) {
         return;
       }
     } catch (error) {
-      if (error.status === 401) {
+      if (pollEpoch !== epoch || error.status === 401) {
         ps5PowerPolls.delete(ip);
         return;
       }
@@ -1790,7 +1800,7 @@ function watchPs5Power(ip) {
 }
 
 function openPs5Standby(ip) {
-  if (!authenticated || ps5Busy) return;
+  if (!authenticated || ps5Busy || ps5PowerBusy) return;
   ps5StandbyIp = ip;
   $('ps5-standby-ip').textContent = ip;
   $('ps5-standby-error').hidden = true;
@@ -1802,10 +1812,12 @@ function openPs5Standby(ip) {
 
 async function confirmPs5Standby() {
   const ip = ps5StandbyIp;
-  if (!ip || !authenticated) return;
+  if (!ip || !authenticated || ps5PowerBusy) return;
+  ps5PowerBusy = true;
+  $('ps5-standby-cancel').disabled = true;
   buttonBusy('ps5-standby-confirm', true, '发送中…');
   try {
-    await api('/api/ps5/power/standby', { ip });
+    await api('/api/ps5/power/standby', { ip }, 30000);
     $('ps5-standby-dialog').close();
     toast(`已让 ${ip} 进入待机。`, 'success');
     setTimeout(() => refreshPs5(), 6000);
@@ -1818,6 +1830,8 @@ async function confirmPs5Standby() {
     $('ps5-standby-error').textContent = error.message;
     $('ps5-standby-error').hidden = false;
   } finally {
+    ps5PowerBusy = false;
+    $('ps5-standby-cancel').disabled = false;
     buttonBusy('ps5-standby-confirm', false, '进入待机');
   }
 }
@@ -1828,7 +1842,7 @@ function syncPs5PairMode() {
 }
 
 function openPs5Pair(ip) {
-  if (!authenticated || ps5Busy) return;
+  if (!authenticated || ps5Busy || ps5PowerBusy) return;
   ps5PairIp = ip;
   $('ps5-pair-form').reset();
   $('ps5-pair-title').textContent = `配对遥控游玩 · ${ip}`;
@@ -1842,18 +1856,20 @@ function openPs5Pair(ip) {
 async function submitPs5Pair(event) {
   event.preventDefault();
   const ip = ps5PairIp;
-  if (!ip || !authenticated) return;
+  if (!ip || !authenticated || ps5PowerBusy) return;
   const pinMode = $('ps5-pair-form').querySelector('input[name="ps5-pair-mode"]:checked').value === 'pin';
   const body = { ip };
   if (pinMode) {
     body.pin = $('ps5-pair-pin').value.trim();
     body.account_id = $('ps5-pair-account').value.trim();
   }
+  ps5PowerBusy = true;
+  $('ps5-pair-cancel').disabled = true;
   $('ps5-pair-error').hidden = true;
   $('ps5-pair-status').textContent = '正在与主机配对，最多需要一分钟…';
   buttonBusy('ps5-pair-submit', true, '配对中…');
   try {
-    const result = await api('/api/ps5/power/pair', body);
+    const result = await api('/api/ps5/power/pair', body, 75000);
     $('ps5-pair-dialog').close();
     toast(`已与 ${ip} 完成配对${result.nickname ? `（${result.nickname}）` : ''}，之后可以从待机唤醒。`, 'success');
     refreshPs5();
@@ -1867,17 +1883,20 @@ async function submitPs5Pair(event) {
     $('ps5-pair-error').textContent = error.message;
     $('ps5-pair-error').hidden = false;
   } finally {
+    ps5PowerBusy = false;
+    $('ps5-pair-cancel').disabled = false;
     buttonBusy('ps5-pair-submit', false, '开始配对');
   }
 }
 
 function bindPs5PowerEvents() {
-  $('ps5-standby-cancel').addEventListener('click', () => $('ps5-standby-dialog').close());
+  $('ps5-standby-cancel').addEventListener('click', () => { if (!ps5PowerBusy) $('ps5-standby-dialog').close(); });
   $('ps5-standby-confirm').addEventListener('click', confirmPs5Standby);
-  $('ps5-pair-cancel').addEventListener('click', () => $('ps5-pair-dialog').close());
+  $('ps5-pair-cancel').addEventListener('click', () => { if (!ps5PowerBusy) $('ps5-pair-dialog').close(); });
   $('ps5-pair-form').addEventListener('submit', submitPs5Pair);
   for (const radio of $$('input[name="ps5-pair-mode"]')) radio.addEventListener('change', syncPs5PairMode);
   for (const id of ['ps5-standby-dialog', 'ps5-pair-dialog']) {
+    $(id).addEventListener('cancel', (event) => { if (ps5PowerBusy) event.preventDefault(); });
     $(id).addEventListener('close', () => {
       flushPs5Pending();
       ps5RestoreFocus();

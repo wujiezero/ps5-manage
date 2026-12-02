@@ -7,9 +7,11 @@ import ipaddress
 import json
 import logging
 import os
+import shutil
 import urllib.parse
 
 import archive
+from cheats_manager import CHEAT_ZIP_MAX, CheatsManager
 from files import FileServiceError, FileProxy
 from nas import NasError, NasStore, SecretBox, TransferManager, check_connection, client_for, \
     clean_path, smb_available, unrar_engine_available
@@ -21,8 +23,10 @@ from library import Library, LibraryError
 from migrate import MIGRATE_LIMIT, migration_target
 from uninstall import UNINSTALL_LIMIT
 from pkg_host import PkgHost
+from profile import NP_PAYLOAD_MAX, ProfileManager
 from ps5 import ConsoleError, HostManager
 from ps5_services import PortScanner
+from saves_manager import SavesManager
 from telemetry import ConsoleTelemetry
 from engine_telemetry import EngineTelemetry
 from usbnet import UsbnetClient
@@ -46,6 +50,7 @@ class ConsoleAPI:
         self.nas = NasStore(settings.data_dir / 'nas.json',
                             getattr(settings, 'secret_key_path', None))
         self.usbnet = UsbnetClient(candidates=self._usbnet_candidates)
+        self.files.usbnet = self.usbnet
         self.game_services = GameServices(self.usbnet)
         # Started on the first PKG install; reachable only by the console and this host.
         host_ip = getattr(settings, 'host_ip', '') or '127.0.0.1'
@@ -63,9 +68,15 @@ class ConsoleAPI:
         # Channel secrets share the NAS key (and its backup / restore).
         self.notify_store = NotifyStore(settings.data_dir / 'notify.json', self.nas.box)
         self.notifier = Notifier(self.notify_store, state_path=settings.data_dir / 'notify-state.json')
-        self.port_scanner = PortScanner(self.ps5.validate_ip)
+        self.port_scanner = PortScanner(self.ps5.validate_ip, usbnet=self.usbnet)
         self.telemetry = ConsoleTelemetry(self.usbnet, files=self.files, library=self.library,
                                           data_dir=settings.data_dir, engine=EngineTelemetry())
+        self.cheats = CheatsManager(self.files, self.nas, settings.data_dir)
+        self.saves = SavesManager(self.usbnet, self.nas, settings.data_dir,
+                                  ftp_port=getattr(settings, 'ftp_port', 2120))
+        self.profile = ProfileManager(self.usbnet, settings.data_dir, self.ps5.validate_ip,
+                                      repo_dir=getattr(settings, 'repo_dir', None),
+                                      elf_port=getattr(settings, 'elf_port', 9021))
         self.transfers.listeners.append(self.notifier.job_finished)
         self.transfers.listeners.append(self._migrated)
         if self.files.host:
@@ -77,21 +88,34 @@ class ConsoleAPI:
             self.ps5.discovery.scan_in_background(extra)
 
     def _usbnet_candidates(self):
-        """Alternate addresses of the same console: FileProxy's host first, then known hosts."""
+        """Alternate addresses of the same console: FileProxy's host first, then known hosts and USB peers."""
         hosts = []
         if self.files.host:
             hosts.append(self.files.host)
         for host in self.ps5.discovery.snapshot().get('hosts') or []:
-            ip = str(host.get('ip') or '')
-            if ip:
-                hosts.append(ip)
-        valid = []
+            usb = host.get('usbnet') if isinstance(host.get('usbnet'), dict) else {}
+            for ip in (usb.get('ip'), host.get('ip')):
+                if ip:
+                    hosts.append(str(ip))
+        valid, seen = [], set()
         for ip in hosts:
             try:
-                valid.append(self.ps5.validate_ip(ip))
+                clean = self.ps5.validate_ip(ip)
             except (ValueError, TypeError):
                 continue
+            if clean not in seen:
+                seen.add(clean)
+                valid.append(clean)
         return valid
+
+    def _resolve_host(self, requested, required=False):
+        """Validate a caller-supplied PS5 host (or fall back to the configured file host)."""
+        raw = requested if requested is not None and str(requested).strip() else self.files.host
+        if not raw:
+            if required:
+                raise ValueError('请先选择或配置 PS5 主机地址')
+            return ''
+        return self.ps5.validate_ip(raw)
 
     def _restore(self):
         try:
@@ -105,10 +129,17 @@ class ConsoleAPI:
             except ValueError:
                 pass
 
+    def _sync_files_host(self):
+        self.transfers.host = self.files.host
+        self.library.forget()
+        self.usbnet.forget()
+
     def set_files_host(self, host):
         """Select the PS5 file host (from a backup); must be an IPv4 address."""
-        self.files.host = str(ipaddress.IPv4Address(host))
-        self.ps5.discovery.remember_known(self.files.host)
+        clean = self.ps5.validate_ip(host)
+        self.files.configure(clean)
+        self.ps5.discovery.remember_known(clean)
+        self._sync_files_host()
         self._remember()
 
     def _remember(self):
@@ -164,7 +195,7 @@ class ConsoleAPI:
         if path.startswith('/api/ps5') and not self.enabled:
             handler.send_body(403, {'error': 'PS5 主机控制已在配置中关闭（[ps5] control）'})
             return True
-        if path.startswith(('/api/files', '/api/library')) and not self.file_manager:
+        if path.startswith(('/api/files', '/api/library', '/api/cheats', '/api/saves')) and not self.file_manager:
             handler.send_body(403, {'error': 'PS5 文件管理已在配置中关闭（[ps5] file_manager）'})
             return True
         return False
@@ -179,6 +210,7 @@ class ConsoleAPI:
         '/api/ps5/services': '_get_ps5_services',
         '/api/ps5/telemetry': '_get_ps5_telemetry',
         '/api/ps5/telemetry/cover': '_get_ps5_telemetry_cover',
+        '/api/ps5/profile': '_get_ps5_profile',
         '/api/files/info': '_get_files_info',
         '/api/files/download': '_get_download',
         '/api/files/tar': '_get_tar',
@@ -196,6 +228,18 @@ class ConsoleAPI:
         '/api/library/icon': '_get_library_icon',
         '/api/library/apps': '_get_library_apps',
         '/api/files/transfers': '_get_file_transfers',
+        '/api/cheats': '_get_cheats',
+        '/api/cheats/detail': '_get_cheats_detail',
+        '/api/cheats/repos': '_get_cheats_repos',
+        '/api/cheats/nas-backups': '_get_cheats_nas_backups',
+        '/api/cheats/download': '_get_cheats_download',
+        '/api/cheats/config': '_get_cheats_config',
+        '/api/saves': '_get_saves',
+        '/api/saves/files': '_get_saves_files',
+        '/api/saves/download': '_get_saves_download',
+        '/api/saves/nas-backups': '_get_saves_nas_backups',
+        '/api/saves/jobs': '_get_saves_jobs',
+        '/api/saves/config': '_get_saves_config',
     }
 
     def handle_get(self, handler):
@@ -265,7 +309,14 @@ class ConsoleAPI:
             payload.update(cached=True, skipped_busy=True)
             handler.send_body(200, payload)
             return
-        handler.send_body(200, self.port_scanner.scan(ip, force=force))
+        running = None
+        try:
+            host_snap = self.ps5.cached_host(ip) if hasattr(self.ps5, 'cached_host') else None
+            if isinstance(host_snap, dict) and isinstance(host_snap.get('running'), list):
+                running = host_snap['running']
+        except Exception:
+            running = None
+        handler.send_body(200, self.port_scanner.scan(ip, force=force, running_processes=running))
 
     def _get_ps5_telemetry(self, handler):
         ip = self._primary_host(self._arg(handler, 'ip'))
@@ -302,6 +353,15 @@ class ConsoleAPI:
             handler.send_body(304, b'', ctype=ctype, cache='private, max-age=86400', etag=etag)
             return
         handler.send_body(200, data, ctype=ctype, cache='private, max-age=86400', etag=etag)
+
+    def _get_ps5_profile(self, handler):
+        ip = self._primary_host(self._arg(handler, 'ip'))
+        if not ip:
+            handler.send_body(200, {'ok': False, 'host': '', 'slots': [], 'users': [],
+                                    'payload': self.profile.payload_status(),
+                                    'error': '请先选择一台在线的 PS5 主机'})
+            return
+        handler.send_body(200, self.profile.inspect(ip))
 
     def _get_files_info(self, handler):
         handler.send_body(200, {**self.files.info(), 'enabled': True, 'hosts': self._known_hosts()})
@@ -404,6 +464,169 @@ class ConsoleAPI:
     def _get_file_transfers(self, handler):
         handler.send_body(200, self.files.transfers())
 
+    def _save_host(self, requested, required=True):
+        raw = str(requested or '').strip()
+        if raw:
+            return self.ps5.validate_ip(raw)
+        host = self.files.host or self._primary_host()
+        if not host:
+            if required:
+                raise ValueError('请先选择或配置 PS5 主机地址')
+            return ''
+        return self.ps5.validate_ip(host)
+
+    def _installed_title_ids(self):
+        """Best-effort set of installed title IDs on the console for filtering online cheats."""
+        titles = set()
+        if self.files.host:
+            try:
+                scan = self.library.scan()
+                for game in scan.get('games') or []:
+                    tid = str(game.get('title') or '').upper()
+                    if tid:
+                        titles.add(tid)
+            except Exception:
+                pass
+        host = self._save_host('', required=False)
+        if host:
+            try:
+                for app in self.game_services.installed(host) or []:
+                    tid = str(app.get('title_id') or '').upper()
+                    if tid:
+                        titles.add(tid)
+            except Exception:
+                pass
+        return titles
+
+    def _send_attachment_bytes(self, handler, data, filename, ctype='application/zip'):
+        handler.send_response(200)
+        handler.send_header('Content-Type', ctype)
+        handler.send_header('Content-Disposition', _disposition(filename))
+        handler.send_header('Cache-Control', 'no-store')
+        handler.send_header('X-Content-Type-Options', 'nosniff')
+        handler.send_header('Content-Length', str(len(data)))
+        handler.end_headers()
+        try:
+            handler.wfile.write(data)
+        except OSError:
+            handler.close_connection = True
+        return True
+
+    def _send_attachment_file(self, handler, file_path, filename, ctype='application/zip'):
+        length = os.path.getsize(file_path)
+        handler.send_response(200)
+        handler.send_header('Content-Type', ctype)
+        handler.send_header('Content-Disposition', _disposition(filename))
+        handler.send_header('Cache-Control', 'no-store')
+        handler.send_header('X-Content-Type-Options', 'nosniff')
+        handler.send_header('Content-Length', str(length))
+        handler.end_headers()
+        sent = 0
+        try:
+            with open(file_path, 'rb') as stream:
+                while True:
+                    chunk = stream.read(CHUNK)
+                    if not chunk:
+                        break
+                    handler.wfile.write(chunk)
+                    sent += len(chunk)
+        except OSError:
+            handler.close_connection = True
+        if sent != length:
+            handler.close_connection = True
+        return True
+
+    def _get_cheats(self, handler):
+        if not self.files.host:
+            handler.send_body(200, {
+                'configured': False, 'host': '', 'hosts': self._known_hosts(),
+                'root': '/data/etaHEN/cheats', 'games': [],
+                'total_files': 0, 'total_bytes': 0, 'config': self.cheats.get_config(),
+            })
+            return
+        handler.send_body(200, {'configured': True, 'hosts': self._known_hosts(),
+                                **self.cheats.list_console()})
+
+    def _get_cheats_detail(self, handler):
+        handler.send_body(200, self.cheats.detail(self._arg(handler, 'path')))
+
+    def _get_cheats_repos(self, handler):
+        installed_only = self._arg(handler, 'installed_only').lower() in ('1', 'true', 'yes')
+        refresh = self._arg(handler, 'refresh').lower() in ('1', 'true', 'yes')
+        installed = self._installed_title_ids() if installed_only else None
+        try:
+            limit = max(1, min(500, int(self._arg(handler, 'limit', '150') or '150')))
+        except ValueError:
+            limit = 150
+        handler.send_body(200, self.cheats.search_repos(
+            query=self._arg(handler, 'q'),
+            title_id=self._arg(handler, 'title_id'),
+            fmt=self._arg(handler, 'format'),
+            repo_id=self._arg(handler, 'repo'),
+            installed_titles=installed,
+            refresh=refresh,
+            limit=limit,
+        ))
+
+    def _get_cheats_nas_backups(self, handler):
+        nas_id = self._arg(handler, 'nas_id')
+        cfg = self.cheats.get_config()
+        nas_id = nas_id or cfg['nas_id']
+        path = self._arg(handler, 'path') or cfg['dest_path']
+        if not nas_id:
+            handler.send_body(200, {'nas_id': '', 'nas_name': '', 'path': path,
+                                    'backups': [], 'has_mirror': False, 'mirror_formats': []})
+            return
+        handler.send_body(200, self.cheats.list_nas_backups(nas_id, path))
+
+    def _get_cheats_download(self, handler):
+        tid = self._arg(handler, 'title_id')
+        blob, filename, _count = self.cheats.build_zip([tid] if tid else None)
+        return self._send_attachment_bytes(handler, blob, filename)
+
+    def _get_cheats_config(self, handler):
+        handler.send_body(200, self.cheats.get_config())
+
+    def _get_saves(self, handler):
+        host = self._save_host(self._arg(handler, 'host'), required=False)
+        if not host:
+            handler.send_body(200, {
+                'configured': False, 'host': '', 'hosts': self._known_hosts(),
+                'source': '', 'ftp_available': False, 'ftp_port': None,
+                'users': [], 'saves': [], 'total_bytes': 0, 'truncated': False,
+                'config': self.saves.get_config(),
+            })
+            return
+        handler.send_body(200, {'configured': True, 'hosts': self._known_hosts(),
+                                **self.saves.list_console(host)})
+
+    def _get_saves_files(self, handler):
+        host = self._save_host(self._arg(handler, 'host'), required=True)
+        handler.send_body(200, self.saves.list_save_files(host, self._arg(handler, 'path')))
+
+    def _get_saves_download(self, handler):
+        host = self._save_host(self._arg(handler, 'host'), required=True)
+        temp_dir, zip_path, filename = self.saves.download_zip(host, self._arg(handler, 'path'))
+        try:
+            return self._send_attachment_file(handler, zip_path, filename)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def _get_saves_nas_backups(self, handler):
+        cfg = self.saves.get_config()
+        nas_id = self._arg(handler, 'nas_id') or cfg['nas_id']
+        path = self._arg(handler, 'path') or cfg['dest_path']
+        if not nas_id:
+            handler.send_body(200, {'nas_id': '', 'nas_name': '', 'path': path, 'backups': []})
+            return
+        handler.send_body(200, self.saves.list_nas_backups(nas_id, path, title_id=self._arg(handler, 'title_id')))
+
+    def _get_saves_jobs(self, handler):
+        handler.send_body(200, {'jobs': self.saves.snapshot()})
+
+    def _get_saves_config(self, handler):
+        handler.send_body(200, self.saves.get_config())
+
     def _stream(self, handler, opener, filename, ctype):
         try:
             response = opener()
@@ -460,6 +683,11 @@ class ConsoleAPI:
         '/api/ps5/power/wake': '_post_wake',
         '/api/ps5/power/standby': '_post_standby',
         '/api/ps5/shutdown': '_post_shutdown',
+        '/api/ps5/profile/activate': '_post_profile_activate',
+        '/api/ps5/profile/clear': '_post_profile_clear',
+        '/api/ps5/profile/np/fetch': '_post_profile_np_fetch',
+        '/api/ps5/profile/np/signin': '_post_profile_np_signin',
+        '/api/ps5/profile/np/restore': '_post_profile_np_restore',
         '/api/files/configure': '_post_configure',
         '/api/files/mkdir': '_post_mkdir',
         '/api/files/rename': '_post_rename',
@@ -482,9 +710,25 @@ class ConsoleAPI:
         '/api/library/register': '_post_library_register',
         '/api/library/migrate': '_post_library_migrate',
         '/api/library/uninstall': '_post_library_uninstall',
+        '/api/cheats/install': '_post_cheats_install',
+        '/api/cheats/delete': '_post_cheats_delete',
+        '/api/cheats/backup': '_post_cheats_backup',
+        '/api/cheats/restore': '_post_cheats_restore',
+        '/api/cheats/config': '_post_cheats_config',
+        '/api/saves/backup': '_post_saves_backup',
+        '/api/saves/restore': '_post_saves_restore',
+        '/api/saves/delete': '_post_saves_delete',
+        '/api/saves/copy-user': '_post_saves_copy_user',
+        '/api/saves/cancel': '_post_saves_cancel',
+        '/api/saves/config': '_post_saves_config',
     }
     # Raw request bodies: the handler checks session and CSRF itself.
-    RAW_POST_ROUTES = {'/api/files/upload': '_upload', '/api/files/cheats': '_upload_cheats'}
+    RAW_POST_ROUTES = {
+        '/api/files/upload': '_upload',
+        '/api/files/cheats': '_upload_cheats',
+        '/api/cheats/upload': '_upload_cheat_file',
+        '/api/ps5/profile/np/upload': '_upload_np_signin_payload',
+    }
 
     def handle_post(self, handler, route):
         path = route.rstrip('/')
@@ -563,10 +807,29 @@ class ConsoleAPI:
     def _post_shutdown(self, handler, body, path):
         handler.send_body(200, self.ps5.shutdown(body.get('ip')))
 
+    def _post_profile_activate(self, handler, body, path):
+        handler.send_body(200, self.profile.activate(
+            body.get('ip'), body.get('slot'), account_id=body.get('id') or ''))
+
+    def _post_profile_clear(self, handler, body, path):
+        handler.send_body(200, self.profile.clear_slot(body.get('ip'), body.get('slot')))
+
+    def _post_profile_np_fetch(self, handler, body, path):
+        handler.send_body(200, self.profile.fetch_signin_payload())
+
+    def _post_profile_np_signin(self, handler, body, path):
+        handler.send_body(200, self.profile.fake_signin(
+            body.get('ip'), slot=body.get('slot') or 0, uid=body.get('uid') or 0))
+
+    def _post_profile_np_restore(self, handler, body, path):
+        handler.send_body(200, self.profile.undo_signin(
+            body.get('ip'), uid=body.get('uid') or 0))
+
     def _post_configure(self, handler, body, path):
         info = self.files.configure(body.get('host'))
         if info.get('configured'):
             self.ps5.discovery.remember_known(self.files.host)
+            self._sync_files_host()
             self._remember()
         handler.send_body(200, {**info, 'hosts': self._known_hosts()})
 
@@ -602,7 +865,7 @@ class ConsoleAPI:
         handler.send_body(200, check_connection(config))
 
     def _post_nas_transfer(self, handler, body, path):
-        host = body.get('host') or self.files.host
+        host = self._resolve_host(body.get('host'))
         auto_register = bool(body.get('auto_register', False))
         if auto_register:
             self.game_services.preflight(host)
@@ -613,7 +876,7 @@ class ConsoleAPI:
 
     def _post_nas_extract(self, handler, body, path):
         auto_register = bool(body.get('auto_register', True))
-        host = body.get('host') or self.files.host
+        host = self._resolve_host(body.get('host'))
         selected = body.get('paths') or ([body.get('path')] if body.get('path') else [])
         try:
             config = self.nas.get(body.get('id'))
@@ -652,15 +915,15 @@ class ConsoleAPI:
         return cleaned
 
     def _post_nas_install(self, handler, body, path):
-        """One entry for every game source: RAR -> extract, folder -> copy + register, PKG -> engine."""
-        host = body.get('host') or self.files.host
+        """One entry for every game source: RAR -> extract, folder -> copy + register, PKG -> usbnet."""
+        host = self._resolve_host(body.get('host'))
         selected = body.get('paths') or ([body.get('path')] if body.get('path') else [])
         plan = self._plan(body.get('id'), selected)
         kind = plan.get('kind')
         title = body.get('title') or plan.get('title_hint') or ''
         auto_register = bool(body.get('auto_register', True))
         if kind == 'package':
-            self.game_services.preflight(host)
+            self.game_services.preflight(host, 'pkg_url')
             job = self.transfers.start_package(body.get('id'), plan['path'], host=host, title=title)
         elif kind == 'archive':
             if auto_register:
@@ -679,9 +942,10 @@ class ConsoleAPI:
         handler.send_body(200, {'ok': True, 'kind': kind, 'job': job})
 
     def _post_nas_backup(self, handler, body, path):
+        host = self._resolve_host(body.get('host'))
         handler.send_body(200, {'ok': True, 'job': self.transfers.start_backup(
             body.get('id'), body.get('paths'), body.get('dest'), body.get('mode') or 'mirror',
-            host=body.get('host') or self.files.host)})
+            host=host)})
 
     def _post_nas_cheats(self, handler, body, path):
         config = self.nas.get(body.get('id'))
@@ -706,7 +970,7 @@ class ConsoleAPI:
         game = self.library.known(body.get('path'))
         if game['kind'] != 'folder' or not game['title'] or game['folder'] != game['title']:
             raise ValueError('只有以游戏编号命名的文件夹可以注册主屏幕图标（例如 …/CUSA12345）')
-        host = body.get('host') or self.files.host
+        host = self._resolve_host(body.get('host'), required=True)
         handler.send_body(200, {'ok': True, 'result': self.game_services.register(
             host, {'title': game['title'], 'path': game['path'], 'name': game['name']})})
 
@@ -719,7 +983,7 @@ class ConsoleAPI:
         if not isinstance(target, str) or not target:
             raise ValueError('请选择目标路径')
         target = self.library.scan_path(target)['path']
-        host = body.get('host') or self.files.host
+        host = self._resolve_host(body.get('host'))
         register = bool(body.get('register', True))
         planned = []      # validate everything before queueing anything
         for item in paths:
@@ -739,7 +1003,7 @@ class ConsoleAPI:
         items = body.get('items')
         if not isinstance(items, list) or not 0 < len(items) <= UNINSTALL_LIMIT:
             raise ValueError(f'请选择 1–{UNINSTALL_LIMIT} 个要卸载的游戏')
-        host = body.get('host') or self.files.host
+        host = self._resolve_host(body.get('host'))
         planned, seen = [], set()
         for item in items:
             if not isinstance(item, dict):
@@ -767,6 +1031,80 @@ class ConsoleAPI:
 
     def _post_bench(self, handler, body, path):
         handler.send_body(200, {'ok': True, 'result': self.files.bench(body.get('path'))})
+
+    def _post_cheats_install(self, handler, body, path):
+        handler.send_body(200, self.cheats.install_from_repo(
+            body.get('repo_id'), body.get('format') or '', body.get('filename')))
+
+    def _post_cheats_delete(self, handler, body, path):
+        handler.send_body(200, self.cheats.delete(
+            path=body.get('path') or '', title_id=body.get('title_id') or ''))
+
+    def _post_cheats_backup(self, handler, body, path):
+        cfg = self.cheats.get_config()
+        nas_id = body.get('nas_id') or cfg['nas_id']
+        dest_path = body.get('dest_path') or cfg['dest_path']
+        mode = body.get('mode') or cfg['mode']
+        title_ids = body.get('title_ids')
+        if title_ids is not None and not isinstance(title_ids, list):
+            raise ValueError('title_ids 必须是游戏编号列表')
+        handler.send_body(200, self.cheats.backup_to_nas(nas_id, dest_path, title_ids=title_ids, mode=mode))
+
+    def _post_cheats_restore(self, handler, body, path):
+        cfg = self.cheats.get_config()
+        nas_id = body.get('nas_id') or cfg['nas_id']
+        nas_path = body.get('path') or cfg['dest_path']
+        kind = body.get('kind') or ('zip' if str(nas_path).lower().endswith('.zip') else 'mirror')
+        handler.send_body(200, self.cheats.restore_from_nas(nas_id, nas_path, kind=kind))
+
+    def _post_cheats_config(self, handler, body, path):
+        handler.send_body(200, {'ok': True, 'config': self.cheats.save_config(
+            nas_id=body.get('nas_id') or '',
+            dest_path=body.get('dest_path') or '/ps5-cheats-backup',
+            mode=body.get('mode') or 'zip',
+        )})
+
+    def _post_saves_backup(self, handler, body, path):
+        host = self._save_host(body.get('host'), required=True)
+        cfg = self.saves.get_config()
+        nas_id = body.get('nas_id') or cfg['nas_id']
+        dest_path = body.get('dest_path') or cfg['dest_path']
+        job = self.saves.start_backup(
+            host, nas_id, dest_path, body.get('paths'),
+            keep=body.get('keep'), layout=body.get('layout'),
+        )
+        handler.send_body(200, {'ok': True, 'job': job})
+
+    def _post_saves_restore(self, handler, body, path):
+        host = self._save_host(body.get('host'), required=True)
+        cfg = self.saves.get_config()
+        nas_id = body.get('nas_id') or cfg['nas_id']
+        job = self.saves.start_restore(
+            host, nas_id, body.get('path'),
+            target_user=body.get('target_user') or '',
+            safety_backup=bool(body.get('safety_backup', True)),
+        )
+        handler.send_body(200, {'ok': True, 'job': job})
+
+    def _post_saves_delete(self, handler, body, path):
+        host = self._save_host(body.get('host'), required=True)
+        handler.send_body(200, self.saves.delete_save(host, body.get('path')))
+
+    def _post_saves_copy_user(self, handler, body, path):
+        host = self._save_host(body.get('host'), required=True)
+        job = self.saves.start_copy_user(host, body.get('path'), body.get('target_user'))
+        handler.send_body(200, {'ok': True, 'job': job})
+
+    def _post_saves_cancel(self, handler, body, path):
+        handler.send_body(200, self.saves.cancel(body.get('id')))
+
+    def _post_saves_config(self, handler, body, path):
+        handler.send_body(200, {'ok': True, 'config': self.saves.save_config(
+            nas_id=body.get('nas_id') or '',
+            dest_path=body.get('dest_path') or '/ps5-saves-backup',
+            layout=body.get('layout') or 'by_game',
+            keep=body.get('keep', 5),
+        )})
 
     def _with_power(self, overview):
         """Add pairing / wake progress to each host; cheap local calls only."""
@@ -852,6 +1190,62 @@ class ConsoleAPI:
             if not result['written']:
                 result['warnings'].append('没有写入任何金手指文件')
             handler.send_body(200, {'ok': bool(result['written']), **result})
+        except Exception as exc:
+            self._fail(handler, exc)
+        return True
+
+    def _upload_cheat_file(self, handler):
+        """Upload one .json/.shn/.mc4 cheat file or a .zip cheat pack to PS5."""
+        if not handler.require_session(write=True):
+            return True
+        if self._disabled(handler, '/api/cheats'):
+            return True
+        if handler.headers.get('Transfer-Encoding'):
+            handler.send_body(400, {'error': '不支持分块上传'})
+            return True
+        try:
+            length = int(handler.headers.get('Content-Length', '0'))
+        except ValueError:
+            length = 0
+        if length <= 0:
+            handler.send_body(400, {'error': '文件为空'})
+            return True
+        if length > CHEAT_ZIP_MAX:
+            handler.close_connection = True
+            handler.send_body(413, {'error': '上传文件超过 32 MiB 上限'})
+            return True
+        filename = urllib.parse.unquote(handler.headers.get('X-Filename', '')) or self._arg(handler, 'filename')
+        data = handler.rfile.read(length)
+        try:
+            handler.send_body(200, self.cheats.upload_bytes(filename, data))
+        except Exception as exc:
+            self._fail(handler, exc)
+        return True
+
+    def _upload_np_signin_payload(self, handler):
+        """Upload np-fake-signin-ps5.elf straight from the browser."""
+        if not handler.require_session(write=True):
+            return True
+        if self._disabled(handler, '/api/ps5'):
+            return True
+        if handler.headers.get('Transfer-Encoding'):
+            handler.send_body(400, {'error': '不支持分块上传'})
+            return True
+        try:
+            length = int(handler.headers.get('Content-Length', '0'))
+        except ValueError:
+            length = 0
+        if length <= 0:
+            handler.send_body(400, {'error': '文件为空'})
+            return True
+        if length > NP_PAYLOAD_MAX:
+            handler.close_connection = True
+            handler.send_body(413, {'error': '载荷文件超过 4 MiB 上限'})
+            return True
+        filename = urllib.parse.unquote(handler.headers.get('X-Filename', '')) or self._arg(handler, 'filename')
+        data = handler.rfile.read(length)
+        try:
+            handler.send_body(200, self.profile.save_signin_payload(data, filename=filename or 'np-fake-signin-ps5.elf'))
         except Exception as exc:
             self._fail(handler, exc)
         return True

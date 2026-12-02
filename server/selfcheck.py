@@ -229,8 +229,12 @@ def check_repo(ctx):
         return result('fail', f'{url} 读不到：{exc.__class__.__name__}', '检查插件仓库服务 ps5-manage-repo 是否在运行')
     missing = []
     if ctx.repo is not None:
-        missing = [item['filename'] for item in ctx.repo.summary().get('items', [])
-                   if item.get('missing') and item.get('filename') != getattr(ctx.repo, '_SEED_FILE', '')]
+        summary = ctx.repo.summary() or {}
+        catalog = summary.get('catalog')
+        items = catalog.get('items', []) if isinstance(catalog, dict) else summary.get('items', [])
+        missing = [item['filename'] for item in items
+                   if isinstance(item, dict) and item.get('missing')
+                   and item.get('filename') != getattr(ctx.repo, '_SEED_FILE', '')]
     if missing:
         return result('warn', f'{count} 个条目，其中 {len(missing)} 个缺文件：' + '、'.join(missing[:5]),
                       '在插件仓库里重新上传或删除这些条目')

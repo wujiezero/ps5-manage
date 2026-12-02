@@ -123,6 +123,26 @@ class TelemetryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tel.cover('../bad')
 
+    def test_classifies_usb_extended_reports_model_and_hw_error_and_library_last(self):
+        usbnet = FakeUsbnet({
+            '/mgmt/hw': {'model': 'CFI-2000', 'cpu': {'temp_c': 62.0},
+                         'game': {'title_id': 'PPSA26344'}},
+            '/fs/volumes': {'volumes': [
+                {'path': '/mnt/ext0', 'kind': 'usb-extended', 'total': 100 << 30, 'free': 20 << 30},
+            ]},
+        })
+        library = SimpleNamespace(
+            find_title=lambda tid: {'title': 'PPSA26344', 'path': '/mnt/ext0/PPSA26344'} if tid == 'PPSA26344' else None,
+            icon=lambda path: (PNG_1X1, '"e"', 'image/png'),
+        )
+        tel = ConsoleTelemetry(usbnet, library=library, data_dir=self.root, cache_ttl=0)
+        res = tel.collect('192.0.2.10')
+        self.assertEqual(res['model'], 'CFI-2000')
+        self.assertEqual(res['volumes'][0]['label'], 'USB 扩展存储')
+        self.assertEqual(res['game']['cover_url'], '/api/ps5/telemetry/cover?title=PPSA26344')
+        res_err = ConsoleTelemetry(FakeUsbnet(fail=True), data_dir=self.root, cache_ttl=0).collect('192.0.2.10')
+        self.assertTrue(res_err['error'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -160,6 +160,11 @@ class CheckTests(unittest.TestCase):
         outcome = single('repo', context(repo=repo))
         self.assertEqual(outcome['status'], 'warn')
         self.assertIn('1 个缺文件：a.elf', outcome['detail'])
+        real_shape = SimpleNamespace(_SEED_FILE='seed', summary=lambda: {'catalog': {'items': [
+            {'filename': 'b.elf', 'missing': True}]}})
+        outcome2 = single('repo', context(repo=real_shape))
+        self.assertEqual(outcome2['status'], 'warn')
+        self.assertIn('1 个缺文件：b.elf', outcome2['detail'])
 
     def test_gateway_lists_every_problem(self):
         probes = FakeProbes()

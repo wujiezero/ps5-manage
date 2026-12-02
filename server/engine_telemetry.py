@@ -96,8 +96,8 @@ class EngineTelemetry:
             data = json.loads(body or b'{}')
         except (OSError, ValueError, urllib.error.URLError):
             # Connection refused when the optional engine is not installed:
-            # remember that for a while instead of probing on every poll.
-            self._down_until = now + 60
+            # back off for 10 minutes instead of probing every minute.
+            self._down_until = now + 600
             return None
         self._cache[key] = (now + self.ttl, data if isinstance(data, dict) else {})
         return data if isinstance(data, dict) else {}

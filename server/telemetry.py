@@ -11,7 +11,10 @@ import urllib.parse
 from titles import extract_id
 from usbnet import UsbnetError
 
-_TITLE_ID = re.compile(r'(?:CUSA|PPSA|PCAS|PCJS|PLAS|PLJS|NPXS)\d{5}\Z')
+_TITLE_ID = re.compile(
+    r'(?:CUSA|PPSA|PLAS|PCAS|PLJS|PCJS|PLJM|PCJM|PCKS|PLKS'
+    r'|ELAS|ECAS|ELJS|ECJS|ELJM|ECJM|ELKS|ECKS|NPXS)\d{5}\Z'
+)
 _PNG = b'\x89PNG\r\n\x1a\n'
 _JPEG = b'\xff\xd8\xff'
 _MAX_COVER = 2 << 20
@@ -54,7 +57,16 @@ def _bytes_value(mappings, byte_keys=(), mb_keys=(), gb_keys=()):
     return None
 
 
-def _classify_volume(path, raw_label=''):
+def _classify_volume(path, raw_label='', kind=''):
+    k = str(kind or '').strip().lower()
+    if k == 'usb-extended':
+        return 'USB 扩展存储', 'USB'
+    if k == 'm2':
+        return '扩展 M.2 存储', 'M.2'
+    if k == 'usb':
+        return '外置 USB 存储', 'USB'
+    if k in ('system', 'internal'):
+        return '内置存储', 'SSD'
     p = str(path or '').rstrip('/') or '/'
     if p.startswith('/mnt/ext'):
         return '扩展 M.2 存储', 'M.2'
@@ -170,13 +182,31 @@ class ConsoleTelemetry:
             'source': str((hw.get('memory') or {}).get('source') or ''),
         }
 
+    def _files_matches_host(self, ip):
+        if self.files is None:
+            return False
+        fhost = getattr(self.files, 'host', '') or ''
+        if not fhost:
+            return False
+        if fhost == ip:
+            return True
+        cached_fn = getattr(self.usbnet, 'cached', None)
+        if callable(cached_fn):
+            try:
+                ep = cached_fn(ip)
+            except Exception:
+                ep = None
+            if isinstance(ep, dict) and fhost in {ep.get('host'), ep.get('usb_ip'), ep.get('native_ip')}:
+                return True
+        return False
+
     def _parse_volumes(self, hw, usbnet_vols, ip):
         raw_list = []
         for src in (hw.get('volumes'), usbnet_vols.get('volumes') if isinstance(usbnet_vols, dict) else None):
             if isinstance(src, list) and src:
                 raw_list = src
                 break
-        if not raw_list and self.files is not None and getattr(self.files, 'host', '') == ip:
+        if not raw_list and self._files_matches_host(ip):
             try:
                 fvols = self.files.volumes()
                 raw_list = fvols.get('volumes') or []
@@ -207,7 +237,7 @@ class ConsoleTelemetry:
             pct = _num(item.get('percent'))
             if pct is None and used is not None:
                 pct = (used / total) * 100.0
-            label, kind = _classify_volume(path, item.get('label'))
+            label, kind = _classify_volume(path, item.get('label'), item.get('kind'))
             volumes.append({
                 'path': path,
                 'label': label,
@@ -226,14 +256,33 @@ class ConsoleTelemetry:
     def _find_library_game(self, title_id):
         if not title_id or self.library is None:
             return None
+        finder = getattr(self.library, 'find_title', None)
+        if callable(finder):
+            return finder(title_id)
         with getattr(self.library, 'lock', threading.Lock()):
-            cached = getattr(self.library, 'cached', None)
+            last = getattr(self.library, 'last', None)
+            cached = last[2] if isinstance(last, tuple) and len(last) >= 3 else getattr(self.library, 'cached', None)
         if not isinstance(cached, dict):
             return None
         for game in cached.get('games') or []:
             if isinstance(game, dict) and game.get('title') == title_id:
                 return game
         return None
+
+    def _save_cover(self, title_id, data):
+        kind = _image_kind(data)
+        if not kind or not self.covers_dir:
+            return ''
+        _, ext = kind
+        try:
+            self.covers_dir.mkdir(parents=True, exist_ok=True)
+            target = self.covers_dir / f'{title_id}{ext}'
+            tmp = target.with_suffix('.tmp')
+            tmp.write_bytes(data)
+            tmp.replace(target)
+            return f'/api/ps5/telemetry/cover?title={title_id}'
+        except OSError:
+            return ''
 
     def _cache_cover(self, title_id, ip):
         if not title_id or not _TITLE_ID.fullmatch(title_id):
@@ -243,35 +292,50 @@ class ConsoleTelemetry:
                 existing = self.covers_dir / f'{title_id}{ext}'
                 if existing.is_file():
                     return f'/api/ps5/telemetry/cover?title={title_id}'
-        # Try FileProxy or library cover cache when host matches.
         lib_game = self._find_library_game(title_id)
+        if lib_game and lib_game.get('path') and self.library is not None and self.covers_dir:
+            icon_fn = getattr(self.library, 'icon', None)
+            if callable(icon_fn):
+                try:
+                    data, _, _ = icon_fn(lib_game['path'])
+                    url = self._save_cover(title_id, data)
+                    if url:
+                        return url
+                except Exception:
+                    pass
+        # Only query paths allowed by FileProxy's volume whitelist (/data, /mnt/ext*, /mnt/usb*).
         candidates = []
         if lib_game and lib_game.get('path'):
             candidates.append(posixpath.join(lib_game['path'].rstrip('/'), 'sce_sys', 'icon0.png'))
         candidates.extend((
             f'/data/shadowmount/icon-cache/{title_id}.png',
             f'/data/shadowmount/icon-cache/{title_id}/icon0.png',
-            f'/user/appmeta/{title_id}/icon0.png',
-            f'/user/app/{title_id}/sce_sys/icon0.png',
         ))
-        if self.files is not None and getattr(self.files, 'host', '') == ip and self.covers_dir:
+        if self._files_matches_host(ip) and self.covers_dir:
+            list_fn = getattr(self.files, 'list', None)
+            if callable(list_fn):
+                try:
+                    for entry in list_fn('/data/shadowmount/icon-cache').get('entries') or []:
+                        name = str(entry.get('name') or '')
+                        if (not entry.get('dir') and name.upper().startswith(title_id + '-')
+                                and name.lower().endswith(('.jpg', '.jpeg', '.png'))):
+                            candidates.append(f'/data/shadowmount/icon-cache/{name}')
+                            break
+                except Exception:
+                    pass
+            reader = getattr(self.files, 'read_bytes', None)
             for path in candidates:
                 try:
-                    data = self.files.read_bytes(path, limit=_MAX_COVER)
+                    if callable(reader):
+                        data = reader(path, limit=_MAX_COVER)
+                    else:
+                        with self.files.stream(path) as stream:
+                            data = stream.read(_MAX_COVER + 1)
                 except Exception:
                     continue
-                kind = _image_kind(data)
-                if kind:
-                    _, ext = kind
-                    try:
-                        self.covers_dir.mkdir(parents=True, exist_ok=True)
-                        target = self.covers_dir / f'{title_id}{ext}'
-                        tmp = target.with_suffix('.tmp')
-                        tmp.write_bytes(data)
-                        tmp.replace(target)
-                        return f'/api/ps5/telemetry/cover?title={title_id}'
-                    except OSError:
-                        return ''
+                url = self._save_cover(title_id, data)
+                if url:
+                    return url
         if lib_game and lib_game.get('has_cover') and lib_game.get('path'):
             return f'/api/library/icon?{urllib.parse.urlencode({"path": lib_game["path"]})}'
         return ''
@@ -343,6 +407,7 @@ class ConsoleTelemetry:
                 hw = data
                 usbnet_up = True
         except UsbnetError as exc:
+            hw_error = str(exc)[:200]
             logging.debug('telemetry usbnet hw %s failed: %s', ip, exc)
         vols = {}
         if usbnet_up:
@@ -355,7 +420,7 @@ class ConsoleTelemetry:
 
         cpu = self._parse_cpu(hw, {}, {})
         memory = self._parse_memory(hw)
-        if self.engine is not None:
+        if self.engine is not None and (usbnet_up or (power_info or {}).get('state') == 'on'):
             try:
                 self.engine.supplement(ip, cpu, memory)
             except Exception as exc:      # optional fallback never breaks the page
@@ -370,6 +435,7 @@ class ConsoleTelemetry:
             'usbnet_available': usbnet_up,
             'has_hw': has_hw,
             'error': hw_error,
+            'model': str(hw.get('model') or ''),
             'power_state': (power_info or {}).get('state') or '',
             'host_name': (power_info or {}).get('name') or str(hw.get('host_name') or hw.get('name') or ''),
             'firmware': (power_info or {}).get('firmware') or str(hw.get('firmware') or hw.get('sdk_version') or ''),

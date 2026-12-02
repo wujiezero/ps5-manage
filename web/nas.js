@@ -429,7 +429,7 @@ function packageTask(job) {
     line = PACKAGE_STEPS.map(([key, label], at) => (at === index ? `【${label}】` : label)).join(' → ');
   }
   if (done) line = job.warning || `已安装到 PS5 ${job.host || ''}`.trim();
-  if (job.state === 'failed' && job.error_code === 'busy') line = 'PS5 上的 tom-ps5-usbnet 正忙，等另一个任务结束后点「重试」';
+  if (job.state === 'failed' && ['busy', 'job_running'].includes(job.error_code)) line = 'PS5 上的 tom-ps5-usbnet 正忙，等另一个任务结束后点「重试」';
   return {
     key: `nas:${job.id}`, kind: 'package', name: job.name, state: job.state,
     sub: `${job.source} → PS5 ${job.host || ''}`.trim(),
@@ -441,7 +441,7 @@ function packageTask(job) {
   };
 }
 
-const NAS_PACKAGE = /\.pkg$/i;
+const NAS_PACKAGE = /\.(?:f?pkg)$/i;
 const NAS_CHEAT = /\.zip$/i;
 const NAS_CHEAT_NAME = /金手指|cheat|trainer/i;
 

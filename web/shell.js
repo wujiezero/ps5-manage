@@ -55,7 +55,7 @@ function showSection(section, options = {}) {
     else link.removeAttribute('aria-current');
   }
   const moreTrigger = $('mobile-more-trigger');
-  if (['library', 'policy', 'repository', 'settings'].includes(section)) moreTrigger.setAttribute('aria-current', 'page');
+  if (['library', 'cheats', 'saves', 'policy', 'repository', 'settings'].includes(section)) moreTrigger.setAttribute('aria-current', 'page');
   else moreTrigger.removeAttribute('aria-current');
   const meta = SECTION_META[section];
   $('app-title').textContent = meta.title;
@@ -78,6 +78,19 @@ function showSection(section, options = {}) {
   if (section === 'activity' && !activity.loaded) refreshActivity();
   if (section === 'repository' && !repo.loaded) refreshRepo();
   if (section === 'library' && !library.loaded) loadLibrary();
+  if (section === 'cheats') {
+    if (!nas.loaded) refreshNas().then(() => renderCheatsNasControls());
+    if (!cheatsState.loaded) loadCheats();
+    else renderCheatsNasControls();
+  }
+  if (section === 'saves') {
+    if (!nas.loaded) refreshNas().then(() => renderSavesNasControls());
+    if (!savesState.loaded) loadSaves();
+    else renderSavesNasControls();
+    refreshSavesJobs();
+  } else {
+    stopSavesPolling();
+  }
   if (section === 'settings') {
     if (!selfcheck.loaded) loadSelfcheck();
     if (!notifyState.loaded) loadNotify();
@@ -147,7 +160,10 @@ function showLogin(message = '', clearDraft = false) {
   resetRepoPanel();
   resetActivityPanel();
   resetPs5Panel();
+  resetPs5ProfilePanel();
   resetFilesPanel();
+  resetCheatsPanel();
+  resetSavesPanel();
   resetHostUpdatePanel();
   if (location.hash) {
     try { history.replaceState(null, '', location.pathname); } catch { /* ignore */ }

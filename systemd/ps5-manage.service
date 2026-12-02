@@ -24,7 +24,7 @@ User=root
 NoNewPrivileges=yes
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=@DATA@ @REPO@
+ReadWritePaths=@DATA@ @REPO@ @ETC@
 PrivateTmp=yes
 RestrictSUIDSGID=yes
 

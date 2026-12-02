@@ -346,12 +346,16 @@ class LibraryApiTests(unittest.TestCase):
         self.api.game_services = mock.Mock(register=lambda host, game: calls.append((host, game)) or {'state': 'done'})
         for path, status in (('/data/homebrew/My Homebrew', 400), ('/data/homebrew/PPSA01234-app', 400),
                              ('/mnt/ext0/games/PPSA01476.ffpfsc', 400), ('/data/homebrew/CUSA12345', 200)):
-            data, headers = self.TC.json_body({'path': path, 'host': '192.0.2.5'})
+            data, headers = self.TC.json_body({'path': path, 'host': '127.0.0.1'})
             handler = self.TC.StubHandler('/api/library/register', data, headers)
             self.api.handle_post(handler, '/api/library/register')
             self.assertEqual(handler.status, status, path)
-        self.assertEqual(calls, [('192.0.2.5', {'title': 'CUSA12345', 'path': '/data/homebrew/CUSA12345',
+        self.assertEqual(calls, [('127.0.0.1', {'title': 'CUSA12345', 'path': '/data/homebrew/CUSA12345',
                                                 'name': 'CUSA12345'})])
+        data, headers = self.TC.json_body({'path': '/data/homebrew/CUSA12345', 'host': '192.0.2.5'})
+        handler = self.TC.StubHandler('/api/library/register', data, headers)
+        self.api.handle_post(handler, '/api/library/register')
+        self.assertEqual(handler.status, 400)
 
     def test_file_manager_off_disables_the_library(self):
         self.api.file_manager = False

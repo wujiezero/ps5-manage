@@ -439,6 +439,15 @@ class _VolumeStream:
         self.read_in_volume = 0
         self.failure = None
 
+    def readable(self):
+        return True
+
+    def writable(self):
+        return False
+
+    def seekable(self):
+        return False
+
     def readinto(self, buffer):
         try:
             while True:

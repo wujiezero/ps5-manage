@@ -7,6 +7,7 @@ IP they have: discovery hosts are native IPs (DDP/elfldr), FileProxy's host
 is often the adapter IP. locate() finds the working base URL and caches it.
 """
 import concurrent.futures
+import ipaddress
 import json
 import threading
 import time
@@ -16,15 +17,43 @@ import urllib.request
 
 OUTDATED = 'PS5 上的 tom-ps5-usbnet 版本太旧：管理功能需要 0.4.0 或更新版本'
 
-# Chinese messages for the contract's generic error codes; endpoint-specific
-# codes fall back to the detail text or the code itself.
+# Chinese messages for the contract's generic and endpoint-specific error codes;
+# unknown codes fall back to the detail text or the generic failure message.
 _MESSAGES = {
     'bad_request': '请求参数不正确',
     'not_found': '主机上找不到请求的内容',
     'busy': 'PS5 上的 tom-ps5-usbnet 正在执行另一个任务',
+    'job_running': 'PS5 上的 tom-ps5-usbnet 正在执行文件或安装任务，请稍后再试',
     'unavailable': '当前固件不支持这个功能',
+    'installed': '主机上已经通过系统安装器安装过该游戏',
+    'mounted': '游戏当前已挂载或正在运行，请先退出游戏',
+    'not_game': '该目录不是有效的游戏文件夹（缺少 eboot.bin 或 param 文件）',
+    'title_mismatch': '目录名与游戏元数据里的标题 ID 不一致',
+    'system_title': '系统应用受保护，不允许操作',
+    'stage_failed': '主机准备游戏图标元数据失败',
+    'nullfs_failed': '主机挂载游戏目录（nullfs）失败',
+    'no_space': 'PS5 存储空间不足',
+    'bad_pkg': '安装包不是有效的 PKG 文件或已损坏',
+    'source_unreachable': 'PS5 无法访问本服务提供的安装包地址',
+    'source_failed': '读取安装包数据失败',
+    'source_changed': '安装过程中安装包文件被修改',
+    'install_refused': '主机系统安装器拒绝安装',
+    'uninstall_refused': '主机系统拒绝卸载该应用',
+    'already_active': '遥控游玩配对会话已在运行，请稍后重试',
+    'no_user': '主机上没有已登录且已激活的 PSN 用户',
+    'not_activated': '主机当前用户尚未离线激活账号，请先在「账号与假登录」完成离线激活',
+    'np_no_backup': '主机上没有找到假登录前的备份记录',
+    'registry_error': '读取或写入主机系统注册表失败',
+    'pin_failed': '主机生成遥控游玩配对码失败',
     'failed': '主机操作失败',
 }
+
+
+def _valid_ipv4(value):
+    try:
+        return str(ipaddress.IPv4Address(str(value or '').strip()))
+    except ValueError:
+        return ''
 
 
 class UsbnetError(RuntimeError):
@@ -48,12 +77,16 @@ class UsbnetClient:
         self.clock = clock
         self.lock = threading.Lock()
         self.cache = {}         # ip -> (expires, info dict or None for a failure)
+        self._direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     # -- locating --
     def _probe(self, ip, port, timeout=2.0):
-        url = f'http://{ip}:{port}/api/info'
+        clean_ip = _valid_ipv4(ip)
+        if not clean_ip or not isinstance(port, int) or not 1 <= port <= 65535:
+            return None
+        url = f'http://{clean_ip}:{port}/api/info'
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as response:
+            with self._direct_opener.open(url, timeout=timeout) as response:
                 body = response.read(1 << 20)
         except (urllib.error.URLError, OSError, ValueError):
             return None
@@ -70,8 +103,17 @@ class UsbnetClient:
         if not isinstance(api, int) or api < 1:
             raise UsbnetError(OUTDATED, code='outdated')
         features = info.get('features')
-        return {'base': base, 'mode': str(info.get('mode') or ''), 'usb_ip': str(info.get('usb_ip') or ''),
-                'native_ip': str(info.get('native_ip') or ''), 'version': str(info.get('version') or ''),
+        try:
+            link_mbps = int(info.get('link_mbps') or 0)
+        except (TypeError, ValueError):
+            link_mbps = 0
+        try:
+            max_mbps = int(info.get('max_mbps') or 0)
+        except (TypeError, ValueError):
+            max_mbps = 0
+        return {'base': base, 'mode': str(info.get('mode') or ''), 'usb_ip': _valid_ipv4(info.get('usb_ip')),
+                'native_ip': _valid_ipv4(info.get('native_ip')), 'version': str(info.get('version') or ''),
+                'adapter': str(info.get('adapter') or ''), 'link_mbps': link_mbps, 'max_mbps': max_mbps,
                 'api': api, 'features': list(features) if isinstance(features, list) else []}
 
     def _locate(self, ip):
@@ -80,15 +122,15 @@ class UsbnetClient:
         # bounded to 2 s, so the whole locate finishes in about that time.
         targets = [(ip, port, False) for port in self.ports]
         seen = set()
-        port = self.ports[0] if self.ports else 80
         for candidate in list(self.candidates() or ())[:16]:
-            candidate = str(candidate or '')
+            candidate = _valid_ipv4(candidate)
             if not candidate or candidate == ip or candidate in seen:
                 continue
             seen.add(candidate)
-            targets.append((candidate, port, True))
+            for port in self.ports:
+                targets.append((candidate, port, True))
         results = {}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(targets)))) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, max(1, len(targets)))) as pool:
             futures = {pool.submit(self._probe, tip, tport): (tip, tport) for tip, tport, _ in targets}
             for future in concurrent.futures.as_completed(futures):
                 results[futures[future]] = future.result()
@@ -98,12 +140,14 @@ class UsbnetClient:
                 continue
             if not is_candidate:
                 return self._check(ip, info, f'http://{tip}:{tport}')
-            if ip in (str(info.get('native_ip') or ''), str(info.get('usb_ip') or '')):
+            if ip in (_valid_ipv4(info.get('native_ip')), _valid_ipv4(info.get('usb_ip'))):
                 return self._check(ip, info, f'http://{tip}:{tport}')
         return None
 
     def locate(self, ip):
-        ip = str(ip)
+        ip = _valid_ipv4(ip)
+        if not ip:
+            raise UsbnetError('主机地址无效', code='bad_request')
         now = self.clock()
         with self.lock:
             entry = self.cache.get(ip)
@@ -119,7 +163,11 @@ class UsbnetClient:
             raise
         with self.lock:
             if found is not None:
-                self.cache[ip] = (now + self.ttl, found)
+                expires = now + self.ttl
+                self.cache[ip] = (expires, found)
+                for alias in (found.get('usb_ip'), found.get('native_ip')):
+                    if alias and alias != ip:
+                        self.cache[alias] = (expires, found)
             else:
                 self.cache[ip] = (now + 10.0, None)
         if found is None:
@@ -128,15 +176,26 @@ class UsbnetClient:
 
     def cached(self, ip):
         """The cached location without any network traffic, else None."""
+        clean = _valid_ipv4(ip)
+        if not clean:
+            return None
         with self.lock:
-            entry = self.cache.get(str(ip))
+            entry = self.cache.get(clean)
             if entry and entry[0] > self.clock() and entry[1] is not None:
                 return dict(entry[1])
         return None
 
-    def forget(self, ip):
+    def forget(self, ip=None):
         with self.lock:
-            self.cache.pop(str(ip), None)
+            if ip is None:
+                self.cache.clear()
+                return
+            key = str(ip)
+            entry = self.cache.pop(key, None)
+            if entry and entry[1]:
+                for alias in (entry[1].get('usb_ip'), entry[1].get('native_ip')):
+                    if alias and alias != key:
+                        self.cache.pop(alias, None)
 
     def require(self, ip, feature):
         info = self.locate(ip)
@@ -145,7 +204,8 @@ class UsbnetClient:
         return info
 
     # -- requests --
-    def request(self, ip, method, path, query=None, form=None, timeout=None, raw=False, limit=1 << 20):
+    def request(self, ip, method, path, query=None, form=None, body=None, content_type=None,
+                timeout=None, raw=False, limit=1 << 20):
         info = self.locate(ip)
         url = info['base'] + path
         if query:
@@ -155,10 +215,13 @@ class UsbnetClient:
         if form is not None:
             data = urllib.parse.urlencode(form).encode()
             headers['Content-Type'] = 'application/x-www-form-urlencoded'
+        elif body is not None:
+            data = bytes(body)
+            headers['Content-Type'] = content_type or 'application/octet-stream'
         # Never an Origin header: usbnet's same-origin POST check passes requests without one.
         request = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(request, timeout=timeout or self.timeout) as response:
+            with self._direct_opener.open(request, timeout=timeout or self.timeout) as response:
                 body = response.read(limit + 1)
         except urllib.error.HTTPError as exc:
             payload = exc.read(4096)

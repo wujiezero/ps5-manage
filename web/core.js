@@ -31,7 +31,7 @@ const REPO_PORT = 8080;
 const ACTIVITY_LIMIT = 200;
 const TOAST_MS = 4000;
 const TOAST_MAX = 4;
-const SECTIONS = ['overview', 'policy', 'activity', 'ps5', 'files', 'library', 'repository', 'settings'];
+const SECTIONS = ['overview', 'policy', 'activity', 'ps5', 'files', 'library', 'cheats', 'saves', 'repository', 'settings'];
 const views = {
   overview: $('view-overview'),
   policy: $('view-policy'),
@@ -39,6 +39,8 @@ const views = {
   ps5: $('view-ps5'),
   files: $('view-files'),
   library: $('view-library'),
+  cheats: $('view-cheats'),
+  saves: $('view-saves'),
   repository: $('view-repository'),
   settings: $('view-settings')
 };
@@ -49,10 +51,12 @@ const SECTION_META = {
   ps5: { title: 'PS5 主机', subtitle: '发现局域网主机，安装并运行插件载荷' },
   files: { title: 'PS5 文件', subtitle: '浏览主机存储、上传与整理文件' },
   library: { title: '游戏库', subtitle: 'ShadowMount+ 扫描路径里的游戏、大小与封面' },
+  cheats: { title: '金手指管理', subtitle: 'etaHEN 金手指浏览、社区库一键安装与 NAS 备份恢复' },
+  saves: { title: '存档管理', subtitle: 'PS5 / PS4 存档查看、跨用户复制、NAS 版本备份与安全恢复' },
   repository: { title: '插件仓库', subtitle: '维护 PS5 插件载荷（.elf / .bin）' },
   settings: { title: '设置', subtitle: '管理密码、服务信息与停用说明' }
 };
-const PS5_TABS = ['catalog', 'running', 'autoload'];
+const PS5_TABS = ['catalog', 'running', 'autoload', 'account'];
 
 let csrf = '';
 let authenticated = false;

@@ -18,6 +18,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 Only the PS5 paths are ported. Never log keys, PINs or account ids.
 """
 import base64
+import binascii
 import hashlib
 import hmac as hmac_mod
 import os
@@ -264,7 +265,16 @@ def _rest_request(host, port, method, path, headers=None, body=b'', timeout=20, 
             key, sep, value = line.partition(':')
             if sep:
                 response_headers[key.strip().lower()] = value.strip()
-        length = int(response_headers.get('content-length') or 0)
+        raw_len = response_headers.get('content-length')
+        if raw_len:
+            try:
+                length = int(raw_len)
+            except ValueError as exc:
+                raise RemotePlayError('protocol', '主机回复长度格式不正确') from exc
+            if length < 0 or length > 65536:
+                raise RemotePlayError('protocol', '主机回复长度超出限制')
+        else:
+            length = 0
         while len(rest) < length:
             try:
                 chunk = sock.recv(65536)
@@ -280,12 +290,13 @@ def _rest_request(host, port, method, path, headers=None, body=b'', timeout=20, 
     except Exception:
         sock.close()
         raise
-    if not keep_socket:
-        sock.close()
     if status >= 300:
+        sock.close()
         code = (response.headers.get('rp-application-reason') or '').lower().lstrip('0x')
         mapped = _REASONS.get(code, 'refused')
         raise RemotePlayError(mapped, f'主机拒绝了遥控游玩请求（{status} {reason_text} {code}）')
+    if not keep_socket:
+        sock.close()
     return response
 
 
@@ -341,7 +352,10 @@ def _session_init(host, port, regist_key_hex, timeout):
     nonce_b64 = response.headers.get('rp-nonce')
     if not nonce_b64:
         raise RemotePlayError('protocol', '主机没有返回会话 nonce')
-    nonce = base64.b64decode(nonce_b64)
+    try:
+        nonce = base64.b64decode(nonce_b64)
+    except (ValueError, binascii.Error) as exc:
+        raise RemotePlayError('protocol', '会话 nonce 编码不正确') from exc
     if len(nonce) != NONCE_LEN:
         raise RemotePlayError('protocol', '会话 nonce 长度不正确')
     return nonce
@@ -369,15 +383,20 @@ def _open_ctrl(host, port, regist_key_hex, rp_key, nonce, timeout):
     }
     response = _rest_request(host, port, 'GET', '/sie/ps5/rp/sess/ctrl',
                              headers=headers, timeout=timeout, keep_socket=True)
-    encoded_type = response.headers.get('rp-server-type')
-    if not encoded_type:
-        raise RemotePlayError('protocol', '主机没有接受控制连接')
-    # The header is encrypted like every control buffer; decoding it spends
-    # decrypt counter 0, so the packet stream starts at counter 1.
     try:
-        codec.decode_buffer(base64.b64decode(encoded_type))
-    except ValueError as exc:
-        raise RemotePlayError('protocol', '主机的控制回复无法解码') from exc
+        encoded_type = response.headers.get('rp-server-type')
+        if not encoded_type:
+            raise RemotePlayError('protocol', '主机没有接受控制连接')
+        # The header is encrypted like every control buffer; decoding it spends
+        # decrypt counter 0, so the packet stream starts at counter 1.
+        try:
+            codec.decode_buffer(base64.b64decode(encoded_type))
+        except (ValueError, binascii.Error) as exc:
+            raise RemotePlayError('protocol', '主机的控制回复无法解码') from exc
+    except Exception:
+        if response.sock is not None:
+            response.sock.close()
+        raise
     return response.sock, codec, bytearray(response.leftover)
 
 

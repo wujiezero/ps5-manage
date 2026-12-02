@@ -461,6 +461,19 @@ class Library:
             logging.warning('library: cannot cache icon: %s', exc)
         return data, f'"{key}"', ctype
 
+    def find_title(self, title_id):
+        """Return the first cached game matching title_id from the last scan, or None."""
+        if not title_id:
+            return None
+        with self.lock:
+            last = self.last
+        if not last or not isinstance(last[2], dict):
+            return None
+        for game in last[2].get('games') or []:
+            if isinstance(game, dict) and game.get('title') == title_id:
+                return dict(game)
+        return None
+
     def forget(self):
         """Drop the scan cache (after a delete or move)."""
         with self.lock:

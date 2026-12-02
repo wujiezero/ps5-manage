@@ -281,6 +281,7 @@ class RepoManager:
     def _write_json(self, path, document):
         temporary = path.with_name('.' + path.name + '.tmp')
         temporary.write_text(json.dumps(document, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        os.chmod(temporary, 0o644)
         os.replace(temporary, path)
 
     def _write_catalog(self, document):
@@ -334,6 +335,7 @@ class RepoManager:
     def _save_payload(self, filename, data):
         temporary = self.payloads / ('.' + filename + '.tmp')
         temporary.write_bytes(data)
+        os.chmod(temporary, 0o644)
         os.replace(temporary, self.payloads / filename)
 
     def limit_label(self):
@@ -1541,7 +1543,8 @@ class Route:
     exact: bool = False
 
 
-CONSOLE_PREFIXES = ('/api/ps5', '/api/files', '/api/nas', '/api/transfers', '/api/library')
+CONSOLE_PREFIXES = ('/api/ps5', '/api/files', '/api/nas', '/api/transfers', '/api/library',
+                    '/api/cheats', '/api/saves')
 
 GET_ROUTES = {
     '/api/version': Route('get_version', auth=None, exact=True),
@@ -1717,6 +1720,10 @@ def update_busy(console):
     terminal = {'done', 'done_with_warnings', 'failed', 'fail', 'canceled', 'cancelled', 'idle'}
     if any(job.get('state') not in terminal for job in console.transfers.snapshot()):
         return True
+    saves_mgr = getattr(console, 'saves', None)
+    saves_snap = saves_mgr.snapshot() if saves_mgr is not None else ()
+    if isinstance(saves_snap, list) and any(job.get('state') not in terminal for job in saves_snap):
+        return True
     try:
         job = console.files.job()
         if isinstance(job, dict):
@@ -1800,6 +1807,8 @@ def main():
                                     reader=proxy_reader(admin.app.console.files))
     admin.app.console.library.titles = admin.app.titles
     admin.app.console.telemetry.titles = admin.app.titles
+    admin.app.console.cheats.titles = admin.app.titles
+    admin.app.console.saves.titles = admin.app.titles
     admin.repo = RepoManager(repo_dir,
                              base_url=f'http://{host_ip}:{settings.repo_port}/payloads/',
                              max_upload=settings.max_upload)
@@ -1835,6 +1844,13 @@ def main():
     for server in [admin] + dns_servers:
         server.shutdown()
         server.server_close()
+    for cleanup in (admin.app.console.pkg_host.stop,
+                    admin.app.console.notifier.stop,
+                    admin.app.history.close):
+        try:
+            cleanup()
+        except Exception:
+            logging.exception('shutdown cleanup failed')
     # Leave deny-by-default kernel rules in place on service shutdown.
 
 

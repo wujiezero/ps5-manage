@@ -222,6 +222,20 @@ class UsbnetTests(unittest.TestCase):
             client.request('127.0.0.1', 'GET', '/mgmt/apps')
         self.assertEqual(ctx.exception.code, 'unreachable')
 
+    def test_rejects_invalid_ip_and_maps_job_running(self):
+        client = self.client((1, 2))
+        for bad in ('', '127.0.0.1:80@evil', 'example.com'):
+            with self.assertRaises(UsbnetError) as ctx:
+                client.locate(bad)
+            self.assertEqual(ctx.exception.code, 'bad_request')
+        server = self.server({'/api/info': (200, info_payload(native_ip='192.0.2.50', usb_ip='127.0.0.1')),
+                              '/mgmt/x': (409, {'error': 'job_running', 'detail': ''})})
+        c2 = self.client((1, server.server_port), candidates=lambda: ['127.0.0.1'])
+        with self.assertRaises(UsbnetError) as ctx:
+            c2.request('192.0.2.50', 'POST', '/mgmt/x')
+        self.assertEqual(ctx.exception.code, 'job_running')
+        self.assertIn('正在执行', str(ctx.exception))
+
 
 if __name__ == '__main__':
     unittest.main()

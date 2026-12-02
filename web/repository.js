@@ -998,8 +998,3 @@ function initCategoryCombo(prefix) {
     if (option) choose(option.dataset.value);
   });
 }
-
-function stopLogsTimer() {
-  clearTimeout(logs.timer);
-  logs.timer = null;
-}

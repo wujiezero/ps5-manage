@@ -30,7 +30,7 @@ scan "私钥" 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY'
 scan "证书" 'BEGIN CERTIFICATE'
 scan "口令字段" '(password|passwd|secret|token)[[:space:]]*=[[:space:]]*["'\''][^"'\''[:space:]]{6,}'
 scan "SSH 助手" 'sshpass|SSHPASS'
-scan "个人路径" '/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+'
+scan "个人路径" '/Users/[A-Za-z0-9._-]+|(^|[^A-Za-z0-9_])/home/[A-Za-z0-9._-]+'
 scan "本地凭据文件" 'lxc-admin-access|ps5-manager-access'
 scan "无线网络名" '(SSID|ssid)[[:space:]]*=[[:space:]]*["'\''][^"'\'']+'
 

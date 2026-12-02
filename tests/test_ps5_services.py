@@ -66,6 +66,32 @@ class PortScannerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             scanner.scan('198.51.100.1')
 
+    def test_tcp_open_rejects_instant_close_forwarder_and_knows_9190(self):
+        import socket
+        import threading
+        from ps5_services import KNOWN_SERVICES, _tcp_open
+        self.assertIn(9190, KNOWN_SERVICES)
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(('127.0.0.1', 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def close_immediately():
+            try:
+                conn, _ = srv.accept()
+                conn.close()
+            except OSError:
+                pass
+
+        t = threading.Thread(target=close_immediately, daemon=True)
+        t.start()
+        try:
+            self.assertFalse(_tcp_open('127.0.0.1', port, timeout=0.5))
+        finally:
+            srv.close()
+            t.join(timeout=1)
+
 
 if __name__ == '__main__':
     unittest.main()

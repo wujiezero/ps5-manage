@@ -130,11 +130,31 @@ class GameServicesTests(unittest.TestCase):
 
     def test_installed_appdb_failure_is_incomplete_not_an_error(self):
         usb = FakeUsbnet({
-            ('GET', '/mgmt/apps'): {'titles': [], 'app_dirs': [], 'incomplete': False},
+            ('GET', '/mgmt/apps'): {'titles': [], 'app_dirs': ['PPSA11111'], 'incomplete': False},
             ('GET', '/mgmt/appdb'): UsbnetError('x', code='not_found', status=404),
         })
         result = GameServices(usb).installed('192.0.2.5')
         self.assertTrue(result['incomplete'])
+
+    def test_installed_skips_appdb_when_app_dirs_already_listed(self):
+        usb = FakeUsbnet({
+            ('GET', '/mgmt/apps'): {'titles': [
+                {'title_id': 'CUSA12345', 'title_name': 'Game', 'origin': 'pkg',
+                 'source': '', 'image_backed': False, 'system': False}],
+                'app_dirs': ['CUSA12345', 'NPXS20001'], 'incomplete': False},
+        })
+        result = GameServices(usb).installed('192.0.2.5')
+        self.assertFalse(result['incomplete'])
+        self.assertEqual([c[1] for c in usb.calls], ['/mgmt/apps'])
+
+    def test_package_install_job_running_is_conflict_and_extended_prefixes(self):
+        usb = FakeUsbnet({('POST', '/mgmt/pkg/install'): UsbnetError('x', code='job_running', status=409)})
+        url = 'http://192.0.2.1:8090/p/abcdefghijklmnopqrstuvwx.pkg'
+        result = GameServices(usb, poll_interval=0).package_install('192.0.2.5', {'url': url})
+        self.assertEqual((result['state'], result['error_code']), ('conflict', 'busy'))
+        usb_reg = FakeUsbnet({('POST', '/mgmt/apps/register'): {'title_id': 'ELAS10001', 'title_name': 'Asia'}})
+        reg = GameServices(usb_reg).register('192.0.2.5', {'title': 'ELAS10001', 'path': '/mnt/ext0/ELAS10001'})
+        self.assertEqual(reg['title'], 'ELAS10001')
 
     def test_installed_wal_part_is_optional(self):
         blob = appdb_bytes({'tbl_info_1': [('PPSA11111', 'G')]})

@@ -369,13 +369,13 @@ class MigrateApiTests(unittest.TestCase):
 
     def test_queues_one_job_per_game_with_registration_for_title_folders(self):
         self.api.library.files.files[IMAGE] = 5000
-        status, data = self.post({'paths': [GAME, IMAGE], 'target': '/mnt/ext0/games/', 'host': '192.0.2.5'})
+        status, data = self.post({'paths': [GAME, IMAGE], 'target': '/mnt/ext0/games/', 'host': '127.0.0.1'})
         self.assertEqual(status, 200, data)
         calls = self.api.transfers.start_migrate.call_args_list
         self.assertEqual(calls[0], mock.call(GAME, '/mnt/ext0/games/PPSA01234', register=True, keep_source=False,
-                                             host='192.0.2.5', title='PPSA01234', name='PPSA01234', kind='folder'))
+                                             host='127.0.0.1', title='PPSA01234', name='PPSA01234', kind='folder'))
         self.assertEqual(calls[1], mock.call(IMAGE, '/mnt/ext0/games/PPSA05555.ffpfsc', register=False,
-                                             keep_source=False, host='192.0.2.5', title='',
+                                             keep_source=False, host='127.0.0.1', title='',
                                              name='PPSA05555.ffpfsc', kind='image'))
 
     def test_targets_must_be_scan_paths(self):

@@ -359,7 +359,7 @@ function updateActivityControls() {
   $('activity-filter').disabled = !authenticated || activityBusy;
   $('activity-kind').disabled = !authenticated || activityBusy;
   $('activity-search').disabled = !authenticated || activityBusy;
-  for (const segment of $$('.segment')) segment.disabled = !authenticated || activityBusy;
+  for (const segment of $$('.segment[data-filter]')) segment.disabled = !authenticated || activityBusy;
   $('activity-selection').textContent = hasSelection ? `已选 ${activitySelected.size} 项` : '未选择';
   const bulkBar = $('activity-bulk-bar');
   bulkBar.dataset.visible = String(hasSelection);
@@ -377,7 +377,7 @@ function toggleActivityTarget(target, checked) {
 function setActivityFilter(value) {
   activityFilterValue = value === 'blocked' || value === 'allowed' ? value : 'all';
   if ($('activity-filter').value !== activityFilterValue) $('activity-filter').value = activityFilterValue;
-  for (const segment of $$('.segment')) segment.setAttribute('aria-pressed', String(segment.dataset.filter === activityFilterValue));
+  for (const segment of $$('.segment[data-filter]')) segment.setAttribute('aria-pressed', String(segment.dataset.filter === activityFilterValue));
   renderActivityRows();
   updateActivityControls();
   flushActivityPending();
@@ -846,9 +846,10 @@ async function clearHistory() {
   buttonBusy('history-clear', true);
   try {
     const data = await api('/api/activity/history/clear', {});
-    actHistory.loaded = false;
+    actHistory.loaded = true;
     actHistory.events = [];
     actHistory.next = null;
+    renderHistory();
     toast(`已清空 ${Number(data.removed) || 0} 条活动历史。`, 'success');
   } catch (error) {
     if (error.status === 401) { showLogin(error.message); return; }

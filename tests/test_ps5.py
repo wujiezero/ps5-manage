@@ -100,6 +100,33 @@ class KnownHostsTests(unittest.TestCase):
         self.assertTrue(manager.forget_host('192.0.2.42'))
         self.assertNotIn('192.0.2.42', manager.discovery.known)
 
+    def test_scan_deduplicates_dual_ip_usbnet_into_native_ip(self):
+        from unittest import mock
+        from ps5 import Discovery
+        disc = Discovery('192.0.2.0/30', hosts_path=self.path, clock=lambda: self.now)
+
+        def fake_tcp(ip, port, timeout):
+            if ip == '192.0.2.1' and port in (9021, 8084):
+                return True
+            if ip == '192.0.2.2' and port in (80, 9021):
+                return True
+            return False
+
+        def fake_usb(ip, ports=(80, 9190), timeout=0.5):
+            if ip == '192.0.2.2':
+                return {'ip': '192.0.2.2', 'port': 80, 'mode': 'usb', 'version': '0.4.2',
+                        'adapter': 'AX88179', 'link_mbps': 2500, 'max_mbps': 2500,
+                        'usb_ip': '192.0.2.2', 'native_ip': '192.0.2.1'}
+            return None
+
+        with (mock.patch('ps5.ddp_search', return_value={}),
+              mock.patch('ps5._tcp_open', side_effect=fake_tcp),
+              mock.patch('ps5._probe_usbnet', side_effect=fake_usb)):
+            res = disc._scan()
+        self.assertEqual([h['ip'] for h in res['hosts']], ['192.0.2.1'])
+        self.assertEqual(res['hosts'][0]['usbnet']['ip'], '192.0.2.2')
+        self.assertNotIn('192.0.2.2', disc.known)
+
 
 class FakeConfig:
     def __init__(self, subnet='127.0.0.1/32', host_ip='127.0.0.1', repo_port=8080,

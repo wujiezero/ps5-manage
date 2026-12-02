@@ -18,6 +18,7 @@ package with HTTP Range requests. This module is that URL:
 The listener starts on first use and stays up; with no published token it
 answers 404 to everything.
 """
+import collections
 import email.utils
 import logging
 import re
@@ -29,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 CHUNK = 1 << 20
 MAX_AGE = 24 * 3600
 MAX_CONNECTIONS = 16
+MAX_POOLED_CLIENTS = 4
 _PATH = re.compile(r'/p/([A-Za-z0-9_-]{16,64})\.pkg\Z')
 _RANGE = re.compile(r'bytes=(\d*)-(\d*)\Z')
 
@@ -140,17 +142,15 @@ class _Handler(BaseHTTPRequestHandler):
             wanted = None                              # a different version was asked for: whole file
         start, end = wanted if wanted is not None else (0, size - 1)
         length = end - start + 1 if size else 0
+        token = match.group(1)
+        keep_alive = (self.request_version >= 'HTTP/1.1'
+                      and 'close' not in str(self.headers.get('Connection') or '').lower())
         reader = client = None
         if not head and length:
             try:
-                client = host.client_factory(host.store.get(entry['nas_id']))
-                reader = client.open_at(entry['path'], start) if start else client.open(entry['path'])
-                if reader is None:
-                    raise PkgHostError('NAS 不支持从中间读取（WebDAV 未返回 206）')
+                client, reader = host.open_reader(token, entry['nas_id'], entry['path'], start)
             except Exception as exc:
                 logging.warning('pkg-host: NAS read for job %s failed: %s', entry['job'], exc)
-                if client is not None:
-                    client.close()
                 self._empty(502)
                 return
         self.send_response(206 if wanted is not None else 200)
@@ -159,28 +159,43 @@ class _Handler(BaseHTTPRequestHandler):
         if wanted is not None:
             self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
         self.send_header('Content-Length', str(length))
-        self.send_header('Connection', 'close')
+        self.send_header('Connection', 'keep-alive' if keep_alive else 'close')
         self.end_headers()
-        self.close_connection = True
+        self.close_connection = not keep_alive
         if head or not length:
             return
         remaining = length
+        clean = False
         try:
             while remaining:
                 chunk = reader.read(min(CHUNK, remaining))
                 if not chunk:
                     logging.warning('pkg-host: NAS data ended early for job %s', entry['job'])
+                    self.close_connection = True
                     break
-                self.wfile.write(chunk)
-                remaining -= len(chunk)
-                host.count(match.group(1), len(chunk))
+                written = len(chunk)
+                host.count(token, written)
+                try:
+                    self.wfile.write(chunk)
+                except OSError:
+                    host.count(token, -written)
+                    raise
+                remaining -= written
+            clean = remaining == 0
         except (OSError, ValueError) as exc:
+            self.close_connection = True
             logging.info('pkg-host: transfer for job %s stopped: %s', entry['job'], exc)
         finally:
             try:
                 reader.close()
             finally:
-                client.close()
+                if clean:
+                    host.release_client(token, client)
+                else:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
 
 
 class PkgHost:
@@ -190,6 +205,7 @@ class PkgHost:
         self.store, self.client_factory, self.clock = store, client_factory, clock
         self.lock = threading.Lock()
         self.tokens = {}
+        self.pools = {}          # token -> deque of idle NAS clients
         self.server = None
 
     @property
@@ -209,10 +225,61 @@ class PkgHost:
             threading.Thread(target=self.server.serve_forever, name='pkg-host', daemon=True).start()
             logging.info('pkg-host listening on %s:%d', self.bind_ip, self.port)
 
+    @staticmethod
+    def _close_clients(clients):
+        for client in clients:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def open_reader(self, token, nas_id, path, start):
+        """Open a NAS reader at byte offset start, reusing a pooled client when healthy."""
+        pooled = None
+        with self.lock:
+            pool = self.pools.get(token)
+            if pool:
+                pooled = pool.popleft()
+        if pooled is not None:
+            try:
+                reader = pooled.open_at(path, start) if start else pooled.open(path)
+                if reader is None:
+                    raise PkgHostError('NAS 不支持从中间读取（WebDAV 未返回 206）')
+                return pooled, reader
+            except PkgHostError:
+                self._close_clients((pooled,))
+                raise
+            except Exception:
+                self._close_clients((pooled,))
+        client = self.client_factory(self.store.get(nas_id))
+        try:
+            reader = client.open_at(path, start) if start else client.open(path)
+            if reader is None:
+                raise PkgHostError('NAS 不支持从中间读取（WebDAV 未返回 206）')
+            return client, reader
+        except Exception:
+            self._close_clients((client,))
+            raise
+
+    def release_client(self, token, client):
+        discard = None
+        with self.lock:
+            if token in self.tokens:
+                pool = self.pools.setdefault(token, collections.deque())
+                if len(pool) < MAX_POOLED_CLIENTS:
+                    pool.append(client)
+                    return
+            discard = client
+        if discard is not None:
+            self._close_clients((discard,))
+
     def stop(self):
         with self.lock:
             server, self.server = self.server, None
             self.tokens.clear()
+            stale = [client for pool in self.pools.values() for client in pool]
+            self.pools.clear()
+        self._close_clients(stale)
         if server is not None:
             server.shutdown()
             server.server_close()
@@ -222,22 +289,27 @@ class PkgHost:
         self.start()
         token = secrets.token_urlsafe(18)
         with self.lock:
-            self._expire()
+            stale = self._expire()
             self.tokens[token] = {'job': job, 'nas_id': nas_id, 'path': path, 'size': int(size),
                                   'mtime': float(mtime or 0), 'published': self.clock(),
                                   'allowed': set(allowed) | {'127.0.0.1', self.public_ip}, 'served': 0}
+        self._close_clients(stale)
         return token, f'http://{self.public_ip}:{self.port}/p/{token}.pkg'
 
     def revoke(self, token):
         with self.lock:
             entry = self.tokens.pop(token, None)
+            pool = self.pools.pop(token, ())
+        self._close_clients(pool)
         return entry['served'] if entry else 0
 
     def lookup(self, token):
         with self.lock:
-            self._expire()
+            stale = self._expire()
             entry = self.tokens.get(token)
-            return dict(entry) if entry else None
+            result = dict(entry) if entry else None
+        self._close_clients(stale)
+        return result
 
     def count(self, token, size):
         with self.lock:
@@ -251,5 +323,8 @@ class PkgHost:
 
     def _expire(self):
         now = self.clock()
+        stale = []
         for token in [t for t, e in self.tokens.items() if now - e['published'] > MAX_AGE]:
             del self.tokens[token]
+            stale.extend(self.pools.pop(token, ()))
+        return stale

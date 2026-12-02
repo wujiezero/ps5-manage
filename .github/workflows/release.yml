@@ -20,9 +20,10 @@ jobs:
         with:
           node-version: '22'
       - name: Install test dependencies
-        run: python -m pip install dnspython cryptography
-      - name: Run regression tests
+        run: python -m pip install dnspython cryptography ruff "libarchive-c==2.9"
+      - name: Lint and regression tests
         run: |
+          ruff check --select E9,F63,F7,F82,F401,F811,F841 server installer scripts tests
           python -m unittest discover -s tests
           node --test tests/ui-interactions.js
       - name: Validate release tag and package runtime

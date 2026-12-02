@@ -23,8 +23,11 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import archive  # noqa: E402
+import netproxy  # noqa: E402
 from files import FileProxy, FileServiceError  # noqa: E402
 from nas import NasError, NasStore  # noqa: E402
+
+_PROXY_ENV_KEYS = frozenset(('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'))
 
 
 class Canceled(Exception):
@@ -82,11 +85,13 @@ class RcloneMount:
     def __enter__(self):
         env, remote, flags = rclone_remote(self.config, self.folder)
         os.makedirs(self.mountpoint, mode=0o700, exist_ok=True)
+        # Never route LAN NAS mounts through a GitHub proxy inherited from systemd.
+        clean_env = {k: v for k, v in os.environ.items() if k.lower() not in _PROXY_ENV_KEYS}
         self.process = subprocess.Popen(
             ['rclone', 'mount', remote, self.mountpoint, '--read-only', '--vfs-cache-mode', 'off',
              '--buffer-size', '64M', '--no-modtime', '--dir-cache-time', '24h', '--attr-timeout', '1h',
              '--log-level', 'NOTICE', *flags],
-            env={**os.environ, **env}, stdin=subprocess.DEVNULL)
+            env={**clean_env, **env}, stdin=subprocess.DEVNULL)
         deadline = time.time() + 30
         while not os.path.ismount(self.mountpoint):
             if self.process.poll() is not None:
@@ -122,13 +127,13 @@ def _local_read_at(path, offset, size):
 
 # -------------------------------------------------------------------- run --
 
-def run(spec, status, cancel, files, mount):
+def run(spec, status, cancel, files, mount, lock=None):
     """Do the job; status is a dict updated in place. Returns the result dict.
 
     files: a FileProxy-like PS5 file service; mount: a context manager whose
     __enter__ returns the local folder holding the volumes.
     """
-    lock = threading.Lock()
+    lock = lock or threading.Lock()
 
     class Hooks:
         @staticmethod
@@ -175,6 +180,7 @@ def _write_json(path, document):
 
 
 def main(spec_path):
+    netproxy.seal_direct()
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
     with open(spec_path, encoding='utf-8') as stream:
         spec = json.load(stream)
@@ -182,15 +188,19 @@ def main(spec_path):
               'files_total': 0, 'current': '', 'current_size': 0, 'current_done': 0,
               'error': '', 'result_path': '', 'title': '', 'note': '', 'final': False,
               'pid': os.getpid()}
+    lock = threading.Lock()
     cancel = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: cancel.set())
     stop_writer = threading.Event()
 
     def writer():
         while not stop_writer.wait(0.5):
-            _write_json(spec['status'], dict(status))
+            with lock:
+                snap = dict(status)
+            _write_json(spec['status'], snap)
 
-    threading.Thread(target=writer, daemon=True).start()
+    writer_thread = threading.Thread(target=writer, daemon=True)
+    writer_thread.start()
     try:
         store = NasStore(spec['nas_store'], key_path=spec.get('nas_key'))
         config = store.get(spec['nas_id'])
@@ -198,22 +208,29 @@ def main(spec_path):
         files = FileProxy(ps5['subnet'], port=ps5['port'], ftp_port=ps5['ftp_port'],
                           space_port=ps5['space_port'])
         files.configure(ps5['host'])
-        result = run(spec, status, cancel, files, RcloneMount(config, spec['folder'], spec['mount']))
-        status.update(state='done', result_path=result['path'], title=result['title'],
-                      note=result['note'], game=result.get('game'), packages=result.get('packages', []),
-                      sidecars=result.get('sidecars', []), current='')
+        result = run(spec, status, cancel, files, RcloneMount(config, spec['folder'], spec['mount']), lock=lock)
+        with lock:
+            status.update(state='done', result_path=result['path'], title=result['title'],
+                          note=result['note'], game=result.get('game'), packages=result.get('packages', []),
+                          sidecars=result.get('sidecars', []), current='')
     except Canceled:
-        status.update(state='canceled', current='')
+        with lock:
+            status.update(state='canceled', current='')
     except (archive.ArchiveError, FileServiceError, NasError, ValueError, OSError) as exc:
         logging.warning('extract failed: %s', exc)
-        status.update(state='failed', error=str(exc)[:300], current='')
+        with lock:
+            status.update(state='failed', error=str(exc)[:300], current='')
     except Exception as exc:  # report, never leave the service guessing
         logging.exception('extract failed')
-        status.update(state='failed', error=f'内部错误：{exc}'[:300], current='')
+        with lock:
+            status.update(state='failed', error=f'内部错误：{exc}'[:300], current='')
     finally:
         stop_writer.set()
-        status['final'] = True
-        _write_json(spec['status'], dict(status))
+        writer_thread.join(timeout=2.0)
+        with lock:
+            status['final'] = True
+            snap = dict(status)
+        _write_json(spec['status'], snap)
 
 
 if __name__ == '__main__':

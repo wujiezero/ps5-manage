@@ -132,7 +132,7 @@ function bindEvents() {
   $('activity-filter').addEventListener('change', () => setActivityFilter($('activity-filter').value));
   $('activity-kind').addEventListener('change', () => setActivityKind($('activity-kind').value));
   try { setActivityKind(localStorage.getItem('ps5jb.activityKind') || 'all'); } catch { /* private mode */ }
-  for (const segment of $$('.segment')) segment.addEventListener('click', () => setActivityFilter(segment.dataset.filter));
+  for (const segment of $$('.segment[data-filter]')) segment.addEventListener('click', () => setActivityFilter(segment.dataset.filter));
 
   $('activity-select-all').addEventListener('change', () => {
     applySelectAll($('activity-select-all').checked);
@@ -298,6 +298,10 @@ function bindEvents() {
       if (dialog === $('files-delete-dialog') && files.busy) return;
       if (dialog === $('files-dest-dialog') && files.busy) return;
       if (dialog === $('files-host-dialog') && files.configBusy) return;
+      if (dialog === $('cheats-delete-dialog') && cheatsState.busy) return;
+      if (dialog === $('saves-restore-dialog') && savesState.busy) return;
+      if (dialog === $('saves-copy-dialog') && savesState.busy) return;
+      if (dialog === $('saves-delete-dialog') && savesState.busy) return;
       dialog.close();
     });
   }
@@ -353,6 +357,9 @@ function bindPolishEvents() {
   if ($('overview-services-refresh')) $('overview-services-refresh').addEventListener('click', () => refreshOverviewServices({ force: true, quiet: false }));
   initCategoryCombo('repo-upload');
   initCategoryCombo('repo-edit');
+  bindCheatsEvents();
+  bindSavesEvents();
+  bindPs5ProfileEvents();
 }
 
 

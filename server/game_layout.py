@@ -17,8 +17,11 @@ class NoGameError(GameLayoutError):
     """No eboot + parameter-file pair exists (plain files, PKGs or a patch)."""
 
 
-_TITLE = re.compile(r'(?:PPSA|CUSA)\d{5}\Z')
-_HINT = re.compile(r'(?<![A-Z0-9])(?:PPSA|CUSA)\d{5}(?![A-Z0-9])', re.I)
+_PS5_PREFIXES = ('PPSA', 'ELAS', 'ECAS', 'ELJS', 'ECJS', 'ELJM', 'ECJM', 'ELKS', 'ECKS')
+_PS4_PREFIXES = ('CUSA', 'PLAS', 'PCAS', 'PLJS', 'PCJS', 'PLJM', 'PCJM', 'PCKS', 'PLKS')
+_PREFIX_PATTERN = '|'.join(_PS5_PREFIXES + _PS4_PREFIXES)
+_TITLE = re.compile(rf'(?:{_PREFIX_PATTERN})\d{{5}}\Z')
+_HINT = re.compile(rf'(?<![A-Z0-9])(?:{_PREFIX_PATTERN})\d{{5}}(?![A-Z0-9])', re.I)
 _PARAMS = ('sce_sys/param.json', 'sce_sys/param.sfo')
 
 
@@ -110,8 +113,8 @@ def resolve_game(paths, metadata, hint=''):
             record = _json(data) if path.endswith('.json') else _sfo(data)
         except (KeyError, ValueError, UnicodeError, struct.error, AttributeError, TypeError, RecursionError):
             raise GameLayoutError(f'游戏元数据缺失或损坏：{path}') from None
-        expected_prefix = 'PPSA' if record['platform'] == 'ps5' else 'CUSA'
-        if not _TITLE.fullmatch(record['title']) or not record['title'].startswith(expected_prefix):
+        expected_prefixes = _PS5_PREFIXES if record['platform'] == 'ps5' else _PS4_PREFIXES
+        if not _TITLE.fullmatch(record['title']) or not record['title'].startswith(expected_prefixes):
             raise GameLayoutError(f'游戏元数据没有有效的 title ID：{path}')
         records.append(record)
     game = records[0]

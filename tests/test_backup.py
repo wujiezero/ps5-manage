@@ -252,6 +252,21 @@ class BackupTests(unittest.TestCase):
         self.a.service.cleanup()
         self.assertFalse((self.a.data / 'backup-tmp').exists())
 
+    def test_rejects_prefix_bypass_path_traversal(self):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+            for name, data in (
+                ('manifest.json', json.dumps({'schema': 1, 'files': {}}).encode()),
+                ('nas.key/../../../tmp/pwn', b'evil'),
+            ):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        raw = buf.getvalue()
+        path = self.a.service.receive(io.BytesIO(raw), len(raw))
+        with self.assertRaises(BackupError):
+            self.a.service.restore(path)
+
 
 PASSWORD = 'a-long-test-password'
 

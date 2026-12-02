@@ -106,6 +106,13 @@ class ResolveGameTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(self.layout.GameLayoutError):
                 self.layout.resolve_game(paths + [path], metadata)
 
+    def test_extended_ps5_and_ps4_title_prefixes_are_accepted(self):
+        paths, metadata = self.json_game('asia', titleId='ELAS10001')
+        self.assertEqual(self.layout.resolve_game(paths, metadata)['title'], 'ELAS10001')
+        sfo_path = 'jp/sce_sys/param.sfo'
+        sfo_meta = {sfo_path: sfo_bytes(TITLE_ID='PLJM12345', APP_VER='01.00', TITLE='JP')}
+        self.assertEqual(self.layout.resolve_game(['jp/eboot.bin', sfo_path], sfo_meta)['title'], 'PLJM12345')
+
 
 if __name__ == '__main__':
     unittest.main()

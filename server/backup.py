@@ -43,9 +43,9 @@ MAX_MEMBERS = 4000
 # Extracted size cap: a small gzip bomb must not fill the data disk.
 MAX_TOTAL = 4 << 30
 PAYLOAD = r'[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(?:[Ee][Ll][Ff]|[Bb][Ii][Nn])'
-MEMBER = re.compile(r'(?:manifest|policy|labels|console|hosts|notify|nas)\.json|nas\.key'
+MEMBER = re.compile(r'(?:(?:manifest|policy|labels|console|hosts|notify|nas)\.json|nas\.key'
                     r'|repo/repo\.json|repo/versions/index\.json'
-                    rf'|repo/payloads/{PAYLOAD}|repo/versions/[0-9a-f]{{64}}\Z')
+                    rf'|repo/payloads/{PAYLOAD}|repo/versions/[0-9a-f]{{64}})\Z')
 TITLES = {'policy': '访问策略', 'labels': '活动标签', 'console': '文件主机', 'hosts': '已知主机',
           'notify': '通知渠道', 'nas': 'NAS 连接', 'repo': '插件仓库'}
 
@@ -184,7 +184,7 @@ class BackupService:
         return getattr(self.console, 'nas', None)
 
     # ---------- create ----------
-    def _parts(self, payloads, include_key):
+    def _parts(self, payloads, include_key, snap_dir=None):
         """[(member name, bytes or Path)] in archive order."""
         parts = [('policy.json', _json_bytes(self.policy()))]
         if self.labels is not None:
@@ -211,18 +211,20 @@ class BackupService:
                         name = str(item.get('filename') or '')
                         path = self.repo.payloads / name
                         if re.fullmatch(PAYLOAD, name) and path.is_file():
-                            parts.append(('repo/payloads/' + name, self._snapshot(path)))
+                            parts.append(('repo/payloads/' + name, self._snapshot(path, snap_dir)))
                     for digest in sorted({r['checksum'] for records in history.values() for r in records}):
                         path = self.repo.versions / digest
                         if path.is_file():
-                            parts.append(('repo/versions/' + digest, self._snapshot(path)))
+                            parts.append(('repo/versions/' + digest, self._snapshot(path, snap_dir)))
         return parts
 
-    def _snapshot(self, path):
+    def _snapshot(self, path, snap_dir=None):
         """Copy a repository file now, so a later upload cannot change it mid-archive."""
-        work = self.tmp / 'snap'
+        work = snap_dir if snap_dir is not None else (self.tmp / 'snap')
         work.mkdir(mode=0o700, parents=True, exist_ok=True)
-        copy = Path(tempfile.mkstemp(dir=work)[1])
+        fd, raw_path = tempfile.mkstemp(dir=work)
+        os.close(fd)
+        copy = Path(raw_path)
         shutil.copyfile(path, copy)
         return copy
 
@@ -234,8 +236,9 @@ class BackupService:
         if include_key:
             check_passphrase(passphrase)
         work = self._workdir()
+        snap_dir = work / 'snap'
         try:
-            parts = self._parts(payloads, include_key)
+            parts = self._parts(payloads, include_key, snap_dir=snap_dir)
             files, contents = {}, set()
             archive = work / 'backup.tar.gz'
             with _private(archive) as raw, tarfile.open(fileobj=raw, mode='w:gz') as tar:
@@ -259,7 +262,7 @@ class BackupService:
             shutil.rmtree(work, ignore_errors=True)
             raise
         finally:
-            shutil.rmtree(self.tmp / 'snap', ignore_errors=True)
+            shutil.rmtree(snap_dir, ignore_errors=True)
 
     @staticmethod
     def _add(tar, name, data):
@@ -311,6 +314,7 @@ class BackupService:
             path = plain
         folder = work / 'files'
         folder.mkdir(mode=0o700)
+        folder_root = folder.resolve()
         found, total = {}, 0
         try:
             with tarfile.open(path, mode='r:gz') as tar:
@@ -318,7 +322,8 @@ class BackupService:
                     if count > MAX_MEMBERS:
                         raise BackupError('备份里的文件太多')
                     name = member.name
-                    if not member.isreg() or not MEMBER.match(name):
+                    if (not member.isreg() or not MEMBER.fullmatch(name)
+                            or name.startswith('/') or '\\' in name or '..' in name.split('/')):
                         raise BackupError(f'备份里有不认识的内容：{name[:80]}')
                     if name in found:
                         raise BackupError(f'备份里有重复的文件：{name}')
@@ -327,7 +332,9 @@ class BackupService:
                     total += member.size
                     if total > MAX_TOTAL:
                         raise BackupError('备份解开后太大')
-                    target = folder / name
+                    target = (folder / name).resolve()
+                    if not target.is_relative_to(folder_root):
+                        raise BackupError(f'备份里有不认识的内容：{name[:80]}')
                     target.parent.mkdir(parents=True, exist_ok=True)
                     digest = hashlib.sha256()
                     source = tar.extractfile(member)

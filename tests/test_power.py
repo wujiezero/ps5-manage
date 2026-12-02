@@ -212,6 +212,16 @@ class PairTests(unittest.TestCase):
         except PowerError as exc:
             self.assertNotIn('12345678', str(exc))
 
+    def test_helper_pairing_works_when_ddp_is_silent_and_requires_rp_pin(self):
+        import power as power_module
+        power_module.ddp_search = lambda ips, timeout=1.5: {}
+        usb = FakeUsb({
+            ('POST', '/mgmt/rp/pin'): [{'pin': '78703893', 'account_id': 'AAAAAAAAAAA='}],
+        })
+        result = self.manager(usb).pair(IP)
+        self.assertTrue(result['paired'])
+        self.assertIn(('require', 'rp_pin'), usb.calls)
+
 
 class StandbyTests(unittest.TestCase):
     def setUp(self):

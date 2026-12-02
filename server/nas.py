@@ -1238,7 +1238,8 @@ class TransferManager(MigrationJobs, UninstallJobs):
                'current_done': 0, 'created': time.time(), 'started': None, 'finished': None,
                'elapsed': 0, 'speed': 0, 'eta': None, 'percent': 0, 'error': '', 'errors': [],
                 'auto_register': bool(auto_register), 'registration_error': '',
-                'registration': None, 'host': host or self.host, 'title': str(title or ''),
+                'registration': None, 'host': host or self.host or getattr(self.files, 'host', ''),
+                'title': str(title or ''),
                 'retries': 0, 'resumed': 0}
         self._enqueue(job)
         return self.snapshot_one(ident)
@@ -1254,9 +1255,9 @@ class TransferManager(MigrationJobs, UninstallJobs):
             raise ValueError('PKG 安装需要配置本机局域网地址（[network] host_ip）')
         config = self.store.get(nas_id)
         path = clean_path(path)
-        if not path.lower().endswith('.pkg'):
-            raise ValueError('请选择一个 .pkg 文件')
-        host = host or self.host
+        if not path.lower().endswith(('.pkg', '.fpkg')):
+            raise ValueError('请选择一个 .pkg 或 .fpkg 文件')
+        host = host or self.host or getattr(self.files, 'host', '')
         if not host:
             raise ValueError('请先选择 PS5 主机')
         client = self.client_factory(config)
@@ -1331,7 +1332,7 @@ class TransferManager(MigrationJobs, UninstallJobs):
                 'bytes_done': job['bytes_total']}
         if state == 'warning':
             self._set(job, state='done_with_warnings',
-                      warning=result.get('warning') or '安装完成但主机报告 may_not_launch，游戏可能无法启动', **done)
+                      warning=result.get('warning') or '安装完成但存在警告，请检查主机上的游戏状态', **done)
         else:
             self._set(job, state='done', **done)
 
@@ -1585,7 +1586,7 @@ class TransferManager(MigrationJobs, UninstallJobs):
                'error': '', 'errors': [], 'result_path': '', 'title': title or info['title'], 'note': '',
                'engine': info['engine'], 'memory': info['memory'], 'folder': info['folder'],
                 'auto_register': bool(auto_register), 'registration_error': '',
-                'registration': None, 'host': host or self.host,
+                'registration': None, 'host': host or self.host or getattr(self.files, 'host', ''),
                 'cheats': cheats, 'cheat_result': None, 'cheat_error': ''}
         self._enqueue(job)
         return self.snapshot_one(ident)

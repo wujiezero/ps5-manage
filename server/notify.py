@@ -408,6 +408,10 @@ class Notifier:
                 return
             except urllib.error.HTTPError as exc:
                 last = exc
+                try:
+                    exc.close()
+                except Exception:
+                    pass
                 if 400 <= exc.code < 500 and exc.code not in (408, 429):
                     break                     # a wrong token does not get better
             except Exception as exc:

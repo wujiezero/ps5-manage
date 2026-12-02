@@ -182,15 +182,15 @@ payload 在 JSON 里带 `load_checked` / `checked`，表示已经尝试过对应
 
 ## PKG 安装
 
-`server/pkg_host.py` + `TransferManager` 的 `package` 任务 + `GameServices.package_install()`。
+`server/pkg_host.py` + `TransferManager` 的 `package` 任务 + `GameServices.package_install()`（经由主机上的 `tom-ps5-usbnet` 0.4.1+）。
 
-- 引擎 `POST /api/pkg/install` 的 `source` 用 `{"url": "http://<host_ip>:<pkg_port>/p/<令牌>.pkg"}`，`proxy_link = true`
-  （主机拉不到时由引擎中转）；其余选项保持保守（不覆盖重装、不删源）。
-- 端点首次使用时监听，只有 GET / HEAD、单段 Range、强 ETag + Last-Modified；令牌 24 字符随机、任务结束即撤销、
-  最长 24 小时；来源地址限目标 PS5、`127.0.0.1` 与本机地址；最多 16 个并发连接。每个请求按偏移重新打开 NAS 读取。
-- 轮询引擎状态：`resolve`→准备、`deliver`→传输、`install`→安装、`verify`→确认；进度取 `metrics.served_bytes`，
-  没有时用端点自己计的字节数。取消和超时都会 `POST /api/pkg/install/stop`。
-- 金手指不经过引擎：ZIP（≤16 MiB）读进内存，`parse_cheat_zip()` 归一化后经 `FileProxy` 写到 `/data/etaHEN/cheats/<格式>/`。
+- 安装前先校验 `usbnet.require(host, 'pkg_url')`，随后将 NAS 上的 `.pkg`/`.fpkg` 发布为短期 URL `http://<host_ip>:<pkg_port>/p/<令牌>.pkg`，
+  通过 `POST /mgmt/pkg/install`（`application/x-www-form-urlencoded` 传 `url` 与 `name`）提交给 `tom-ps5-usbnet`。
+- 端点首次使用时监听，支持 HTTP/1.1 Keep-Alive、GET / HEAD、单段 Range、强 ETag + Last-Modified，并按令牌复用 NAS 客户端连接池；
+  令牌 24 字符随机、任务结束即撤销、最长 24 小时；来源地址限目标 PS5（含 USB 网卡 IP 与原生 IP）、`127.0.0.1` 与本机地址；最多 16 个并发连接。
+- 轮询 `GET /fs/job`（`kind == 'pkg'`）：`done == 0`→准备、`done > 0`→传输、`detail == 'promoting'`→安装、结束→确认；
+  进度取主机回报字节数（缺失时回退端点自计字节数）。取消和超时都会调用 `POST /fs/cancel`。
+- 金手指不经过安装端点：ZIP（≤16 MiB）读进内存，`parse_cheat_zip()` 归一化后经 `FileProxy` 写到 `/data/etaHEN/cheats/<格式>/`。
 
 ## 游戏库
 

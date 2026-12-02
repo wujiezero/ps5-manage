@@ -24,6 +24,8 @@ MARKER = {"X-PLDMGR-Request": "1"}
 ELF_PORT = 9021
 PLDMGR_PORT = 8084
 LOADER_PORT = 9020
+USBNET_PORTS = (80, 9190)
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 DDP_PORT = 9302
@@ -100,6 +102,31 @@ def _tcp_open(ip, port, timeout):
             return True
     except OSError:
         return False
+
+
+def _probe_usbnet(ip, ports=USBNET_PORTS, timeout=0.5):
+    """Identify tom-ps5-usbnet on an IP that answered TCP on port 80 or 9190."""
+    for port in ports:
+        try:
+            req = urllib.request.Request(f'http://{ip}:{int(port)}/api/info',
+                                         headers={'Accept': 'application/json'})
+            with _OPENER.open(req, timeout=timeout) as response:
+                data = json.loads(response.read(65536))
+        except (urllib.error.URLError, socket.timeout, OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get('name') == 'tom-ps5-usbnet':
+            return {
+                'ip': ip,
+                'port': int(port),
+                'mode': str(data.get('mode') or ''),
+                'version': str(data.get('version') or ''),
+                'adapter': str(data.get('adapter') or ''),
+                'link_mbps': int(data.get('link_mbps') or 0),
+                'max_mbps': int(data.get('max_mbps') or 0),
+                'usb_ip': str(data.get('usb_ip') or ''),
+                'native_ip': str(data.get('native_ip') or ''),
+            }
+    return None
 
 
 class Discovery:
@@ -280,7 +307,9 @@ class Discovery:
         addresses += [str(host) for host in self.subnet.hosts() if str(host) not in addresses]
 
         def probe(ip):
-            return ip, {name for name, port in self.ports if _tcp_open(ip, port, self.timeout)}
+            found = {name for name, port in self.ports if _tcp_open(ip, port, self.timeout)}
+            usb_ports = tuple(port for port in USBNET_PORTS if _tcp_open(ip, port, self.timeout))
+            return ip, found, usb_ports
 
         # DDP first: a broadcast finds consoles in rest mode or without payloads.
         power = ddp_search([str(self.subnet.broadcast_address)] + addresses[:32], timeout=1.2)
@@ -288,25 +317,70 @@ class Discovery:
                  if ipaddress.IPv4Address(ip) in self.subnet}
 
         hits = {}
+        usb_candidates = {}
         # Each worker probes all ports of one address: far fewer threads than
         # addresses x ports, which matters in small containers.
         for workers in (self.workers, 16, 4):
             try:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, len(addresses) or 1))) as pool:
-                    hits = {ip: ports for ip, ports in pool.map(probe, addresses) if ports}
+                    probed = list(pool.map(probe, addresses))
                 break
             except RuntimeError:
                 # Thread starvation: retry with fewer workers, then serially.
                 continue
         else:
-            hits = {ip: ports for ip, ports in (probe(address) for address in addresses) if ports}
+            probed = [probe(address) for address in addresses]
+        for ip, ports, usb_ports in probed:
+            if ports:
+                hits[ip] = ports
+            if usb_ports:
+                usb_candidates[ip] = usb_ports
+
+        usbnet_found = {}
+        if usb_candidates:
+            usb_timeout = min(0.6, max(self.timeout, 0.4))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(usb_candidates))) as pool:
+                futures = {pool.submit(_probe_usbnet, ip, ports, usb_timeout): ip
+                           for ip, ports in usb_candidates.items()}
+                for future, ip in futures.items():
+                    try:
+                        info = future.result()
+                    except Exception:
+                        info = None
+                    if info:
+                        usbnet_found[ip] = info
+
+        usbnet_by_host = {}
+        usb_aliases = set()
+        for ip, info in usbnet_found.items():
+            native = info.get('native_ip') or ''
+            native_valid = False
+            if native and native != ip:
+                try:
+                    native_valid = ipaddress.IPv4Address(native) in self.subnet
+                except ValueError:
+                    native_valid = False
+            if native_valid:
+                usb_aliases.add(ip)
+                usbnet_by_host[native] = info
+                if native not in hits:
+                    hits[native] = {name for name, port in self.ports if _tcp_open(native, port, self.timeout)}
+            else:
+                usbnet_by_host[ip] = info
+                hits.setdefault(ip, set())
+        for alias in usb_aliases:
+            hits.pop(alias, None)
 
         for ip in power:
             hits.setdefault(ip, set())
         responded = [{'ip': ip, 'elfldr': 'elfldr' in ports, 'pldmgr': 'pldmgr' in ports,
-                      'loader': 'loader' in ports, 'power': power.get(ip)}
+                      'loader': 'loader' in ports, 'power': power.get(ip),
+                      'usbnet': usbnet_by_host.get(ip)}
                      for ip, ports in hits.items()]
         with self.lock:
+            for alias in usb_aliases:
+                self.known.pop(alias, None)
+                self.extra = [item for item in self.extra if item != alias]
             self._save_known(responded)
             merged = {host['ip']: host for host in responded}
             for ip, record in self.known.items():
@@ -553,7 +627,7 @@ class PldmgrClient:
         request = urllib.request.Request(url, data=body, headers=headers,
                                          method='POST' if mutating else 'GET')
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with _OPENER.open(request, timeout=self.timeout) as response:
                 payload = response.read(1 << 20)
                 code = response.status
         except urllib.error.HTTPError as exc:
@@ -712,7 +786,7 @@ class ElfldrClient:
         query = urllib.parse.urlencode({'uri': url})
         request = urllib.request.Request(f'http://{self.ip}:{self.port}?{query}')
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with _OPENER.open(request, timeout=self.timeout) as response:
                 response.read(4096)
             return True
         except (urllib.error.URLError, socket.timeout, OSError) as exc:
@@ -885,6 +959,12 @@ class HostManager:
                 self.state.setdefault(host['ip'], {})
         return self.overview()
 
+    def cached_host(self, ip):
+        """Return last known per-host state (running processes, usbnet info, etc.)."""
+        with self.lock:
+            entry = self.state.get(ip)
+            return dict(entry) if isinstance(entry, dict) else {}
+
     def overview(self, refresh=True):
         summary = self.discovery.snapshot()
         found = summary['hosts']
@@ -892,6 +972,7 @@ class HostManager:
         ddp_replies = ddp_search([h['ip'] for h in found], timeout=0.8) if refresh and found else {}
 
         def build(host):
+            usbnet = host.get('usbnet')
             entry = {'ip': host['ip'], 'online': True,
                      'elfldr': host['elfldr'], 'pldmgr': host['pldmgr'],
                      'loader': host.get('loader', False), 'version': None,
@@ -899,6 +980,7 @@ class HostManager:
                      'source_attached': False, 'source_url': self._repo_url(),
                      'repo_payloads': None, 'installed': [], 'running': [],
                      'autoload': {'enabled': False, 'list': [], 'status': {}},
+                     'usbnet': usbnet,
                      'last_error': None}
             if host.get('remembered'):
                 entry.update(remembered=True, last_seen=host.get('last_seen'),
@@ -907,7 +989,10 @@ class HostManager:
                 return entry
             entry['pldmgr'] = _tcp_open(host['ip'], self.pldmgr_port, 0.6)
             entry['elfldr'] = _tcp_open(host['ip'], self.elf_port, 0.6)
-            entry['online'] = entry['pldmgr'] or entry['elfldr']
+            usbnet_online = bool(usbnet and _tcp_open(usbnet['ip'], usbnet['port'], 0.6))
+            if not usbnet_online:
+                entry['usbnet'] = None
+            entry['online'] = entry['pldmgr'] or entry['elfldr'] or usbnet_online
             entry['power'] = self.power(host['ip'], entry['online'], reply=ddp_replies.get(host['ip']))
             if entry['online'] or entry['power'].get('state') in ('on', 'standby'):
                 self.discovery.touch(host['ip'], entry['power'])
@@ -916,6 +1001,8 @@ class HostManager:
                     self._populate(entry)
                 except ConsoleError as exc:
                     entry['last_error'] = str(exc)[:200]
+            with self.lock:
+                self.state[entry['ip']] = dict(entry)
             return entry
 
         if len(found) > 1:
@@ -1010,6 +1097,8 @@ class HostManager:
                 self._populate(entry)
             except ConsoleError as exc:
                 entry['last_error'] = str(exc)[:200]
+        with self.lock:
+            self.state[ip] = dict(entry)
         return entry
 
     def power(self, ip, payload_online=False, reply=None):

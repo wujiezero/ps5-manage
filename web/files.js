@@ -16,13 +16,14 @@ const filesVolumeOf = (path) => files.volumes.find((volume) => path === volume.p
 const filesVolumeLabel = (kind) => ({
   system: '系统存储',
   usb: 'USB 存储',
+  'usb-extended': 'USB 扩展存储',
   extended: '扩展存储',
   ext: '扩展存储',
   m2: 'M.2 存储',
   internal: '内置存储'
 }[kind] || '存储');
 
-const filesVolumeIcon = (kind) => (kind === 'usb' ? 'i-usb' : kind === 'm2' || kind === 'internal' ? 'i-chip' : 'i-drive');
+const filesVolumeIcon = (kind) => (kind === 'usb' || kind === 'usb-extended' ? 'i-usb' : kind === 'm2' || kind === 'internal' ? 'i-chip' : 'i-drive');
 
 const filesStateLabel = (state) => ({
   idle: '空闲',
@@ -368,7 +369,7 @@ function renderFilesVolumes() {
     if (isActive) button.dataset.active = 'true';
     button.setAttribute('aria-pressed', String(isActive));
     const capacity = volume.total === null || volume.free === null
-      ? '容量未知（PS5 上未运行 web-file-mgr）'
+      ? '容量未知（PS5 上未运行 tom-ps5-usbnet 或 web-file-mgr）'
       : `可用 ${formatBytes(volume.free)} · 共 ${formatBytes(volume.total)}`;
     button.setAttribute('aria-label', `${volume.label}（${volume.path}），${capacity}`);
     const top = makeElement('div', 'files-vol-top');

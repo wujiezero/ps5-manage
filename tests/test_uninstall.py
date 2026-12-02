@@ -208,11 +208,11 @@ class UninstallApiTests(unittest.TestCase):
         self.api.library.files.files['/data/games/PPSA07777.exfat'] = 10
         status, data = self.post({'items': [{'path': GAME}, {'origin': 'pkg', 'title': 'PPSA05555', 'name': 'P'},
                                             {'path': '/data/games/PPSA07777.exfat', 'origin': 'folder'}],
-                                  'host': '192.0.2.5'})
+                                  'host': '127.0.0.1'})
         self.assertEqual(status, 200, data)
         calls = [call.kwargs for call in self.api.transfers.start_uninstall.call_args_list]
         self.assertEqual(calls[0], {'path': GAME, 'title': 'PPSA01234', 'origin': 'folder', 'name': 'PPSA01234',
-                                    'delete_saves': False, 'delete_cheats': True, 'host': '192.0.2.5'})
+                                    'delete_saves': False, 'delete_cheats': True, 'host': '127.0.0.1'})
         self.assertEqual(calls[1]['origin'], 'pkg')
         self.assertEqual((calls[2]['origin'], calls[2]['title']), ('image', 'PPSA07777'))
 

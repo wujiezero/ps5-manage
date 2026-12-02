@@ -166,6 +166,17 @@ class ProxyTests(unittest.TestCase):
             proxy.volumes()
         self.assertIn('1 / 3', str(ctx.exception))
 
+    def test_read_bytes_and_client_param_and_bytes_size_normalization(self):
+        self.assertEqual(self.proxy.read_bytes('/data/a.elf', limit=64), b'ELF-DATA')
+        with self.assertRaises(FileServiceError):
+            self.proxy.read_bytes('/data/a.elf', limit=2)
+        actions.clear()
+        self.proxy.upload('/data', 'y.elf', [b'hi'], length=2)
+        self.assertEqual(actions[-1][1].get('client'), 'ps5manage')
+        size_info = self.proxy.folder_size('/data')
+        self.assertEqual(size_info['size'], 999)
+        self.assertEqual(size_info['bytes'], 999)
+
 
 
 class ReadOnlyRootTests(unittest.TestCase):

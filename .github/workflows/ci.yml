@@ -29,6 +29,10 @@ jobs:
         run: |
           python -m unittest discover -s tests
           node --test tests/ui-interactions.js
+      - name: Verify archive streaming on latest libarchive-c
+        run: |
+          python -m pip install -U libarchive-c
+          python -m unittest tests/test_archive.py
       - name: Privacy scan
         run: ./scripts/check-secrets.sh
       - name: Package

@@ -186,11 +186,11 @@ class ConsoleAPITests(unittest.TestCase):
         calls = []
 
         class Services:
-            def preflight(self, host):
-                calls.append(('preflight', host))
+            def preflight(self, host, feature='apps'):
+                calls.append(('preflight', host, feature))
 
         self.api.game_services = Services()
-        self.api.files.host = '192.0.2.5'
+        self.api.files.host = '127.0.0.1'
         plan = {'kind': 'archive', 'path': '/games/CUSA12345.rar', 'title_hint': 'CUSA12345'}
         with (mock.patch('api_console.plan_sources', return_value=plan) as planner,
               mock.patch.object(self.api.transfers, 'start_extract', return_value={'id': 'job'}) as start):
@@ -200,9 +200,9 @@ class ConsoleAPITests(unittest.TestCase):
             self.api.handle_post(handler, '/api/nas/extract')
         self.assertEqual(handler.status, 200)
         planner.assert_called_once()
-        self.assertEqual(calls, [('preflight', '192.0.2.5')])
+        self.assertEqual(calls, [('preflight', '127.0.0.1', 'apps')])
         self.assertEqual(start.call_args.kwargs['auto_register'], True)
-        self.assertEqual(start.call_args.kwargs['host'], '192.0.2.5')
+        self.assertEqual(start.call_args.kwargs['host'], '127.0.0.1')
         self.assertEqual(start.call_args.kwargs['title'], 'CUSA12345')
         self.api.files.host = '127.0.0.1'
         self.api.game_services = None
@@ -211,8 +211,8 @@ class ConsoleAPITests(unittest.TestCase):
         calls = []
 
         class Services:
-            def preflight(self, host):
-                calls.append(host)
+            def preflight(self, host, feature='apps'):
+                calls.append((host, feature))
 
         self.api.game_services = Services()
         mocks = {name: mock.patch.object(self.api.transfers, name, return_value={'id': name})
@@ -230,13 +230,13 @@ class ConsoleAPITests(unittest.TestCase):
         return handler, started, calls
 
     def test_install_dispatches_by_source_kind(self):
-        base = {'id': 'nas', 'paths': ['/g/x'], 'dest': '/data', 'host': '192.0.2.5'}
+        base = {'id': 'nas', 'paths': ['/g/x'], 'dest': '/data', 'host': '127.0.0.1'}
         handler, started, calls = self._install(
             {'kind': 'package', 'path': '/g/CUSA12345.pkg', 'title_hint': 'CUSA12345', 'cheats': []}, base)
         self.assertEqual((handler.status, handler.payload['kind']), (200, 'package'))
-        started['start_package'].assert_called_once_with('nas', '/g/CUSA12345.pkg', host='192.0.2.5',
+        started['start_package'].assert_called_once_with('nas', '/g/CUSA12345.pkg', host='127.0.0.1',
                                                          title='CUSA12345')
-        self.assertEqual(calls, ['192.0.2.5'])
+        self.assertEqual(calls, [('127.0.0.1', 'pkg_url')])
 
         handler, started, _ = self._install(
             {'kind': 'archive', 'path': '/g/a.part1.rar', 'title_hint': '', 'cheats': ['/g/a cheat.zip']},
@@ -250,6 +250,14 @@ class ConsoleAPITests(unittest.TestCase):
         args = started['start'].call_args
         self.assertEqual(args.args[:3], ('nas', ['/g/CUSA12345'], '/data'))
         self.assertTrue(args.kwargs['auto_register'])
+
+    def test_rejects_out_of_subnet_or_injected_host_on_install(self):
+        for bad_host in ('192.0.2.5', '127.0.0.1:80@evil.test', 'not-an-ip'):
+            handler, started, _ = self._install(
+                {'kind': 'package', 'path': '/g/CUSA12345.pkg', 'title_hint': 'CUSA12345', 'cheats': []},
+                {'id': 'nas', 'paths': ['/g/x'], 'dest': '/data', 'host': bad_host})
+            self.assertEqual(handler.status, 400, bad_host)
+            started['start_package'].assert_not_called()
 
     def test_install_refuses_cheats_the_plan_did_not_find(self):
         handler, started, _ = self._install(
@@ -349,6 +357,44 @@ class ConsoleAPITests(unittest.TestCase):
     def test_transfer_state_lives_in_the_data_dir(self):
         self.assertEqual(self.api.transfers.state_path, self.api.settings.data_dir / 'transfers.json')
         self.assertEqual(self.api.ps5.discovery.hosts_path, self.api.settings.data_dir / 'hosts.json')
+
+    def test_cheats_and_saves_routes_handle_config_and_unconfigured_host(self):
+        # Unconfigured host returns clean 200 JSON instead of 400
+        prev_host = self.api.files.host
+        self.api.files.host = ''
+        try:
+            h_cheats = StubHandler('/api/cheats')
+            self.api.handle_get(h_cheats)
+            self.assertEqual(h_cheats.status, 200)
+            self.assertFalse(h_cheats.payload['configured'])
+
+            h_saves = StubHandler('/api/saves')
+            self.api.handle_get(h_saves)
+            self.assertEqual(h_saves.status, 200)
+            self.assertFalse(h_saves.payload['configured'])
+        finally:
+            self.api.files.host = prev_host
+
+        # Save config for cheats & saves
+        saved_nas = self.api.nas.save({'protocol': 'ftp', 'host': '192.0.2.9', 'writable': True})
+        body, headers = json_body({'nas_id': saved_nas['id'], 'dest_path': '/my-cheats', 'mode': 'mirror'})
+        h_cc = StubHandler('/api/cheats/config', body, headers)
+        self.api.handle_post(h_cc, '/api/cheats/config')
+        self.assertEqual(h_cc.status, 200)
+        self.assertEqual(h_cc.payload['config']['mode'], 'mirror')
+
+        body2, headers2 = json_body({'nas_id': saved_nas['id'], 'dest_path': '/my-saves', 'layout': 'by_user', 'keep': 8})
+        h_sc = StubHandler('/api/saves/config', body2, headers2)
+        self.api.handle_post(h_sc, '/api/saves/config')
+        self.assertEqual(h_sc.status, 200)
+        self.assertEqual(h_sc.payload['config']['layout'], 'by_user')
+        self.assertEqual(h_sc.payload['config']['keep'], 8)
+
+        h_jobs = StubHandler('/api/saves/jobs')
+        self.api.handle_get(h_jobs)
+        self.assertEqual(h_jobs.status, 200)
+        self.assertEqual(h_jobs.payload['jobs'], [])
+        self.api.nas.delete(saved_nas['id'])
 
 
 if __name__ == '__main__':

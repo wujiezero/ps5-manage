@@ -15,6 +15,18 @@ import urllib.parse
 from version import VERSION
 
 CATALOG = 'repo.json'
+STREAM_CHUNK = 256 * 1024
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        while True:
+            chunk = stream.read(STREAM_CHUNK)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -26,43 +38,75 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, body=b'', ctype='text/plain; charset=utf-8', extra=None):
         self.send_response(status)
-        self.send_header('Content-Type', ctype)
+        if ctype:
+            self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(body)))
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
-        if self.command != 'HEAD':
+        if self.command != 'HEAD' and body:
             self.wfile.write(body)
 
     def resolve(self):
         self.server.refresh()
         path = urllib.parse.urlsplit(self.path).path
         if path in ('/', '/' + CATALOG):
-            return self.server.root / CATALOG, 'application/json; charset=utf-8', True
+            return self.server.root / CATALOG, 'application/json; charset=utf-8', True, ''
         if not path.startswith('/payloads/'):
-            return None, None, False
+            return None, None, False, ''
         name = urllib.parse.unquote(path[len('/payloads/'):])
         # Only plain names published in the catalog are reachable.
         if '/' in name or name.startswith('.') or name not in self.server.allowed:
-            return None, None, False
-        return self.server.root / 'payloads' / name, 'application/octet-stream', False
+            return None, None, False, ''
+        return self.server.root / 'payloads' / name, 'application/octet-stream', False, name
 
     def do_HEAD(self):
         self.do_GET()
 
     def do_GET(self):
-        target, ctype, is_catalog = self.resolve()
+        target, ctype, is_catalog, name = self.resolve()
         if target is None:
             self.reply(404, b'not found')
             return
+        if is_catalog:
+            try:
+                data = target.read_bytes()
+            except OSError:
+                self.reply(503, b'catalog temporarily unavailable')
+                return
+            self.reply(200, data, ctype, {'Cache-Control': 'no-store',
+                                          'X-Content-Type-Options': 'nosniff'})
+            return
         try:
-            data = target.read_bytes()
+            stat = target.stat()
+            stream = target.open('rb') if self.command != 'HEAD' else None
         except OSError:
             self.reply(503, b'catalog temporarily unavailable')
             return
-        cache = 'no-store' if is_catalog else 'public, max-age=31536000, immutable'
-        self.reply(200, data, ctype, {'Cache-Control': cache,
-                                      'X-Content-Type-Options': 'nosniff'})
+        checksum = self.server.checksums.get(name, '')
+        etag = f'"{checksum[:16]}"' if checksum else f'"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+        extra = {'Cache-Control': 'no-cache', 'ETag': etag, 'X-Content-Type-Options': 'nosniff'}
+        if self.headers.get('If-None-Match') == etag:
+            if stream is not None:
+                stream.close()
+            self.reply(304, b'', ctype='', extra=extra)
+            return
+        try:
+            self.send_response(200)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(stat.st_size))
+            for key, value in extra.items():
+                self.send_header(key, value)
+            self.end_headers()
+            if stream is not None:
+                while True:
+                    chunk = stream.read(STREAM_CHUNK)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        finally:
+            if stream is not None:
+                stream.close()
 
 
 class Server(ThreadingHTTPServer):
@@ -71,6 +115,7 @@ class Server(ThreadingHTTPServer):
     def __init__(self, address, root):
         self.root = Path(root)
         self.allowed = set()
+        self.checksums = {}
         self.stamp = None
         self.lock = threading.RLock()
         self.reload()
@@ -82,6 +127,8 @@ class Server(ThreadingHTTPServer):
         stamp = (stat.st_mtime_ns, stat.st_size)
         catalog = json.loads(catalog_path.read_text(encoding='utf-8'))
         self.allowed = {item['filename'] for item in catalog['payloads']}
+        self.checksums = {item['filename']: str(item.get('checksum') or '')
+                          for item in catalog['payloads'] if item.get('filename')}
         self.stamp = stamp
 
     def refresh(self):
@@ -115,7 +162,7 @@ def main():
             # take the whole repository offline.
             logging.warning('payload listed but missing: %s', item['filename'])
             continue
-        digest = hashlib.sha256(payload.read_bytes()).hexdigest()
+        digest = _sha256_file(payload)
         if digest != item['checksum']:
             raise SystemExit(f'checksum mismatch: {item["filename"]}')
     logging.info('payload catalog ready: %d items at http://%s:%d/%s',

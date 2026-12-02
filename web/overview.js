@@ -372,6 +372,7 @@ function renderOverviewTelemetry(data) {
   } else {
     const parts = [host];
     if (data.host_name) parts.push(str(data.host_name));
+    if (data.model) parts.push(str(data.model));
     if (data.firmware) parts.push(`系统 ${str(data.firmware)}`);
     if (data.usbnet_available) parts.push('tom-ps5-usbnet 已连接');
     else parts.push('tom-ps5-usbnet 未连接');
@@ -381,7 +382,7 @@ function renderOverviewTelemetry(data) {
         noteNode.textContent = `主机读数提示：${str(data.error)}`;
         noteNode.hidden = false;
       } else if (!data.usbnet_available) {
-        noteNode.textContent = '提示：在 PS5 运行 tom-ps5-usbnet 0.4.0+ 后，可实时读取处理器、内存、存储与帧率信息。';
+        noteNode.textContent = '提示：在 PS5 运行 tom-ps5-usbnet 0.4.1+ 后，可实时读取处理器、内存、存储与帧率信息。';
         noteNode.hidden = false;
       } else {
         noteNode.textContent = '';

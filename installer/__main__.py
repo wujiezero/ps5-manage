@@ -21,6 +21,8 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,8 +41,20 @@ class StepError(RuntimeError):
     pass
 
 
+def valid_proxy(url):
+    """Ensure --proxy is a clean http(s) URL without control chars or quotes."""
+    if not url or not url.startswith(('http://', 'https://')):
+        return False
+    if any(ord(ch) <= 32 or ch in '"\'\\' for ch in url):
+        return False
+    parsed = urllib.parse.urlsplit(url)
+    return bool(parsed.hostname)
+
+
 def proxy_dropin_text(proxy):
     """systemd drop-in: the service reads the proxy from its environment."""
+    if not valid_proxy(proxy):
+        raise ValueError('无效的代理地址')
     return ('# Written by the ps5-manage installer; delete this file for a direct connection.\n'
             '[Service]\n'
             f'Environment="http_proxy={proxy}"\n'
@@ -78,6 +92,7 @@ class Layout:
     extract: bool = False
     no_deps: bool = False
     proxy: str = ''            # http(s) proxy for GitHub downloads; '' = direct
+    upgrade: bool = False
 
     # derived
     opt: Path = field(init=False)
@@ -307,6 +322,22 @@ def install_dependencies(layout, runner, present=dependency_present, which=shuti
 
 # ---------------------------------------------------------------- preflight
 
+PORT_OWNERS = {
+    'dns': 'ps5-manage.service',
+    'admin': 'ps5-manage.service',
+    'http': 'ps5-manage-host.service',
+    'https': 'ps5-manage-host.service',
+    'repo': 'ps5-manage-repo.service',
+}
+
+
+def _unit_active(unit):
+    if shutil.which('systemctl') is None:
+        return False
+    return subprocess.run(['systemctl', 'is-active', '--quiet', unit],
+                          capture_output=True).returncode == 0
+
+
 def preflight(layout, runner):
     if os.geteuid() != 0 and not layout.dry_run and layout.prefix == Path('/'):
         raise StepError('请用 root 运行（sudo ./install.sh）')
@@ -329,7 +360,15 @@ def preflight(layout, runner):
                 raise StepError('缺少 nftables（或用 --no-firewall 跳过网关功能）')
         if not layout.no_services and shutil.which('systemctl') is None:
             raise StepError('缺少 systemd（或用 --no-services 只安装文件）')
-    busy = [name for name, port in layout.ports.items() if port_in_use(port)]
+    upgrading = layout.upgrade or layout.config.exists()
+    busy = []
+    for name, port in layout.ports.items():
+        if not port_in_use(port):
+            continue
+        owner = PORT_OWNERS.get(name)
+        if upgrading and owner and _unit_active(owner):
+            continue
+        busy.append(name)
     if busy and not layout.dry_run:
         raise StepError('端口被占用：' + '、'.join(f'{name}:{layout.ports[name]}' for name in busy)
                         + '（可用 --admin-port 等改端口）')
@@ -771,6 +810,7 @@ def install_units(layout, runner):
         return
     render = {
         '@OPT@': str(layout.opt), '@CONFIG@': str(layout.config),
+        '@ETC@': str(layout.etc),
         '@DATA@': str(layout.data), '@REPO@': str(layout.repo),
         '@HOST_IP@': layout.host_ip, '@HTTP_PORT@': str(layout.ports['http']),
         '@REPO_PORT@': str(layout.ports['repo']), '@CERTS@': str(layout.certs),
@@ -795,9 +835,12 @@ def install_units(layout, runner):
         runner.write(layout.proxy_dropin, proxy_dropin_text(layout.proxy), 0o644)
         runner.note(f'代理：{layout.proxy}（服务更新与插件上游经由它；PS5/NAS 直连）')
     runner.run(['systemctl', 'daemon-reload'], check=False)
-    runner.run(['systemctl', 'enable', '--now', 'ps5-manage.service'], check=False)
-    runner.run(['systemctl', 'enable', '--now', 'ps5-manage-host.service'], check=False)
-    runner.run(['systemctl', 'enable', '--now', 'ps5-manage-repo.service'], check=False)
+    for unit in UNIT_FILES:
+        if not layout.dry_run and _unit_active(unit):
+            runner.run(['systemctl', 'enable', unit], check=False)
+            runner.run(['systemctl', 'restart', unit], check=False)
+        else:
+            runner.run(['systemctl', 'enable', '--now', unit], check=False)
 
 
 def health(layout, runner):
@@ -826,10 +869,15 @@ def http_code(url):
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ctx),
+    )
     try:
-        with urllib.request.urlopen(url, timeout=6, context=ctx) as response:
+        with opener.open(url, timeout=6) as response:
             return response.status
     except urllib.error.HTTPError as exc:
+        exc.close()
         return exc.code
     except Exception as exc:
         print(f'  (请求失败: {exc})')
@@ -1069,6 +1117,7 @@ def build_layout(args):
         extract=getattr(args, 'with_extract', False),
         no_deps=getattr(args, 'no_deps', False),
         proxy=getattr(args, 'proxy', '') or '',
+        upgrade=getattr(args, 'command', '') == 'upgrade',
     )
     return layout
 
@@ -1102,9 +1151,13 @@ def main(argv=None):
                         help='访问 GitHub 用的 HTTP 代理，例如 http://192.168.1.2:6152；不填则直连')
     args = parser.parse_args(argv)
 
-    if args.proxy and not args.proxy.startswith(('http://', 'https://')):
-        print('--proxy 只接受 http:// 或 https:// 的 HTTP 代理（urllib 不支持 SOCKS）', file=sys.stderr)
-        return 2
+    if args.proxy:
+        if not args.proxy.startswith(('http://', 'https://')):
+            print('--proxy 只接受 http:// 或 https:// 的 HTTP 代理（urllib 不支持 SOCKS）', file=sys.stderr)
+            return 2
+        if not valid_proxy(args.proxy):
+            print('--proxy 地址包含非法字符或缺少主机名', file=sys.stderr)
+            return 2
     if getattr(args, 'with_power_engine', False):
         print('已不需要：唤醒、待机由 ps5-manage 自己完成（--with-power-engine 无效果）')
     layout = build_layout(args)

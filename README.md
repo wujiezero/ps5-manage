@@ -167,6 +167,79 @@ PS5 的待机即休息模式（黄灯）：插件留在内存里，唤醒后不�
 也不随备份导出。主机恢复/重置、增删用户、IP 变化后需要重新配对；从旧版本升级后同样需要重新配对一次。
 PS5 不响应 WoL 魔术包，请勿尝试。
 
+## 从旧版本迁移（唤醒变灰、旧电源引擎清理）
+
+1.15.x 及更早的「配对唤醒 / 唤醒 / 待机」由可选的 ps5upload 电源引擎完成（安装参数 `--with-power-engine`），
+配对密钥存在引擎自己的数据目录里。现在这些动作都由本服务自己用遥控游玩协议完成，引擎只留给旧 payload
+（tom-ps5-usbnet 0.4.0 及更早）补概览读数；但**引擎里的旧配对不会被沿用**。所以从旧版本升级后第一次
+打开 PS5 页面，主机卡片上的「唤醒」是灰的（悬停提示「需要先配对遥控游玩才能唤醒」），而「配对唤醒」在
+主机待机时也点不了（「配对需要主机处于开机状态」）——两个按钮都点不动，服务日志里也看不到唤醒请求。
+
+### 重新配对（一次）
+
+主机在待机时没法远程唤醒（没有配对密钥就发不出唤醒请求），所以先让它开机一次：
+
+1. **开机**：按 PS5 电源键或手柄 PS 键。
+2. **让插件跑起来**（为了免 PIN）：在 PS5 上运行 `tom-ps5-usbnet` 0.4.1 或更新版本。
+   没运行也能配：对话框里改选「使用 PIN」，填「链接装置」的 8 位 PIN 和 PSN 账号 ID（base64）。
+3. 管理页 `#/ps5` → 主机卡片 →「配对唤醒」，方式保持默认的「自动（无需 PIN）」，点「开始配对」；
+   几秒后提示已配对，卡片上的「配对唤醒」消失。
+4. 点「进入待机」，等卡片变成「待机中」再点「唤醒」验证（约 20 秒，会顺带登录用户）。
+
+之后再遇到「配对唤醒」按钮出现、「唤醒」变灰，就是主机 IP 变了、增删了用户，或者主机恢复/重置过，
+按上面第 1–3 步再配一次即可。
+
+### 主机在待机、人又不在旁边
+
+清理旧引擎之前，可以临时借用它的旧配对把主机叫起来（前提：引擎服务还在跑，且里面还留着这台主机的凭据）：
+
+```sh
+curl -s -X POST http://127.0.0.1:19113/api/ps5/power/wake-login \
+  -H 'Content-Type: application/json' -d '{"host":"<PS5 的 IP>","ask_passcode":false}'
+```
+
+返回 `{"ok":true,"signed_in":true}` 表示主机已开机并登录用户；接着按上面第 1–3 步配对，最后再清理引擎。
+引擎已经删掉就只能手动按键开机——这一步没有别的远程办法。
+
+### 清理旧电源引擎
+
+`sudo ./install.sh upgrade` 的 `remove_power_engine` 步骤会自动停用它、删掉 systemd 单元和防火墙表，
+可重复执行。手动清理的等价步骤：
+
+```sh
+sudo systemctl disable --now ps5upload-engine.service
+sudo rm -f /etc/systemd/system/ps5upload-engine.service
+sudo rm -f /etc/ps5-jb-server/ps5upload-engine-guard.nft   # 老布局；新布局是 /etc/ps5-manage/
+sudo nft delete table inet ps5upload_guard   # 表不存在时会报错，可忽略
+sudo systemctl daemon-reload
+sudo rm -rf /opt/ps5upload-engine /var/lib/ps5upload-engine /var/lib/private/ps5upload-engine
+```
+
+清干净的样子：
+
+```sh
+systemctl status ps5upload-engine        # Unit ps5upload-engine.service could not be found.
+nft list tables | grep ps5upload_guard   # 无输出
+ss -lntp | grep 19113                    # 无输出
+```
+
+清理不影响配对和唤醒（配对在 `rp-pairings.json` 里），也不影响概览的处理器/内存读数——那些来自
+tom-ps5-usbnet 0.4.1+；只有仍在用 0.4.0 及更早 payload 的部署会少掉引擎补的那几项读数。
+
+### 还在用老单元名的部署
+
+有的部署只点过网页更新、从没重跑安装脚本，单元还叫 `ps5-manager.service` / `ps5-host.service` /
+`ps5-repo.service`，配置在 `/etc/ps5-jb-server/config.toml`、数据在 `/var/lib/ps5-manager`。安装脚本目前
+只认 `ps5-jb-server.*` 和 `ps5-manage.*` 两套命名，**不会**迁移这种中间命名：直接跑 `install.sh upgrade`
+会把 `/etc/ps5-jb-server` 挪到 `/etc/ps5-manage`，再按新布局另装一套 `ps5-manage.service`，和旧服务抢
+53 / 80 / 443 / 8080 / 8443，旧单元还会照旧起来。这类部署二选一：
+
+- **保持现状**：只清理旧引擎，继续用网页更新（程序仍在 `/opt/ps5-manager`，单元名不动），功能与新版一致；
+- **受控迁移**：备份 `/etc/ps5-jb-server`、`/var/lib/ps5-manager`、`/srv/ps5-repo` → 停用并删除旧单元
+  （含 `.d/*` 与 `ps5-manager-update-recovery.service`）→ 把配置放到 `/etc/ps5-manage/config.toml`
+  （`[paths]` 可以继续指向现有数据目录）→ 再跑 `install.sh upgrade` → 用
+  `systemctl status ps5-manage ps5-manage-host ps5-manage-repo` 和 `sudo ./install.sh doctor` 核对。
+
 ## 管理页面
 
 `https://<本机地址>:8443/`，只输密码、没有用户名，自签证书。
@@ -266,6 +339,8 @@ dig @<本机> manuals.playstation.net  # 应返回本机地址
 - **网络活动为空**：只改 DNS 不会产生连接记录，必须同时把网关指向本机。
 - **PS5 主机页扫不到**：确认 PS5 已越狱且运行了 `pldmgr.elf` 或 `elfldr`，并在同一网段；
   开启遥控游玩后，待机中的主机也能被 DDP 发现。
+- **「唤醒」是灰的、点不了**：多半是从 `--with-power-engine` 的旧版本升级上来、还没重新配对，见「从旧版本迁移」一节；
+  主机待机时「配对唤醒」也不可用，要先手动开机或者借旧引擎叫醒一次。
 - **唤醒后几分钟又睡回去**：说明只做了 DDP 唤醒、没有登录；确认已配对且遥控游玩会话能建立（主机卡片有错误详情）。
 - **无法进入待机**：需要 PS5 上运行 tom-ps5-usbnet 0.4.0+，或先配对遥控游玩。
 - **文件页无法连接**：确认 PS5 上运行着 FTP 插件（默认端口 2120）；使用 tom-ps5-usbnet 时，

@@ -2,6 +2,7 @@
 import concurrent.futures
 import html
 import re
+import select
 import socket
 import threading
 import time
@@ -38,10 +39,19 @@ KNOWN_SERVICES = {
     },
     80: {
         'id': 'http-filesrv',
-        'name': 'PS5 HTTP 文件服务',
+        'name': 'tom-ps5-usbnet (USB 网卡)',
         'category': 'Files',
-        'description': 'USBNet / HTTP 文件浏览与高速传输服务',
-        'repo': 'tom-ps5-usbnet',
+        'description': 'USBNet 高速 HTTP 文件浏览与主机管理服务',
+        'repo': 'wujiezero/tom-ps5-usbnet',
+        'protocol': 'http',
+        'web': True,
+    },
+    9190: {
+        'id': 'tom-ps5-usbnet',
+        'name': 'tom-ps5-usbnet (主机网络)',
+        'category': 'Files',
+        'description': 'USBNet 备用/无网卡模式 HTTP 文件与管理服务',
+        'repo': 'wujiezero/tom-ps5-usbnet',
         'protocol': 'http',
         'web': True,
     },
@@ -167,6 +177,8 @@ KNOWN_SERVICES = {
 # Process-name fallback keywords -> match running ELF names when hints are helpful.
 PROCESS_HINTS = (
     ('pldmgr', 'pldmgr'),
+    ('tom-ps5-usbnet', 'tom-ps5-usbnet'),
+    ('tom-ps5-usbnet', 'http-filesrv'),
     ('web-file-mgr', 'web-file-manager'),
     ('websrv', 'websrv'),
     ('ps5upload', 'ps5upload'),
@@ -183,7 +195,16 @@ _TITLE_RE = re.compile(r'<title[^>]*>(.*?)</title>', re.I | re.S)
 
 def _tcp_open(ip, port, timeout=0.45):
     try:
-        with socket.create_connection((ip, int(port)), timeout=timeout):
+        with socket.create_connection((ip, int(port)), timeout=timeout) as sock:
+            # tom-ps5-usbnet's forwarder accepts TCP on forwarded ports then
+            # immediately closes/RSTs when the backend service is not running.
+            ready, _, _ = select.select([sock], [], [], min(0.06, max(0.02, timeout / 4)))
+            if ready:
+                try:
+                    if not sock.recv(1, socket.MSG_PEEK):
+                        return False
+                except OSError:
+                    return False
             return True
     except OSError:
         return False
@@ -237,12 +258,13 @@ class PortScanner:
     """Scan open homebrew ELF TCP ports on a remembered/online PS5 host."""
 
     def __init__(self, validate_ip, cache_ttl=30.0, tcp_probe=_tcp_open, http_probe=probe_http,
-                 extra_ports=(), clock=time.monotonic):
+                 extra_ports=(), clock=time.monotonic, usbnet=None):
         self.validate_ip = validate_ip
         self.cache_ttl = float(cache_ttl)
         self.tcp_probe = tcp_probe
         self.http_probe = http_probe
         self.clock = clock
+        self.usbnet = usbnet
         ports = list(KNOWN_SERVICES.keys())
         for p in extra_ports:
             try:
@@ -259,7 +281,7 @@ class PortScanner:
         meta = KNOWN_SERVICES.get(port, {})
         http_info = {'is_http': False, 'title': '', 'server': '', 'content_type': ''}
         # Always probe HTTP for marked HTTP services and ambiguous RPC ports.
-        if meta.get('web') or meta.get('protocol') == 'http' or port in (80, 8080, 8084, 8888, 9090, 12800):
+        if meta.get('web') or meta.get('protocol') == 'http' or port in (80, 8080, 8084, 8888, 9090, 9190, 12800):
             http_info = self.http_probe(ip, port, timeout=0.8)
         is_web = bool(http_info['is_http'] or meta.get('web'))
         protocol = 'http' if is_web else meta.get('protocol', 'tcp')
@@ -305,25 +327,53 @@ class PortScanner:
                 return dict(cached['data'], cached=True)
 
         started = time.monotonic()
-        open_ports = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(self.ports) or 1)) as pool:
-            futures = {pool.submit(self.tcp_probe, ip, port, 0.45): port for port in self.ports}
-            for future, port in futures.items():
+        scan_ip = ip
+        usb_http = None
+        if self.usbnet is not None:
+            try:
+                ep = self.usbnet.cached(ip)
+            except Exception:
+                ep = None
+            if isinstance(ep, dict) and ep.get('mode') == 'usb':
+                usb_ip = ep.get('usb_ip') or ep.get('host') or ''
+                native_ip = ep.get('native_ip') or ''
+                if usb_ip and native_ip and usb_ip != native_ip:
+                    if ip == usb_ip:
+                        # Scan native IP to avoid lwIP forwarder false positives,
+                        # while still surfacing usbnet's own port 80 on usb_ip.
+                        scan_ip = native_ip
+                        usb_http = (usb_ip, int(ep.get('port') or 80))
+                    elif ip == native_ip:
+                        usb_http = (usb_ip, int(ep.get('port') or 80))
+
+        targets = [(scan_ip, port) for port in self.ports]
+        if usb_http and usb_http not in targets:
+            targets.append(usb_http)
+
+        open_targets = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(targets) or 1)) as pool:
+            futures = {pool.submit(self.tcp_probe, host, port, 0.45): (host, port)
+                       for host, port in targets}
+            for future, target in futures.items():
                 try:
                     if future.result():
-                        open_ports.append(port)
+                        open_targets.append(target)
                 except Exception:
                     continue
-        open_ports.sort()
+        # If usb_ip:80 answered and scan_ip:80 did too, avoid duplicate port 80 entries.
+        if usb_http and usb_http in open_targets:
+            open_targets = [t for t in open_targets if not (t[1] == usb_http[1] and t[0] != usb_http[0])]
+        open_targets.sort(key=lambda item: (item[1], item[0]))
 
         running_names = [
             item.get('name') or '' for item in (running_processes or ())
             if isinstance(item, dict) and item.get('name')
         ]
         services = []
-        if open_ports:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(open_ports))) as pool:
-                services = list(pool.map(lambda p: self._service_record(ip, p, running_names), open_ports))
+        if open_targets:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(open_targets))) as pool:
+                services = list(pool.map(lambda target: self._service_record(target[0], target[1], running_names),
+                                         open_targets))
 
         result = {
             'host': ip,

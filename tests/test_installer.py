@@ -159,6 +159,12 @@ class InstallerDryRunTests(unittest.TestCase):
         result = self.run_installer('--proxy', 'socks5://192.0.2.50:1080', '--dry-run')
         self.assertEqual(result.returncode, 2)
         self.assertIn('SOCKS', result.stderr)
+        bad = self.run_installer('--proxy', 'http://192.0.2.50:8080\nExecStart=/bin/sh', '--dry-run')
+        self.assertEqual(bad.returncode, 2)
+        unit_text = (REPO / 'systemd' / 'ps5-manage.service').read_text()
+        self.assertIn('@ETC@', unit_text)
+        repo_unit = (REPO / 'systemd' / 'ps5-manage-repo.service').read_text()
+        self.assertNotIn('User=root', repo_unit)
 
     def test_unknown_flag_fails(self):
         result = self.run_installer('--nope')

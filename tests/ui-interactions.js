@@ -76,13 +76,18 @@ function fixture(extra = {}) {
       readOverviewRefreshRate, setOverviewRefreshRate, getOverviewRefreshMs: () => overviewRefreshMs,
       setActivityFilter, renderRepo, renderPs5Catalog,
       files, filesRow, nasRow, filesVisibleEntries, titleIdOf, titleNames, flushTitleNames, normalizeFilesEntries,
+      filesVolumeLabel, filesVolumeIcon, renderFilesVolumes, NAS_PACKAGE,
       nas, nasArchiveSelection, extractTask, packageTask, filesTransferTasks, filesTransferCard, normalizePs5,
       setNasJobs(value) { nasJobs = value; },
       renderRestoreResult, backupFilename, renderSelfcheck, renderNotify, notifyState, normalizeNotify,
       renderQueryLogs, renderLogs, logs,
       library, normalizeLibrary, libraryCard, libraryVisible, renderLibrary, backupSources, backupTask,
       migrateTask, uninstallTask, libraryPackages, volumeKind, libraryScanNote, libraryCounts,
-      actHistory, renderStats, renderHistory, setActivityMode,
+      cheatsState, renderCheatsConsole, renderCheatsRepos, renderCheatsNasBackups, renderCheatsNasControls,
+      savesState, renderSavesConsole, renderSavesNasBackups, renderSavesJobs, savesVisibleList, savesFormatStamp,
+      ps5ProfileState, renderPs5AccountBody, ps5ProfileReadinessText,
+      populateNasSelect, nasParentPath,
+      actHistory, renderStats, renderHistory, clearHistory, setActivityMode,
       updates, renderUpdates, loadVersion, refreshUpdates, checkUpdates, applyUpdate,
       scheduleUpdatePoll, stopUpdatePolling,
       hostUpdate, renderHostUpdate,
@@ -1152,4 +1157,129 @@ test('overview refresh rate defaults to 10s and accepts only known intervals', (
   assert.equal(ui.getOverviewRefreshMs(), 0);
   ui.setOverviewRefreshRate('nonsense');
   assert.equal(ui.getOverviewRefreshMs(), 10000);
+});
+
+test('activity filter segments stay scoped to data-filter, fpkg/usb-extended labels work, and clearHistory renders', async () => {
+  const ui = fixture({
+    window: { confirm: () => true },
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ removed: 3 }) })
+  });
+  ui.setAuthenticated(true);
+  assert.equal(ui.filesVolumeLabel('usb-extended'), 'USB 扩展存储');
+  assert.equal(ui.filesVolumeIcon('usb-extended'), 'i-usb');
+  assert.equal(ui.NAS_PACKAGE.test('game.fpkg'), true);
+  assert.equal(ui.NAS_PACKAGE.test('game.PKG'), true);
+  ui.files.volumes = [{ path: '/mnt/ext0', label: 'USB 扩展存储', kind: 'usb-extended', total: 1000, free: 500 }];
+  ui.files.info = { configured: true, reachable: true, host: '192.0.2.5' };
+  ui.renderFilesVolumes();
+  assert.match(textOf(ui.node('files-volumes')), /USB 扩展存储/);
+  ui.actHistory.loaded = true;
+  ui.actHistory.events = [event('ip:1', { dst: '1' })];
+  await ui.clearHistory();
+  assert.equal(ui.actHistory.loaded, true);
+  assert.equal(ui.actHistory.events.length, 0);
+  assert.match(ui.node('history-summary').textContent, /已显示 0 条/);
+  const activitySrc = fs.readFileSync(path.join(process.env.UI_WEB_DIR || path.join(__dirname, '../web'),
+    process.env.UI_WEB_DIR ? 'app.js' : 'activity.js'), 'utf8');
+  assert.doesNotMatch(activitySrc, /\$\$\('\.segment'\)/);
+});
+
+test('cheats manager renders grouped games, filters by format, marks installed repo items, and lists NAS backups', () => {
+  const ui = fixture();
+  ui.nas.connections = [
+    { id: 'ro1', name: '只读盘', protocol: 'smb', host: '192.168.1.10', writable: false },
+    { id: 'rw1', name: '主力群晖', protocol: 'smb', host: '192.168.1.20', writable: true }
+  ];
+  assert.equal(ui.populateNasSelect('cheats-nas-select', '', { requireWritable: true }), 'rw1');
+  assert.equal(ui.nasParentPath('/ps5/cheats/backup'), '/ps5/cheats');
+  assert.equal(ui.nasParentPath('/ps5'), '/');
+
+  ui.cheatsState.configured = true;
+  ui.cheatsState.host = '192.168.1.50';
+  ui.cheatsState.totalFiles = 2;
+  ui.cheatsState.totalBytes = 4096;
+  ui.cheatsState.games = [{
+    title_id: 'PPSA01342', name: '恶魔之魂 重制版', platform: 'ps5', versions: ['01.004'], total_size: 4096, file_count: 2,
+    files: [
+      { format: 'json', name: 'PPSA01342_01.004.json', path: '/data/etaHEN/cheats/json/PPSA01342_01.004.json', size: 2048, version: '01.004' },
+      { format: 'shn', name: 'PPSA01342_01.004.shn', path: '/data/etaHEN/cheats/shn/PPSA01342_01.004.shn', size: 2048, version: '01.004' }
+    ]
+  }];
+  ui.cheatsState.installedKeys = new Set(['json:PPSA01342_01.004.json']);
+  ui.renderCheatsConsole();
+  assert.match(textOf(ui.node('cheats-console-list')), /恶魔之魂 重制版/);
+  ui.node('cheats-console-format').value = 'shn';
+  ui.renderCheatsConsole();
+  assert.match(textOf(ui.node('cheats-console-list')), /PPSA01342_01\.004\.shn/);
+  assert.doesNotMatch(textOf(ui.node('cheats-console-list')), /PPSA01342_01\.004\.json/);
+
+  ui.cheatsState.repos = {
+    loaded: true, loading: false, total: 1, indexTotal: 100, truncated: false, failed: [], hint: '',
+    entries: [{ title_id: 'PPSA01342', title_zh: '恶魔之魂 重制版', game_title: "Demon's Souls", filename: 'PPSA01342_01.004.json', version: '01.004', format: 'json', repo_id: 'etahen', repo_name: 'etaHEN/PS5_Cheats', platform: 'ps5' }]
+  };
+  ui.renderCheatsRepos();
+  assert.match(textOf(ui.node('cheats-repo-body')), /已安装 · 覆盖/);
+
+  ui.cheatsState.nasBackups = {
+    loaded: true, loading: false, nas_id: 'rw1', nas_name: '主力群晖', path: '/ps5-cheats-backup',
+    has_mirror: true, mirror_formats: ['json', 'shn'],
+    backups: [{ name: 'ps5-cheats-20261201-120000.zip', path: '/ps5-cheats-backup/ps5-cheats-20261201-120000.zip', size: 3000, mtime: 1700000000, title_id: '' }]
+  };
+  ui.renderCheatsNasBackups();
+  assert.equal(ui.node('cheats-nas-mirror-card').hidden, false);
+  assert.match(textOf(ui.node('cheats-nas-body')), /ps5-cheats-20261201-120000\.zip/);
+});
+
+test('saves manager filters by user and platform, flags safety backups, and renders active job progress', () => {
+  const ui = fixture();
+  assert.equal(ui.savesFormatStamp('20261201-210530'), '2026-12-01 21:05:30');
+  ui.savesState.configured = true;
+  ui.savesState.host = '192.168.1.50';
+  ui.savesState.source = 'usbnet';
+  ui.savesState.ftpAvailable = true;
+  ui.savesState.ftpPort = 2120;
+  ui.savesState.users = ['10000000', '10000001'];
+  ui.savesState.saves = [
+    { path: '/user/home/10000000/savedata_prospero/PPSA01342', user_id: '10000000', kind: 'ps5', title_id: 'PPSA01342', name: '恶魔之魂 重制版', size: 512000, last_backup: null },
+    { path: '/user/home/10000001/savedata/CUSA00900', user_id: '10000001', kind: 'ps4', title_id: 'CUSA00900', name: '血源诅咒', size: 128000, last_backup: { at: 1700000000, nas_name: '主力群晖' } }
+  ];
+  ui.renderSavesConsole();
+  assert.equal(ui.savesVisibleList().length, 2);
+  ui.node('saves-platform-filter').value = 'ps5';
+  assert.equal(ui.savesVisibleList().length, 1);
+  assert.equal(ui.savesVisibleList()[0].title_id, 'PPSA01342');
+  ui.node('saves-platform-filter').value = '';
+  ui.node('saves-user-filter').value = '10000001';
+  assert.equal(ui.savesVisibleList().length, 1);
+  assert.equal(ui.savesVisibleList()[0].title_id, 'CUSA00900');
+
+  ui.savesState.nasBackups = {
+    loaded: true, loading: false, nas_id: 'rw1', nas_name: '主力群晖', path: '/ps5-saves-backup',
+    backups: [{ title_id: 'PPSA01342', name: '恶魔之魂 重制版', user_id: '10000000', kind: 'ps5', stamp: '20261201-210530', before_restore: true, filename: 'PPSA01342_10000000_20261201-210530_beforerestore.zip', path: '/ps5-saves-backup/PPSA01342/PPSA01342_10000000_20261201-210530_beforerestore.zip', size: 10240 }]
+  };
+  ui.renderSavesNasBackups();
+  assert.match(textOf(ui.node('saves-nas-body')), /恢复前保护副本/);
+
+  ui.savesState.jobs = [{ id: 'j1', kind: 'backup', name: '备份存档 · PPSA01342', state: 'running', total: 2, done: 1, failed: 0, bytes_done: 65536, current: 'PPSA01342 (10000000)', error: '', errors: [] }];
+  ui.renderSavesJobs();
+  assert.equal(ui.node('saves-jobs-panel').hidden, false);
+  assert.match(textOf(ui.node('saves-jobs-list')), /备份存档 · PPSA01342/);
+});
+
+test('ps5 profile account panel renders activation slots, np-fake-signin readiness, and undo state', () => {
+  const ui = fixture();
+  const host = { ip: '192.168.1.50', online: true };
+  ui.ps5ProfileState.data = {
+    ok: true, host: host.ip, username: 'User1',
+    slots: [{ slot: 1, name: 'User1', id: '0x1122334455667788', id_b64: 'iHdmVUQzIhE=', activated: true, offline_activated: true }],
+    readiness: { kind: 'signed_in', username: 'User1', slot: 1, uid: 123 },
+    np_state: { slot: 1, uid_hex: '0x19DB99B1', online_id: 'User1', auth_dat: true, config_dat: true, backup: true, login_flag: 0x1002 },
+    undo: 'restore', slot_warning: '',
+    payload: { available: true, filename: 'np-fake-signin-ps5.elf', size: 119872, source: 'github' }
+  };
+  ui.renderPs5AccountBody(host);
+  assert.match(textOf(ui.node('ps5-account-slots-body')), /iHdmVUQzIhE=/);
+  assert.match(ui.node('ps5-account-readiness').textContent, /假登录数据写入/);
+  assert.equal(ui.node('ps5-np-signin').disabled, false);
+  assert.equal(ui.node('ps5-np-undo').hidden, false);
 });

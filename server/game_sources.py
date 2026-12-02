@@ -190,9 +190,12 @@ def _groups(files):
     return result
 
 
+_PKG_EXTS = ('.pkg', '.fpkg')
+
+
 def _package_files(files):
     return sorted((entry for entry in files
-                   if not entry['dir'] and entry['name'].casefold().endswith('.pkg')),
+                   if not entry['dir'] and entry['name'].casefold().endswith(_PKG_EXTS)),
                   key=lambda entry: entry['path'])
 
 
@@ -204,7 +207,7 @@ def _folder_result(root, hint_text=''):
 
 
 def _package_result(entry):
-    stem = entry['name'][:-4]
+    stem = re.sub(r'\.f?pkg$', '', entry['name'], flags=re.I)
     return {
         'kind': 'package', 'path': entry['path'], 'base': stem,
         'cheats': [], 'title_hint': _title_hint(entry['path']) or _title_hint(entry['name']),
@@ -269,7 +272,7 @@ def plan_sources(client, paths):
     rar_paths = [path for path in selected_files if path.lower().endswith(('.rar',))]
     old_paths = [path for path in selected_files if _OLD_RAR.match(posixpath.basename(path))]
     rar_paths.extend(old_paths)
-    pkg_paths = [path for path in selected_files if path.lower().endswith('.pkg')]
+    pkg_paths = [path for path in selected_files if path.lower().endswith(_PKG_EXTS)]
     zip_paths = [path for path in selected_files if path.lower().endswith('.zip')]
     other_paths = [path for path in selected_files
                    if path not in rar_paths + pkg_paths + zip_paths]

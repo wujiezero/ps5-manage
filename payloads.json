@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "generated_at": "2026-11-20",
+  "generated_at": "2026-12-02",
   "note": "Payload binaries are third-party projects; this manifest only records download URLs and SHA-256. Nothing is redistributed.",
   "payloads": [
     {
@@ -265,6 +265,28 @@
       "description": "把离线站点正式写进主机并重建主界面图标（越狱后再跑一次更稳）。",
       "author": "itsPLK",
       "checksum": "1144f939f62c9d80a73aafb576ba5e7091966f1e48491d19bd97ec825934145c"
+    },
+    {
+      "id": "tom-ps5-usbnet",
+      "name": "tom-ps5-usbnet",
+      "filename": "tom-ps5-usbnet_v0.4.4.elf",
+      "url": "https://github.com/wujiezero/tom-ps5-usbnet/releases/download/v0.4.4/tom-ps5-usbnet.elf",
+      "version": "v0.4.4",
+      "category": "Networking",
+      "description": "PS5 USB 2.5G 网卡驱动与高速 HTTP 文件/管理服务（支持硬件遥测、PKG 安装、游戏注册、免 PIN 配对与离线激活/假登录 PSN）。",
+      "author": "wujiezero",
+      "checksum": "51b36c46836aec1fccf4b63b8a812e18492599e00b3346262b687b97a09e65e9"
+    },
+    {
+      "id": "zftpd",
+      "name": "zftpd",
+      "filename": "zftpd-ps5-v1.7.1.elf",
+      "url": "https://github.com/seregonwar/zftpd/releases/download/v1.7.1/zftpd-ps5-v1.7.1.elf",
+      "version": "v1.7.1",
+      "category": "Files",
+      "description": "高性能 PS5 FTP 服务器（默认端口 2120，支持断点续传，与 ps5-manage FTP 代理配合使用）。",
+      "author": "seregonwar",
+      "checksum": "5a7cf2ff5d73418ea0109468fa7d77fc99356eaa338d58c35198affe60b96ea1"
     }
   ]
 }

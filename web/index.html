@@ -26,6 +26,9 @@
   <script src="/files.js" defer></script>
   <script src="/nas.js" defer></script>
   <script src="/library.js" defer></script>
+  <script src="/cheats.js" defer></script>
+  <script src="/saves.js" defer></script>
+  <script src="/profile.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -54,6 +57,8 @@
     <symbol id="i-off" viewBox="0 0 24 24"><path d="M12 3.4v8.2M7 7.2a7 7 0 1 0 10 0"/></symbol>
     <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6"/><path d="M9.7 9.5a2.4 2.4 0 1 1 3.3 2.2c-.6.3-1 .8-1 1.5v.5"/><path d="M12 16.6h.01"/></symbol>
     <symbol id="i-host" viewBox="0 0 24 24"><rect x="3.4" y="4.6" width="17.2" height="11.2" rx="2.2"/><path d="M8.2 19.6h7.6M12 15.8v3.8"/></symbol>
+    <symbol id="i-cheats" viewBox="0 0 24 24"><path d="M4.5 19.5 14 10M12.2 6.8l1.6-3 1.6 3 3 1.6-3 1.6-1.6 3-1.6-3-3-1.6 3-1.6Z"/><path d="M18.5 14.5l.8 1.5 1.5.8-1.5.8-.8 1.5-.8-1.5-1.5-.8 1.5-.8.8-1.5Z"/></symbol>
+    <symbol id="i-saves" viewBox="0 0 24 24"><path d="M5.2 3.8h10.8l2.8 2.8v12.2a1.4 1.4 0 0 1-1.4 1.4H5.2a1.4 1.4 0 0 1-1.4-1.4V5.2a1.4 1.4 0 0 1 1.4-1.4Z"/><path d="M8 3.8v5.2h7.6V3.8M7.6 20.2v-6.2h8.8v6.2"/></symbol>
   </svg>
 
   <a class="skip-link" href="#main">跳至主要内容</a>
@@ -118,6 +123,14 @@
           <a class="nav-item" href="#/library" data-section="library" aria-label="游戏库" title="游戏库">
             <span class="nav-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none"><rect x="3.6" y="4.4" width="6.4" height="15.2" rx="1.6" stroke="currentColor" stroke-width="1.6"/><rect x="12" y="4.4" width="3.6" height="15.2" rx="1.2" stroke="currentColor" stroke-width="1.6"/><path d="m17.4 5.6 3 13.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>
             <span class="nav-label">游戏库</span>
+          </a>
+          <a class="nav-item" href="#/cheats" data-section="cheats" aria-label="金手指管理" title="金手指管理">
+            <span class="nav-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none"><use href="#i-cheats"></use></svg></span>
+            <span class="nav-label">金手指</span>
+          </a>
+          <a class="nav-item" href="#/saves" data-section="saves" aria-label="存档管理" title="存档管理">
+            <span class="nav-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none"><use href="#i-saves"></use></svg></span>
+            <span class="nav-label">存档管理</span>
           </a>
         </div>
         <div class="nav-group" role="group" aria-label="网络管理">
@@ -744,6 +757,7 @@
               <button id="ps5-tab-catalog" class="ps5-tab" type="button" role="tab" aria-label="插件库" aria-selected="true" aria-controls="ps5-panel-catalog" data-ps5-tab="catalog">插件库</button>
               <button id="ps5-tab-running" class="ps5-tab" type="button" role="tab" aria-label="运行中" aria-selected="false" aria-controls="ps5-panel-running" tabindex="-1" data-ps5-tab="running">运行中</button>
               <button id="ps5-tab-autoload" class="ps5-tab" type="button" role="tab" aria-label="自动加载" aria-selected="false" aria-controls="ps5-panel-autoload" tabindex="-1" data-ps5-tab="autoload">自动加载</button>
+              <button id="ps5-tab-account" class="ps5-tab" type="button" role="tab" aria-label="账号与假登录" aria-selected="false" aria-controls="ps5-panel-account" tabindex="-1" data-ps5-tab="account">账号与假登录</button>
             </div>
 
             <div id="ps5-panel-catalog" class="ps5-panel" role="tabpanel" aria-labelledby="ps5-tab-catalog">
@@ -832,6 +846,73 @@
                     <span class="button-label">保存</span>
                   </button>
                 </div>
+              </div>
+            </div>
+
+            <div id="ps5-panel-account" class="ps5-panel" role="tabpanel" aria-labelledby="ps5-tab-account" hidden>
+              <div class="files-toolbar">
+                <p class="field-help">新越狱未登录 PSN 的主机，按顺序完成「① 离线激活账号 → ② 备份并假登录 PSN → ③ 重启 PS5」后即可开启遥控游玩并配对管家（需运行 tom-ps5-usbnet 0.4.3+）。</p>
+                <button id="ps5-account-refresh" class="button button-secondary button-small" type="button">
+                  <span class="spinner" aria-hidden="true" hidden></span>
+                  <span class="button-label">刷新账号</span>
+                </button>
+              </div>
+              <p id="ps5-account-readiness" class="banner" role="status"></p>
+              <p id="ps5-account-slot-warn" class="banner banner-warning" role="status" hidden></p>
+              <p id="ps5-account-no-backup" class="banner banner-warning" role="status" hidden>检测到该账号带有 np-fake-signin 模板生日（1983-04-12）且主机上没有备份记录。如果打开游戏提示需要暂时停用主机限制，请到 PS5「设置 → 家人和家长控制 → PS5 主机限制」（默认密码 0000）解除限制。</p>
+              <p id="ps5-account-error" class="banner banner-error" role="alert" hidden></p>
+              <p id="ps5-account-notice" class="banner banner-success" role="status" hidden></p>
+
+              <div class="cs-nas-card">
+                <div class="cs-jobs-head">
+                  <strong>步骤 1：离线激活账号（赋予 64 位 Account ID）</strong>
+                  <label class="cs-inline-check" for="ps5-account-custom-id">
+                    <span>自定义 ID（留空自动派生）：</span>
+                    <input id="ps5-account-custom-id" class="mono" type="text" maxlength="18" autocomplete="off" spellcheck="false" placeholder="如 0x1122334455667788">
+                  </label>
+                </div>
+                <div class="table-wrap" role="region" aria-label="主机账号槽位" tabindex="0">
+                  <table class="cs-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">槽位</th>
+                        <th scope="col">用户名</th>
+                        <th scope="col">Account ID</th>
+                        <th scope="col">状态</th>
+                        <th scope="col">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="ps5-account-slots-body"><tr><td colspan="5" class="empty-state">切换到本页签后读取主机账号…</td></tr></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="cs-nas-card">
+                <div class="cs-jobs-head">
+                  <strong>步骤 2：假登录 PSN（earthonion / np-fake-signin）</strong>
+                  <span id="ps5-np-facts" class="field-help mono"></span>
+                </div>
+                <p id="ps5-np-payload-info" class="field-help"></p>
+                <input id="ps5-np-upload-input" type="file" accept=".elf,.bin" hidden>
+                <div class="cs-row-actions">
+                  <button id="ps5-np-signin" class="button button-primary button-small" type="button" disabled>
+                    <span class="spinner" aria-hidden="true" hidden></span>
+                    <span class="button-label">备份并执行假登录 PSN</span>
+                  </button>
+                  <button id="ps5-np-undo" class="button button-secondary button-small" type="button" hidden>
+                    <span class="spinner" aria-hidden="true" hidden></span>
+                    <span class="button-label">撤销假登录</span>
+                  </button>
+                  <button id="ps5-np-fetch" class="button button-secondary button-small" type="button">
+                    <span class="spinner" aria-hidden="true" hidden></span>
+                    <span class="button-label">从 GitHub 下载</span>
+                  </button>
+                  <button id="ps5-np-upload-btn" class="button button-secondary button-small" type="button">
+                    <span class="spinner" aria-hidden="true" hidden></span>
+                    <span class="button-label">上传本地 .elf</span>
+                  </button>
+                </div>
+                <p class="footnote">执行前会自动备份主机全部 22 项 NP 注册表与 auth.dat / config.dat；执行完成后请重启 PS5，再重新越狱并点击主机卡片的「配对唤醒」。</p>
               </div>
             </div>
           </section>
@@ -1027,6 +1108,327 @@
             <ul id="library-grid" class="library-grid" aria-label="游戏列表"></ul>
             <p id="library-empty" class="empty-state" hidden>没有找到游戏。</p>
             <p id="library-apps-note" class="field-help">通过 PKG 安装的游戏由主机 tom-ps5-usbnet 列出；不可用时这里只显示扫描路径里的游戏。</p>
+          </section>
+        </section>
+
+        <section id="view-cheats" class="view" data-section="cheats" hidden>
+          <section class="card" aria-labelledby="cheats-title">
+            <header class="card-head">
+              <div>
+                <h2 id="cheats-title">金手指管理 <button class="help-tip" type="button" data-help="cheats"></button></h2>
+                <p id="cheats-summary" class="card-sub">管理 PS5 /data/etaHEN/cheats 目录，支持在线社区库一键安装与 NAS 备份恢复。</p>
+              </div>
+              <div class="cs-head-actions">
+                <button id="cheats-upload-btn" class="button button-primary button-small" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg>
+                  <span class="spinner" aria-hidden="true" hidden></span>
+                  <span class="button-label">上传金手指</span>
+                </button>
+                <button id="cheats-download-all" class="button button-secondary button-small" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
+                  <span class="button-label">导出全部 ZIP</span>
+                </button>
+                <button id="cheats-refresh" class="button button-secondary button-small" type="button">
+                  <span class="spinner" aria-hidden="true" hidden></span>
+                  <span class="button-label">刷新</span>
+                </button>
+              </div>
+            </header>
+
+            <input id="cheats-upload-input" type="file" accept=".json,.shn,.mc4,.zip" hidden>
+
+            <div id="cheats-host-bar" class="cs-inline-bar" hidden>
+              <label for="cheats-host-select">PS5 主机</label>
+              <select id="cheats-host-select"></select>
+              <button id="cheats-host-connect" class="button button-primary button-small" type="button">
+                <span class="spinner" aria-hidden="true" hidden></span>
+                <span class="button-label">连接主机</span>
+              </button>
+              <span class="field-help">未连接 PS5 时仍可浏览在线社区库与 NAS 备份。</span>
+            </div>
+
+            <div class="cs-nas-card" aria-label="金手指 NAS 备份设置">
+              <div class="cs-nas-grid">
+                <div class="field-group">
+                  <label for="cheats-nas-select">备份到的 NAS</label>
+                  <select id="cheats-nas-select"><option value="">请先在「PS5 文件 → NAS 存储」添加 NAS</option></select>
+                </div>
+                <div class="field-group">
+                  <label for="cheats-nas-path">NAS 路径</label>
+                  <div class="cs-path-row">
+                    <input id="cheats-nas-path" class="mono" type="text" value="/ps5-cheats-backup" autocomplete="off" spellcheck="false" placeholder="/ps5-cheats-backup">
+                    <button id="cheats-nas-browse" class="button button-secondary button-small" type="button">浏览 NAS</button>
+                  </div>
+                </div>
+                <div class="field-group">
+                  <label for="cheats-nas-mode">备份方式</label>
+                  <select id="cheats-nas-mode">
+                    <option value="zip">ZIP 快照（单文件归档）</option>
+                    <option value="mirror">目录镜像（json/shn/mc4）</option>
+                  </select>
+                </div>
+                <div class="cs-nas-actions">
+                  <button id="cheats-nas-save-cfg" class="button button-secondary button-small" type="button">保存路径</button>
+                  <button id="cheats-nas-backup-all" class="button button-primary button-small" type="button">
+                    <span class="spinner" aria-hidden="true" hidden></span>
+                    <span class="button-label">备份全部到 NAS</span>
+                  </button>
+                </div>
+              </div>
+              <p id="cheats-last-backup" class="field-help"></p>
+            </div>
+
+            <div class="segmented cs-tabs" role="tablist" aria-label="金手指视图切换">
+              <button id="cheats-tab-console" class="segment" type="button" role="tab" aria-selected="true" data-cheats-tab="console">主机金手指</button>
+              <button id="cheats-tab-repos" class="segment" type="button" role="tab" aria-selected="false" data-cheats-tab="repos">在线社区库</button>
+              <button id="cheats-tab-nas" class="segment" type="button" role="tab" aria-selected="false" data-cheats-tab="nas">NAS 备份与恢复</button>
+            </div>
+
+            <p id="cheats-error" class="banner banner-error" role="alert" hidden></p>
+
+            <div id="cheats-pane-console" class="cs-pane">
+              <div class="files-toolbar">
+                <label class="files-search" for="cheats-console-search">
+                  <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+                  <input id="cheats-console-search" type="search" placeholder="搜索游戏名、编号或文件名" autocomplete="off" spellcheck="false">
+                </label>
+                <select id="cheats-console-format" aria-label="按格式筛选">
+                  <option value="">全部格式</option>
+                  <option value="json">JSON</option>
+                  <option value="shn">SHN</option>
+                  <option value="mc4">MC4</option>
+                </select>
+              </div>
+              <div id="cheats-console-list" class="cs-game-list" aria-live="polite">
+                <p class="empty-state">正在读取主机金手指…</p>
+              </div>
+            </div>
+
+            <div id="cheats-pane-repos" class="cs-pane" hidden>
+              <div class="files-toolbar cs-repo-toolbar">
+                <label class="files-search" for="cheats-repo-search">
+                  <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+                  <input id="cheats-repo-search" type="search" placeholder="输入游戏中文/英文名或编号（如 PPSA01342 / CUSA00900）" autocomplete="off" spellcheck="false">
+                </label>
+                <select id="cheats-repo-format" aria-label="金手指格式">
+                  <option value="">全部格式</option>
+                  <option value="json">JSON</option>
+                  <option value="shn">SHN</option>
+                  <option value="mc4">MC4</option>
+                </select>
+                <select id="cheats-repo-source" aria-label="来源仓库">
+                  <option value="">全部社区仓库</option>
+                  <option value="etahen">etaHEN/PS5_Cheats</option>
+                  <option value="goldhen">GoldHEN_Cheat_Repository</option>
+                  <option value="henmix">HEN-Cheats-Collection</option>
+                </select>
+                <label class="nas-check cs-inline-check" for="cheats-repo-installed">
+                  <input id="cheats-repo-installed" type="checkbox">
+                  <span>仅显示主机已装游戏</span>
+                </label>
+                <button id="cheats-repo-go" class="button button-primary button-small" type="button">
+                  <span class="spinner" aria-hidden="true" hidden></span>
+                  <span class="button-label">搜索</span>
+                </button>
+                <button id="cheats-repo-refresh" class="button button-secondary button-small" type="button">
+                  <span class="spinner" aria-hidden="true" hidden></span>
+                  <span class="button-label">刷新索引</span>
+                </button>
+              </div>
+              <p id="cheats-repo-status" class="field-help" aria-live="polite">输入关键字或勾选「仅显示主机已装游戏」开始搜索。</p>
+              <div class="table-wrap" role="region" aria-label="社区金手指列表" tabindex="0">
+                <table class="cs-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">游戏 / 编号</th>
+                      <th scope="col">文件名</th>
+                      <th scope="col">版本</th>
+                      <th scope="col">格式</th>
+                      <th scope="col">来源仓库</th>
+                      <th scope="col">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="cheats-repo-body"><tr><td colspan="6" class="empty-state">点击「搜索」加载社区金手指索引。</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div id="cheats-pane-nas" class="cs-pane" hidden>
+              <div class="files-toolbar">
+                <span id="cheats-nas-list-title" class="field-help">查看所选 NAS 路径中的金手指备份。</span>
+                <button id="cheats-nas-refresh" class="button button-secondary button-small" type="button">
+                  <span class="spinner" aria-hidden="true" hidden></span>
+                  <span class="button-label">刷新 NAS 备份</span>
+                </button>
+              </div>
+              <div id="cheats-nas-mirror-card" class="cs-mirror-banner" hidden>
+                <div>
+                  <strong>检测到目录镜像备份</strong>
+                  <p id="cheats-nas-mirror-info" class="field-help"></p>
+                </div>
+                <button id="cheats-nas-restore-mirror" class="button button-primary button-small" type="button">
+                  <span class="spinner" aria-hidden="true" hidden></span>
+                  <span class="button-label">恢复镜像到 PS5</span>
+                </button>
+              </div>
+              <div class="table-wrap" role="region" aria-label="NAS 金手指备份列表" tabindex="0">
+                <table class="cs-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">备份文件</th>
+                      <th scope="col">范围</th>
+                      <th scope="col">大小</th>
+                      <th scope="col">时间</th>
+                      <th scope="col">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="cheats-nas-body"><tr><td colspan="5" class="empty-state">请选择 NAS 后查看备份。</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+
+            <p class="footnote">写入或恢复金手指到 /data/etaHEN/cheats 后，需要在 PS5 的 etaHEN 菜单里重新加载金手指才能生效。社区仓库索引每小时缓存一次。</p>
+          </section>
+        </section>
+
+        <section id="view-saves" class="view" data-section="saves" hidden>
+          <section class="card" aria-labelledby="saves-title">
+            <header class="card-head">
+              <div>
+                <h2 id="saves-title">存档管理 <button class="help-tip" type="button" data-help="saves"></button></h2>
+                <p id="saves-summary" class="card-sub">管理 PS5 / PS4 全部用户存档，支持批量备份到 NAS、保留历史版本与安全恢复。</p>
+              </div>
+              <div class="cs-head-actions">
+                <button id="saves-backup-selected" class="button button-primary button-small" type="button" disabled>
+                  <span class="spinner" aria-hidden="true" hidden></span>
+                  <span class="button-label">备份所选到 NAS</span>
+                </button>
+                <button id="saves-backup-all" class="button button-secondary button-small" type="button" disabled>
+                  <span class="spinner" aria-hidden="true" hidden></span>
+                  <span class="button-label">备份全部</span>
+                </button>
+                <button id="saves-refresh" class="button button-secondary button-small" type="button">
+                  <span class="spinner" aria-hidden="true" hidden></span>
+                  <span class="button-label">刷新</span>
+                </button>
+              </div>
+            </header>
+
+            <div class="cs-inline-bar">
+              <label for="saves-host-select">PS5 主机</label>
+              <select id="saves-host-select"><option value="">尚未发现主机</option></select>
+              <span id="saves-transport-chip" class="state-chip" data-tone="neutral">等待检测</span>
+              <span id="saves-ftp-hint" class="field-help"></span>
+            </div>
+
+            <div class="cs-nas-card" aria-label="存档 NAS 备份设置">
+              <div class="cs-nas-grid saves-nas-grid">
+                <div class="field-group">
+                  <label for="saves-nas-select">备份到的 NAS</label>
+                  <select id="saves-nas-select"><option value="">请先在「PS5 文件 → NAS 存储」添加 NAS</option></select>
+                </div>
+                <div class="field-group">
+                  <label for="saves-nas-path">NAS 备份目录</label>
+                  <div class="cs-path-row">
+                    <input id="saves-nas-path" class="mono" type="text" value="/ps5-saves-backup" autocomplete="off" spellcheck="false" placeholder="/ps5-saves-backup">
+                    <button id="saves-nas-browse" class="button button-secondary button-small" type="button">浏览 NAS</button>
+                  </div>
+                </div>
+                <div class="field-group">
+                  <label for="saves-nas-layout">归档结构</label>
+                  <select id="saves-nas-layout">
+                    <option value="by_game">按游戏（/游戏编号/…）</option>
+                    <option value="by_user">按用户（/用户ID/PS5|PS4/游戏编号/…）</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="saves-nas-keep">保留版本数</label>
+                  <input id="saves-nas-keep" class="mono" type="number" min="1" max="50" value="5" inputmode="numeric">
+                </div>
+                <div class="cs-nas-actions">
+                  <button id="saves-nas-save-cfg" class="button button-secondary button-small" type="button">保存设置</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="saves-jobs-panel" class="cs-jobs-panel" hidden aria-live="polite">
+              <div class="cs-jobs-head">
+                <strong>存档后台任务</strong>
+                <span id="saves-jobs-sub" class="field-help"></span>
+              </div>
+              <ul id="saves-jobs-list" class="cs-jobs-list"></ul>
+            </div>
+
+            <div class="segmented cs-tabs" role="tablist" aria-label="存档视图切换">
+              <button id="saves-tab-console" class="segment" type="button" role="tab" aria-selected="true" data-saves-tab="console">主机存档</button>
+              <button id="saves-tab-nas" class="segment" type="button" role="tab" aria-selected="false" data-saves-tab="nas">NAS 存档备份</button>
+            </div>
+
+            <p id="saves-error" class="banner banner-error" role="alert" hidden></p>
+
+            <div id="saves-pane-console" class="cs-pane">
+              <div class="files-toolbar">
+                <label class="files-search" for="saves-console-search">
+                  <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+                  <input id="saves-console-search" type="search" placeholder="搜索游戏名、游戏编号或用户 ID" autocomplete="off" spellcheck="false">
+                </label>
+                <select id="saves-user-filter" aria-label="按用户筛选">
+                  <option value="">全部用户</option>
+                </select>
+                <select id="saves-platform-filter" aria-label="按平台筛选">
+                  <option value="">全部平台</option>
+                  <option value="ps5">仅 PS5</option>
+                  <option value="ps4">仅 PS4</option>
+                </select>
+                <span id="saves-selected-count" class="field-help"></span>
+              </div>
+              <div class="table-wrap" role="region" aria-label="主机存档列表" tabindex="0">
+                <table class="cs-table">
+                  <thead>
+                    <tr>
+                      <th scope="col" class="check-cell"><input id="saves-select-all" type="checkbox" aria-label="全选当前列表"></th>
+                      <th scope="col">游戏 / 编号</th>
+                      <th scope="col">平台</th>
+                      <th scope="col">用户 ID</th>
+                      <th scope="col">大小</th>
+                      <th scope="col">最近 NAS 备份</th>
+                      <th scope="col">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="saves-console-body"><tr><td colspan="7" class="empty-state">正在读取主机存档…</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div id="saves-pane-nas" class="cs-pane" hidden>
+              <div class="files-toolbar">
+                <label class="files-search" for="saves-nas-search">
+                  <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+                  <input id="saves-nas-search" type="search" placeholder="搜索 NAS 备份中的游戏名、编号或用户 ID" autocomplete="off" spellcheck="false">
+                </label>
+                <button id="saves-nas-refresh" class="button button-secondary button-small" type="button">
+                  <span class="spinner" aria-hidden="true" hidden></span>
+                  <span class="button-label">刷新 NAS 备份</span>
+                </button>
+              </div>
+              <div class="table-wrap" role="region" aria-label="NAS 存档备份列表" tabindex="0">
+                <table class="cs-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">游戏 / 编号</th>
+                      <th scope="col">平台</th>
+                      <th scope="col">用户 ID</th>
+                      <th scope="col">备份时间</th>
+                      <th scope="col">大小</th>
+                      <th scope="col">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="saves-nas-body"><tr><td colspan="6" class="empty-state">请选择 NAS 后查看存档备份。</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+
+            <p class="footnote">恢复存档前请务必先关闭主机上对应的游戏；恢复时默认会先把主机当前存档备份为 *_beforerestore.zip 保护副本，防止误覆盖。</p>
           </section>
         </section>
 
@@ -1404,6 +1806,8 @@
       </header>
       <nav class="mobile-more-nav" aria-label="更多功能导航">
         <a class="more-link" href="#/library" data-section="library">游戏库</a>
+        <a class="more-link" href="#/cheats" data-section="cheats">金手指管理</a>
+        <a class="more-link" href="#/saves" data-section="saves">存档管理</a>
         <a class="more-link" href="#/policy" data-section="policy">访问策略</a>
         <a class="more-link" href="#/repository" data-section="repository">插件仓库<span class="tag" data-badge="repository" hidden></span></a>
         <a class="more-link" href="#/settings" data-section="settings">设置</a>
@@ -1780,6 +2184,7 @@
         </div>
         <p id="ps5-pair-status" class="upload-status" role="status"></p>
         <p id="ps5-pair-error" class="field-error" role="alert" hidden></p>
+        <p class="field-help">新越狱主机从未登录过 PSN？<button id="ps5-pair-go-account" class="button button-secondary button-small" type="button">前往「账号与假登录」完成离线激活与假登录 →</button></p>
       </div>
       <div class="dialog-actions">
         <button id="ps5-pair-cancel" class="button button-secondary" type="button">取消</button>
@@ -2143,6 +2548,140 @@
       <button id="files-host-confirm" class="button button-primary" type="button" aria-label="连接所选主机的文件服务">
         <span class="spinner" aria-hidden="true" hidden></span>
         <span class="button-label">连接</span>
+      </button>
+    </div>
+  </dialog>
+
+  <dialog id="nas-dir-picker-dialog" class="dialog dialog-wide" aria-labelledby="nas-dir-picker-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="dialog-content">
+      <h2 id="nas-dir-picker-title">选择 NAS 备份目录</h2>
+      <p id="nas-dir-picker-sub" class="dialog-subtitle"></p>
+      <div class="cs-picker-bar">
+        <button id="nas-dir-picker-up" class="button button-secondary button-small" type="button">上一级</button>
+        <input id="nas-dir-picker-path" class="mono" type="text" autocomplete="off" spellcheck="false" aria-label="当前路径">
+        <button id="nas-dir-picker-go" class="button button-secondary button-small" type="button">打开</button>
+      </div>
+      <div id="nas-dir-picker-list" class="files-dest-list" role="listbox" aria-label="NAS 子文件夹"></div>
+      <p id="nas-dir-picker-note" class="field-help"></p>
+      <p id="nas-dir-picker-error" class="field-error" role="alert" hidden></p>
+    </div>
+    <div class="dialog-actions">
+      <button id="nas-dir-picker-cancel" class="button button-secondary" type="button">取消</button>
+      <button id="nas-dir-picker-choose" class="button button-primary" type="button">选择此目录</button>
+    </div>
+  </dialog>
+
+  <dialog id="cheats-detail-dialog" class="dialog dialog-wide" aria-labelledby="cheats-detail-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="dialog-content">
+      <h2 id="cheats-detail-title">金手指词条详情</h2>
+      <p id="cheats-detail-meta" class="dialog-subtitle"></p>
+      <p id="cheats-detail-note" class="banner" hidden></p>
+      <ul id="cheats-detail-mods" class="cs-mods-list"></ul>
+    </div>
+    <div class="dialog-actions">
+      <button id="cheats-detail-close" class="button button-primary" type="button">关闭</button>
+    </div>
+  </dialog>
+
+  <dialog id="cheats-delete-dialog" class="dialog" aria-labelledby="cheats-delete-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="dialog-content">
+      <h2 id="cheats-delete-title">删除金手指？</h2>
+      <p id="cheats-delete-desc" class="dialog-subtitle"></p>
+      <p id="cheats-delete-error" class="field-error" role="alert" hidden></p>
+    </div>
+    <div class="dialog-actions">
+      <button id="cheats-delete-cancel" class="button button-secondary" type="button">取消</button>
+      <button id="cheats-delete-confirm" class="button button-danger" type="button">
+        <span class="spinner" aria-hidden="true" hidden></span>
+        <span class="button-label">确认删除</span>
+      </button>
+    </div>
+  </dialog>
+
+  <dialog id="saves-files-dialog" class="dialog dialog-wide" aria-labelledby="saves-files-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="dialog-content">
+      <h2 id="saves-files-title">存档内文件</h2>
+      <p id="saves-files-meta" class="dialog-subtitle"></p>
+      <p id="saves-files-error" class="field-error" role="alert" hidden></p>
+      <div class="table-wrap cs-dialog-table">
+        <table class="cs-table">
+          <thead><tr><th scope="col">文件</th><th scope="col">大小</th></tr></thead>
+          <tbody id="saves-files-body"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="dialog-actions">
+      <button id="saves-files-download" class="button button-secondary" type="button">下载 ZIP</button>
+      <button id="saves-files-close" class="button button-primary" type="button">关闭</button>
+    </div>
+  </dialog>
+
+  <dialog id="saves-restore-dialog" class="dialog dialog-wide" aria-labelledby="saves-restore-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <form id="saves-restore-form" class="dialog-content" novalidate>
+      <h2 id="saves-restore-title">从 NAS 恢复存档到 PS5</h2>
+      <p id="saves-restore-meta" class="dialog-subtitle"></p>
+      <p class="banner banner-warning">恢复前请务必先在 PS5 上关闭对应游戏，否则游戏退出时可能覆盖刚恢复的存档。</p>
+      <div class="field-group">
+        <label for="saves-restore-user">恢复到目标用户 ID（8 位十六进制）</label>
+        <input id="saves-restore-user" class="mono" type="text" maxlength="8" autocomplete="off" spellcheck="false" list="saves-user-datalist" placeholder="例如 10000000">
+        <datalist id="saves-user-datalist"></datalist>
+      </div>
+      <div class="nas-checks">
+        <label class="nas-check" for="saves-restore-safety">
+          <input id="saves-restore-safety" type="checkbox" checked>
+          <span>恢复前自动把主机当前存档备份到 NAS（生成 *_beforerestore.zip 保护副本）</span>
+        </label>
+      </div>
+      <p id="saves-restore-error" class="field-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button id="saves-restore-cancel" class="button button-secondary" type="button">取消</button>
+        <button id="saves-restore-confirm" class="button button-primary" type="submit">
+          <span class="spinner" aria-hidden="true" hidden></span>
+          <span class="button-label">开始恢复</span>
+        </button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="saves-copy-dialog" class="dialog" aria-labelledby="saves-copy-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <form id="saves-copy-form" class="dialog-content" novalidate>
+      <h2 id="saves-copy-title">跨用户复制存档</h2>
+      <p id="saves-copy-meta" class="dialog-subtitle"></p>
+      <div class="field-group">
+        <label for="saves-copy-user">目标用户 ID（8 位十六进制）</label>
+        <input id="saves-copy-user" class="mono" type="text" maxlength="8" autocomplete="off" spellcheck="false" list="saves-user-datalist" placeholder="例如 10000001">
+      </div>
+      <p class="field-help">把存档文件复制到同一台 PS5 的另一个本地用户目录；加密账号存档能否加载取决于主机本地账号绑定情况。</p>
+      <p id="saves-copy-error" class="field-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button id="saves-copy-cancel" class="button button-secondary" type="button">取消</button>
+        <button id="saves-copy-confirm" class="button button-primary" type="submit">
+          <span class="spinner" aria-hidden="true" hidden></span>
+          <span class="button-label">开始复制</span>
+        </button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="saves-delete-dialog" class="dialog" aria-labelledby="saves-delete-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="dialog-content">
+      <h2 id="saves-delete-title">永久删除主机存档？</h2>
+      <p id="saves-delete-desc" class="dialog-subtitle"></p>
+      <p class="banner banner-warning">删除后无法从主机直接恢复，建议先备份到 NAS。</p>
+      <p id="saves-delete-error" class="field-error" role="alert" hidden></p>
+    </div>
+    <div class="dialog-actions">
+      <button id="saves-delete-cancel" class="button button-secondary" type="button">取消</button>
+      <button id="saves-delete-confirm" class="button button-danger" type="button">
+        <span class="spinner" aria-hidden="true" hidden></span>
+        <span class="button-label">确认删除</span>
       </button>
     </div>
   </dialog>

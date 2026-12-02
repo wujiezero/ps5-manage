@@ -446,10 +446,14 @@ function startLogs() {
   else scheduleLogs();
 }
 
-function stopLogs() {
-  logs.active = false;
+function stopLogsTimer() {
   clearTimeout(logs.timer);
   logs.timer = null;
+}
+
+function stopLogs() {
+  logs.active = false;
+  stopLogsTimer();
 }
 
 function scheduleLogs() {

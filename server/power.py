@@ -39,7 +39,7 @@ class PowerError(RuntimeError):
 _HINTS = (
     ('rp_off', '主机未开启遥控游玩：在 PS5 设置 › 系统 › 遥控游玩 中打开「启用遥控游玩」'),
     ('remote play', '主机未开启遥控游玩，或该用户未允许遥控游玩'),
-    ('pending', '主机仍在显示配对 PIN，请重试'),
+    ('pending', '主机仍在显示配对 PIN 或拒绝了配对请求（若刚完成离线激活/假登录请先重启 PS5 并登录该用户后重试）'),
     ('in_use', '主机正在被另一个遥控游玩会话占用：先关闭它'),
     ('pin', '配对 PIN 不正确或已过期：在 PS5 设置 › 系统 › 遥控游玩 › 链接装置 获取新的 8 位数字'),
     ('not paired', '没有这台主机的配对信息，请先配对'),
@@ -54,7 +54,7 @@ _HINTS = (
 # unrelated console text shadow the real cause.
 _RP_MESSAGES = {
     'pin': '配对 PIN 不正确或已过期：在 PS5 设置 › 系统 › 遥控游玩 › 链接装置 获取新的 8 位数字',
-    'pending': '主机仍在显示配对 PIN，请重试',
+    'pending': '主机仍在显示配对 PIN 或拒绝了配对请求：若刚做完离线激活/假登录，请先重启 PS5、重新越狱并登录该用户后再重试',
     'in_use': '主机正在被另一个遥控游玩会话占用：先关闭它',
     'refused': '主机拒绝了遥控游玩请求',
     'timeout': '连接主机超时：请确认主机在线且与本服务同一网段',
@@ -169,10 +169,10 @@ class PowerManager:
     # -- pairing --
     def pair(self, ip, pin=None, account_id=None):
         ip = self.validate_ip(ip)
-        reply = ddp_search([ip], timeout=1.5).get(ip)
-        if not reply or reply.get('state') != 'on':
-            raise PowerError('配对需要主机处于开机状态')
         if pin:
+            reply = ddp_search([ip], timeout=1.5).get(ip)
+            if not reply or reply.get('state') != 'on':
+                raise PowerError('配对需要主机处于开机状态')
             digits = re.sub(r'[\s-]', '', str(pin))
             if not (digits.isdigit() and len(digits) == 8):
                 raise ValueError('PIN 是 PS5 屏幕上显示的 8 位数字')
@@ -196,7 +196,19 @@ class PowerManager:
             raise PowerError(rp_friendly(exc)) from exc
 
     def _pair_with_helper(self, ip):
-        """PIN from the console itself through usbnet; up to 3 tries while it stays pending."""
+        """PIN from the console itself through usbnet; up to 3 tries while it stays pending.
+
+        Do not gate on DDP beforehand: when Remote Play is still off on the PS5,
+        DDP does not answer, and /mgmt/rp/pin is what enables Remote Play first.
+        """
+        try:
+            self.usbnet.require(ip, 'rp_pin')
+        except UsbnetError as exc:
+            if exc.code == 'unreachable':
+                reply = ddp_search([ip], timeout=1.0).get(ip)
+                if reply and reply.get('state') == 'standby':
+                    raise PowerError('配对需要主机处于开机状态（当前处于待机）') from exc
+            raise PowerError(friendly(str(exc))) from exc
         last_error = None
         for _attempt in range(3):
             try:

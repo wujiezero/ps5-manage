@@ -9,16 +9,21 @@ import posixpath
 import re
 import sqlite3
 import tempfile
+import threading
 import time
 import zipfile
 from io import BytesIO
 
 from usbnet import UsbnetError
 
-TITLE = re.compile(r'(?:CUSA|PPSA|PCAS|PCJS|PLAS|PLJS)\d{5}\Z')
+_GAME_PREFIXES = (
+    'CUSA|PPSA|PLAS|PCAS|PLJS|PCJS|PLJM|PCJM|PCKS|PLKS|'
+    'ELAS|ECAS|ELJS|ECJS|ELJM|ECJM|ELKS|ECKS'
+)
+TITLE = re.compile(rf'(?:{_GAME_PREFIXES})\d{{5}}\Z')
 _CHEAT_FORMATS = ('json', 'shn', 'mc4')
 _CHEAT_EXT = re.compile(r'\.(json|shn|mc4)\Z', re.I)
-_TITLE_IN_NAME = re.compile(r'(?:CUSA|PPSA|PCAS|PCJS|PLAS|PLJS)\d{5}', re.I)
+_TITLE_IN_NAME = re.compile(rf'(?:{_GAME_PREFIXES})\d{{5}}', re.I)
 _VERSION_IN_NAME = re.compile(r'(?:[_\-.]v?)(\d+(?:\.\d+){1,2})(?:[_\-.]|\Z)', re.I)
 
 
@@ -241,16 +246,21 @@ def _usb_error(exc, prefix=''):
 class GameServices:
     """Same interface as before, transported over tom-ps5-usbnet."""
 
+    APPDB_CACHE_TTL = 30.0
+
     def __init__(self, usbnet, poll_interval=2.0, poll_timeout=300.0):
         self.usbnet = usbnet
         self.poll_interval = max(0.0, float(poll_interval))
         self.poll_timeout = max(0.1, float(poll_timeout))
+        self._appdb_lock = threading.Lock()
+        self._appdb_cache = {}     # (host, frozenset(missing)) -> (ts, list)
 
-    def preflight(self, host):
+    def preflight(self, host, feature='apps'):
         try:
-            self.usbnet.require(host, 'apps')
+            self.usbnet.require(host, feature)
         except UsbnetError as exc:
-            raise GameServiceError('需要 PS5 上运行 tom-ps5-usbnet 0.4.0+：' + str(exc)) from exc
+            min_ver = '0.4.1+' if feature == 'pkg_url' else '0.4.0+'
+            raise GameServiceError(f'需要 PS5 上运行 tom-ps5-usbnet {min_ver}：{exc}') from exc
 
     def register(self, host, game):
         title, path = game.get('title', ''), game.get('path', '')
@@ -274,8 +284,14 @@ class GameServices:
                 'path': path, 'used_nullfs': bool(result.get('used_nullfs'))}
 
     # -- installed titles, plus FW 13.x app.db additions --
-    def _appdb_additions(self, host, listed, app_dirs):
+    def _appdb_additions(self, host, listed, missing_dirs):
         """FW 13.x titles from homebrew installers have no /user/appmeta: find them in app.db."""
+        cache_key = (host, frozenset(missing_dirs))
+        now = time.monotonic()
+        with self._appdb_lock:
+            cached = self._appdb_cache.get(cache_key)
+            if cached and now - cached[0] < self.APPDB_CACHE_TTL:
+                return [dict(item) for item in cached[1]]
         try:
             main = self.usbnet.request(host, 'GET', '/mgmt/appdb', raw=True, limit=64 << 20, timeout=30)
         except UsbnetError as exc:
@@ -302,8 +318,11 @@ class GameServices:
                     tables = [r[0] for r in conn.execute(
                         "SELECT name FROM sqlite_master WHERE type='table'")]
                     for table in tables:
+                        if not isinstance(table, str):
+                            continue
+                        quoted = table.replace('"', '""')
                         try:
-                            columns = [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')]
+                            columns = [r[1] for r in conn.execute(f'PRAGMA table_info("{quoted}")')]
                         except sqlite3.Error:
                             continue
                         if 'titleId' not in columns:
@@ -312,7 +331,7 @@ class GameServices:
                                          if c in columns), None)
                         select = '"titleId"' + (f', "{name_col}"' if name_col else '')
                         try:
-                            for row in conn.execute(f'SELECT {select} FROM "{table}"'):
+                            for row in conn.execute(f'SELECT {select} FROM "{quoted}"'):
                                 rows.append((row[0], row[1] if name_col and len(row) > 1 else None))
                         except sqlite3.Error:
                             continue
@@ -329,11 +348,15 @@ class GameServices:
                 continue
             if not APP_TITLE.fullmatch(title_id) or title_id.startswith('NPXS'):
                 continue
-            if title_id not in app_dirs:
+            if title_id not in missing_dirs:
                 continue
             seen.add(title_id)
             additions.append({'title': title_id, 'name': str(name or title_id), 'origin': 'pkg',
                               'source': '', 'image_backed': False, 'system': False})
+        with self._appdb_lock:
+            if len(self._appdb_cache) > 16:
+                self._appdb_cache.clear()
+            self._appdb_cache[cache_key] = (time.monotonic(), [dict(item) for item in additions])
         return additions
 
     def installed(self, host):
@@ -357,11 +380,16 @@ class GameServices:
                            'system': bool(item.get('system')) or item['title_id'].startswith('NPXS')})
         incomplete = bool(result.get('incomplete'))
         app_dirs = set(result.get('app_dirs') or [])
-        additions = self._appdb_additions(host, titles, app_dirs)
-        if additions is None:
-            incomplete = True
-        else:
-            titles.extend(additions)
+        known_ids = {t['title'] for t in titles}
+        missing_dirs = {tid for tid in app_dirs
+                        if isinstance(tid, str) and APP_TITLE.fullmatch(tid)
+                        and not tid.startswith('NPXS') and tid not in known_ids}
+        if missing_dirs:
+            additions = self._appdb_additions(host, titles, missing_dirs)
+            if additions is None:
+                incomplete = True
+            else:
+                titles.extend(additions)
         return {'titles': titles, 'incomplete': incomplete, 'registered_unavailable': False}
 
     def unregister(self, host, title):
@@ -420,7 +448,7 @@ class GameServices:
         try:
             self.usbnet.request(host, 'POST', '/mgmt/pkg/install', form=form, timeout=75)
         except UsbnetError as exc:
-            if exc.code == 'busy':
+            if exc.code in ('busy', 'job_running'):
                 return {'state': 'conflict', 'error_code': 'busy',
                         'error': 'PS5 上的 tom-ps5-usbnet 正在执行另一个任务'}
             if exc.code == 'bad_url':
