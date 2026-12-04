@@ -64,9 +64,10 @@ _REASONS = {
 class RemotePlayError(RuntimeError):
     """code: pin | pending | in_use | refused | timeout | unreachable | protocol"""
 
-    def __init__(self, code, message=''):
+    def __init__(self, code, message='', reason=''):
         super().__init__(message or code)
         self.code = code
+        self.reason = reason
 
 
 def _aes_cfb(key, iv, data, decrypt=False):
@@ -175,9 +176,17 @@ def _parse_body(body):
     return result
 
 
+def _regist_key_bytes(regist_key_hex):
+    """Decode regist_key hex and drop any NUL padding the console/client appended."""
+    raw = bytes.fromhex(str(regist_key_hex or '').strip())
+    return raw.split(b'\x00', 1)[0]
+
+
 def credential(regist_key_hex):
     """The DDP user-credential derived from a regist key (yes, really)."""
-    as_string = bytes.fromhex(regist_key_hex).decode('utf-8')
+    as_string = _regist_key_bytes(regist_key_hex).decode('utf-8').strip()
+    if not as_string:
+        raise ValueError('empty regist key')
     return str(int(as_string, 16))
 
 
@@ -292,9 +301,10 @@ def _rest_request(host, port, method, path, headers=None, body=b'', timeout=20, 
         raise
     if status >= 300:
         sock.close()
-        code = (response.headers.get('rp-application-reason') or '').lower().lstrip('0x')
+        raw_code = (response.headers.get('rp-application-reason') or '').strip().lower()
+        code = raw_code[2:] if raw_code.startswith('0x') else raw_code
         mapped = _REASONS.get(code, 'refused')
-        raise RemotePlayError(mapped, f'主机拒绝了遥控游玩请求（{status} {reason_text} {code}）')
+        raise RemotePlayError(mapped, f'主机拒绝了遥控游玩请求（{status} {reason_text} {code}）', reason=code)
     if not keep_socket:
         sock.close()
     return response
@@ -328,26 +338,32 @@ def _pad(data, expected=NONCE_LEN):
 
 
 def wake(host, regist_key_hex, port=WAKE_PORT):
-    """Send one DDP WAKEUP datagram."""
-    lines = [
-        'app-type:r',
-        'auth-type:R',
-        'client-type:vr',
-        'model:w',
-        f'user-credential:{credential(regist_key_hex)}',
-    ]
-    formatted = ''.join(f'{line}\n' for line in lines)
-    message = f'WAKEUP * HTTP/1.1\n{formatted}device-discovery-protocol-version:{DDP_VERSION_PS5}\n'
+    """Send one DDP WAKEUP datagram (chiaki-ng / ps5upload wire format with trailing NUL).
+
+    The PS5 standby responder expects a NUL-terminated datagram (`len + 1` bytes, matching
+    chiaki-ng and ps5upload); without the trailing NUL it can read past the packet and
+    ignore wakeups or wedge its standby responder.
+    """
+    message = (
+        'WAKEUP * HTTP/1.1\n'
+        'client-type:vr\n'
+        'auth-type:R\n'
+        'model:w\n'
+        'app-type:r\n'
+        f'user-credential:{credential(regist_key_hex)}\n'
+        f'device-discovery-protocol-version:{DDP_VERSION_PS5}\n'
+    ).encode('ascii') + b'\x00'
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        sock.sendto(message.encode('ascii'), (host, port))
+        sock.sendto(message, (host, port))
     finally:
         sock.close()
 
 
 def _session_init(host, port, regist_key_hex, timeout):
+    trimmed_key = _regist_key_bytes(regist_key_hex).hex()
     response = _rest_request(host, port, 'GET', '/sie/ps5/rp/sess/init',
-                             headers={'RP-RegistKey': regist_key_hex, 'RP-Version': RP_VERSION},
+                             headers={'RP-RegistKey': trimmed_key, 'RP-Version': RP_VERSION},
                              timeout=timeout)
     nonce_b64 = response.headers.get('rp-nonce')
     if not nonce_b64:
@@ -368,10 +384,11 @@ def _open_ctrl(host, port, regist_key_hex, rp_key, nonce, timeout):
     def encrypt(data):
         return base64.b64encode(codec.encode_buffer(data)).decode('ascii')
 
-    did = DID_PREFIX + bytes(16) + DID_SUFFIX
+    padded_key = _pad(_regist_key_bytes(regist_key_hex))
+    did = DID_PREFIX + hashlib.sha256(padded_key).digest()[:16] + DID_SUFFIX
     type_buffer = struct.pack('<i', 1)
     headers = {
-        'RP-Auth': encrypt(_pad(bytes.fromhex(regist_key_hex))),
+        'RP-Auth': encrypt(padded_key),
         'RP-Version': RP_VERSION,
         'RP-Did': encrypt(did),
         'RP-ControllerType': '3',
@@ -479,7 +496,9 @@ def sign_in(host, regist_key_hex, rp_key_hex, deadline, on_state=None, port=REST
                                           timeout=min(10.0, max(2.0, deadline - time.monotonic())))
             break
         except RemotePlayError as exc:
-            if exc.code in ('unreachable', 'timeout', 'closed') and time.monotonic() < deadline:
+            # A waking console may briefly return 0x80108bff while finishing boot.
+            transient = exc.code in ('unreachable', 'timeout', 'closed') or exc.reason == '80108bff'
+            if transient and time.monotonic() < deadline:
                 time.sleep(1.0)
                 continue
             raise

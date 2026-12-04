@@ -34,7 +34,7 @@ DDP_VERSION = '00030010'
 
 def parse_ddp(text):
     """Parse a Device Discovery Protocol reply (HTTP-like status + header lines)."""
-    lines = [line.strip() for line in str(text).replace('\r', '').split('\n') if line.strip()]
+    lines = [line.strip() for line in str(text).replace('\r', '').replace('\x00', '').split('\n') if line.strip()]
     if not lines or not lines[0].startswith('HTTP/'):
         return None
     parts = lines[0].split(' ', 2)
@@ -64,7 +64,7 @@ def ddp_search(targets, timeout=1.0):
     Works without any payload and while the console is in rest mode, which is
     exactly when every TCP service is gone. Returns {ip: parsed reply}.
     """
-    message = f'SRCH * HTTP/1.1\ndevice-discovery-protocol-version:{DDP_VERSION}\n'.encode()
+    message = f'SRCH * HTTP/1.1\ndevice-discovery-protocol-version:{DDP_VERSION}\n\x00'.encode('ascii')
     replies = {}
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

@@ -49,6 +49,7 @@ class FakeRp:
         self.register_results = []
         self.standby_calls = []
         self.wake_calls = []
+        self.events = []
         self.sign_in_result = 'signed_in'
         self.sign_in_error = None
 
@@ -70,8 +71,10 @@ class FakeRp:
 
     def wake(self, host, regist_key, port=9302):
         self.wake_calls.append(host)
+        self.events.append('wake')
 
     def sign_in(self, host, regist_key, rp_key, deadline, on_state=None, port=9295):
+        self.events.append('sign_in')
         if on_state:
             on_state('signing_in')
         if self.sign_in_error:
@@ -295,6 +298,7 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(job['state'], 'done')
         self.assertTrue(job['signed_in'])
         self.assertTrue(self.rp.wake_calls)     # DDP WAKEUP datagrams sent
+        self.assertEqual(self.rp.events[0], 'wake')  # WAKEUP goes out before sign_in dials TCP 9295
 
     def test_wake_job_failed_with_friendly_message(self):
         self.store.put(IP, 'ab' * 16, 'cd' * 16)

@@ -52,6 +52,9 @@ class CryptoVectorTests(unittest.TestCase):
         # regist key hex bytes -> utf-8 string -> parsed as hex integer -> decimal string
         key = '31323334353637383930616263646566'  # '1234567890abcdef' as bytes
         self.assertEqual(remoteplay.credential(key), str(int('1234567890abcdef', 16)))
+        # NUL-padded 16-byte form (as stored by ps5upload/chiaki) must strip trailing NULs
+        padded = '61316232633364340000000000000000'  # b'a1b2c3d4\x00...'
+        self.assertEqual(remoteplay.credential(padded), str(int('a1b2c3d4', 16)))
 
     def test_auth_codec_round_trip(self):
         server_nonce = bytes(range(16))
@@ -86,6 +89,7 @@ class FakeConsole:
         self.piggyback = piggyback
         self.plain_server_type = plain_server_type
         self.init_count = 0
+        self.init_keys = []
         self.ctrl_count = 0
         self.packets = []
         self.udp_seen = []
@@ -196,6 +200,7 @@ class FakeConsole:
                 self._handle_register(conn, body)
             elif path == '/sie/ps5/rp/sess/init':
                 self.init_count += 1
+                self.init_keys.append(headers.get('rp-registkey', ''))
                 if self.close_init:
                     conn.close()          # no reply at all: another session is active
                     return
@@ -206,6 +211,11 @@ class FakeConsole:
                 self.ctrl_count += 1
                 action = self.ctrl_plan[index] if index < len(self.ctrl_plan) else 'accept'
                 if action == 'reset':
+                    conn.close()
+                    return
+                if action == 'refuse_80108bff':
+                    self._reply(conn, status=403, reason='Forbidden',
+                                headers={'RP-Application-Reason': '0x80108bff'})
                     conn.close()
                     return
                 codec = remoteplay._AuthCodec(bytes.fromhex(self.rp_key), self.nonce)
@@ -382,22 +392,40 @@ class ConsoleTests(unittest.TestCase):
                                time.monotonic() + 4, port=console.port)
         self.assertEqual(ctx.exception.code, 'protocol')
 
+    def test_sign_in_retries_booting_80108bff_on_ctrl(self):
+        console = self.console(ctrl_plan=['refuse_80108bff', 'accept'])
+        result = remoteplay.sign_in('127.0.0.1', console.regist_key, console.rp_key,
+                                    time.monotonic() + 20, port=console.port)
+        self.assertEqual(result, 'signed_in')
+        self.assertEqual(console.init_count, 1)
+        self.assertEqual(console.ctrl_count, 2)
+
+    def test_session_init_strips_nul_padding_from_regist_key(self):
+        console = self.console()
+        padded = '61316232633364340000000000000000'
+        remoteplay._session_init('127.0.0.1', console.port, padded, timeout=5)
+        self.assertEqual(console.init_keys, ['6131623263336434'])
+
     def test_wakeup_exact_bytes(self):
         listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         listener.bind(('127.0.0.1', 0))
         listener.settimeout(3)
         self.addCleanup(listener.close)
-        regist_key = b'0123456789abcdef'.hex()
+        regist_key = b'a1b2c3d4'.hex()
         remoteplay.wake('127.0.0.1', regist_key, port=listener.getsockname()[1])
         data, _ = listener.recvfrom(1024)
         expected = ('WAKEUP * HTTP/1.1\n'
-                    'app-type:r\n'
-                    'auth-type:R\n'
                     'client-type:vr\n'
+                    'auth-type:R\n'
                     'model:w\n'
+                    'app-type:r\n'
                     f'user-credential:{remoteplay.credential(regist_key)}\n'
-                    'device-discovery-protocol-version:00030010\n').encode('ascii')
+                    'device-discovery-protocol-version:00030010\n').encode('ascii') + b'\x00'
         self.assertEqual(data, expected)
+        # NUL-padded 16-byte regist key produces the exact same WAKEUP datagram
+        remoteplay.wake('127.0.0.1', regist_key + '00' * 8, port=listener.getsockname()[1])
+        data2, _ = listener.recvfrom(1024)
+        self.assertEqual(data2, expected)
 
     def test_unreachable_host(self):
         # nothing listening on this port

@@ -296,19 +296,26 @@ class PowerManager:
         deadline = time.monotonic() + WAKE_TIMEOUT
         stop_waking = threading.Event()
         result = {}
+        wake_sent = threading.Event()
 
         def send_wakes():
+            attempt = 0
             while not stop_waking.is_set() and time.monotonic() < deadline:
                 try:
                     self.rp.wake(ip, keys['regist_key'])
                 except Exception as exc:
-                    logging.debug('wakeup datagram to %s failed: %s', ip, exc)
+                    logging.warning('wakeup datagram to %s failed: %s', ip, exc)
+                finally:
+                    wake_sent.set()
+                attempt += 1
                 reply = ddp_search([ip], timeout=0.8).get(ip)
                 if reply and reply.get('state') == 'on':
                     return
-                stop_waking.wait(2.0)
+                # Back off after the initial tries so a resting console is not flooded.
+                stop_waking.wait(2.0 if attempt < 3 else 5.0)
 
         def sign_in():
+            wake_sent.wait(2.0)
             try:
                 result['state'] = self.rp.sign_in(
                     ip, keys['regist_key'], keys['rp_key'], deadline,
@@ -331,7 +338,10 @@ class PowerManager:
                 if current.get('state') == 'waking':
                     self._update(ip, message='主机正在启动…')
             elif reply and reply['state'] == 'standby':
-                self._update(ip, message='主机正在启动…')
+                with self.lock:
+                    current = self.jobs.get(ip) or {}
+                if current.get('state') == 'waking':
+                    self._update(ip, message='已发送唤醒包，等待主机从待机启动…')
         stop_waking.set()
         if 'error' in result:
             exc = result['error']
