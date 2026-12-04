@@ -279,6 +279,46 @@ class GameServicesTests(unittest.TestCase):
                 self.assertEqual(result['state'], 'failed')
                 self.assertIn(needle, result['error'])
 
+    def test_package_install_decodes_the_sony_code(self):
+        """A refusal carries a code; the table borrowed from ps5upload says what it means."""
+        url = 'http://192.0.2.1:8090/p/abcdefghijklmnopqrstuvwx.pkg'
+        for detail, needle, shown in (('0x80a30004', '先安装本体', '0x80A30004'),
+                                      ('0x80a30011', '版本', '0x80A30011'),
+                                      ('0x80b21165', '没有公开含义', '0x80B21165')):
+            with self.subTest(detail=detail):
+                usb = FakeUsbnet({
+                    ('POST', '/mgmt/pkg/install'): {'ok': True},
+                    ('GET', '/fs/job'): [{'kind': 'pkg', 'state': 'failed',
+                                          'error': 'install_refused', 'detail': detail}],
+                })
+                result = GameServices(usb, poll_interval=0).package_install('192.0.2.5', {'url': url})
+                self.assertEqual(result['error_code'], 'install_refused')
+                self.assertIn(needle, result['error'])
+                self.assertEqual(result['sony_code'], shown)
+
+    def test_package_install_preserves_a_code_reported_after_transfer_starts(self):
+        usb = FakeUsbnet({
+            ('POST', '/mgmt/pkg/install'): {'ok': True},
+            ('GET', '/fs/job'): [{'kind': 'pkg', 'state': 'failed', 'done': 4096,
+                                  'error': 'install_failed', 'detail': '0x80b21165'}],
+        })
+        url = 'http://192.0.2.1:8090/p/abcdefghijklmnopqrstuvwx.pkg'
+        result = GameServices(usb, poll_interval=0).package_install('192.0.2.5', {'url': url})
+        self.assertEqual(result['sony_code'], '0x80B21165')
+        self.assertIn('0x80B21165', result['error'])
+        self.assertNotIn('开始下载前', result['error'])
+
+    def test_a_refusal_without_a_code_keeps_the_plain_wording(self):
+        usb = FakeUsbnet({
+            ('POST', '/mgmt/pkg/install'): {'ok': True},
+            ('GET', '/fs/job'): [{'kind': 'pkg', 'state': 'failed',
+                                  'error': 'install_refused', 'detail': ''}],
+        })
+        url = 'http://192.0.2.1:8090/p/abcdefghijklmnopqrstuvwx.pkg'
+        result = GameServices(usb, poll_interval=0).package_install('192.0.2.5', {'url': url})
+        self.assertIn('主机安装器拒绝了这个 PKG', result['error'])
+        self.assertEqual(result['sony_code'], '')
+
     def test_package_install_refuses_odd_urls(self):
         services = GameServices(FakeUsbnet(), poll_interval=0)
         for source in ({'url': 'file:///etc/passwd'}, {'url': 'http://evil.example/x.pkg'},

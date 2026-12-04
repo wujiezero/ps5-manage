@@ -127,6 +127,13 @@ class FakeClient:
         pass
 
 
+class RangeClient(FakeClient):
+    """The same fake tree, with the range read the PKG header pre-flight uses."""
+
+    def read_at(self, path, offset, size):
+        return self.tree[path][offset:offset + size]
+
+
 class FakePs5:
     """In-memory stand-in for FileProxy."""
 
@@ -816,6 +823,18 @@ class FakeInstaller:
         return dict(self.result)
 
 
+class ListingInstaller(FakeInstaller):
+    """FakeInstaller that can also say what the console has installed."""
+
+    def __init__(self, result, titles=(), incomplete=False):
+        super().__init__(result)
+        self.titles, self.incomplete = list(titles), incomplete
+
+    def installed(self, host):
+        return {'titles': [{'title': title} for title in self.titles],
+                'incomplete': self.incomplete, 'registered_unavailable': False}
+
+
 class PackageJobTests(unittest.TestCase):
     TREE = {'/': None, '/games': None, '/games/CUSA12345.pkg': b'P' * 4096,
             '/games/CUSA12345 cheat.zip': cheat_zip({'json/CUSA12345_01.00.json': '{}',
@@ -875,6 +894,13 @@ class PackageJobTests(unittest.TestCase):
         job = wait(manager, manager.start_package(self.ident, '/games/CUSA12345.pkg')['id'])
         self.assertEqual(job['state'], 'failed')
         self.assertIn('content id mismatch', job['error'])
+
+    def test_failed_install_exposes_the_sony_code_in_the_job(self):
+        manager = self.manager(FakeInstaller({'state': 'failed', 'error_code': 'install_failed',
+                                              'sony_code': '0x80B21165', 'error': '主机报告安装失败（0x80B21165）'}))
+        job = wait(manager, manager.start_package(self.ident, '/games/CUSA12345.pkg')['id'])
+        self.assertEqual(job['sony_code'], '0x80B21165')
+        self.assertIn(job['sony_code'], job['error'])
 
     def test_cancel_stops_the_install(self):
         manager = self.manager(FakeInstaller({}, wait_for_cancel=True))
@@ -979,6 +1005,87 @@ class PackageJobTests(unittest.TestCase):
         with self.assertRaises(NasError):
             manager.start_packages(self.ident, ['/games/ok.pkg', '/games/missing.pkg'])
         self.assertEqual(manager.snapshot(), [])
+
+    # -- what the package says it is, before Sony is asked (borrowed from ps5upload) --
+
+    PKG_CID = 'EP1004-PPSA38500_00-GRANDTHEFTAUTO00'
+
+    def pkg_bytes(self, flags=0x02020000, content_type=0x20, cid=PKG_CID, container_at=0x2000):
+        """A minimal FIH package: the fields the pre-flight reads, nothing else."""
+        blob = bytearray(container_at + 0x100)
+        blob[0:4] = b'\x7fFIH'
+        blob[0x58:0x60] = container_at.to_bytes(8, 'little')
+        blob[container_at:container_at + 4] = b'\x7fCNT'
+        blob[container_at + 0x10:container_at + 0x14] = (33).to_bytes(4, 'big')
+        raw = cid.encode()
+        blob[container_at + 0x40:container_at + 0x40 + len(raw)] = raw
+        blob[container_at + 0x74:container_at + 0x78] = content_type.to_bytes(4, 'big')
+        blob[container_at + 0x78:container_at + 0x7c] = flags.to_bytes(4, 'big')
+        return bytes(blob)
+
+    def ranged_manager(self, tree, installer):
+        return TransferManager(self.store, self.ps5, client_factory=lambda config: RangeClient(tree),
+                               game_services=installer, pkg_host=self.pkg, host='192.0.2.5')
+
+    def test_a_patch_for_a_game_that_is_not_installed_is_refused_before_streaming(self):
+        tree = {'/': None, '/games': None, '/games/GTA.pkg': self.pkg_bytes(flags=0x4A420000)}
+        installer = ListingInstaller({'state': 'done'}, titles=['CUSA00001', 'NPXS40001'])
+        manager = self.ranged_manager(tree, installer)
+        job = wait(manager, manager.start_package(self.ident, '/games/GTA.pkg')['id'])
+        self.assertEqual((job['state'], job['error_code']), ('failed', 'base_missing'))
+        self.assertIn('本体', job['error'])
+        self.assertEqual(installer.calls, [])
+        self.assertEqual(self.pkg.published, [])
+
+    def test_a_patch_can_follow_its_base_in_the_same_batch(self):
+        tree = {'/base.pkg': self.pkg_bytes(), '/update.pkg': self.pkg_bytes(flags=0x4A420000)}
+        installer = ListingInstaller({'state': 'done'}, titles=['CUSA00001'])
+        install = installer.package_install
+
+        def install_then_list_base(*args, **kwargs):
+            result = install(*args, **kwargs)
+            if kwargs.get('name') == 'base.pkg':
+                installer.titles.append('PPSA38500')
+            return result
+
+        installer.package_install = install_then_list_base
+        manager = self.ranged_manager(tree, installer)
+        jobs = manager.start_packages(self.ident, ['/base.pkg', '/update.pkg'])
+        self.assertEqual([wait(manager, job['id'])['state'] for job in jobs], ['done', 'done'])
+
+    def test_a_patch_over_its_base_is_queued_and_tagged(self):
+        tree = {'/': None, '/games': None, '/games/GTA.pkg': self.pkg_bytes(flags=0x4A420000)}
+        installer = ListingInstaller({'state': 'done', 'verdict': 'installed'}, titles=['PPSA38500'])
+        manager = self.ranged_manager(tree, installer)
+        job = wait(manager, manager.start_package(self.ident, '/games/GTA.pkg')['id'])
+        self.assertEqual((job['pkg_kind'], job['pkg_title'], job['pkg_content_id']),
+                         ('patch', 'PPSA38500', self.PKG_CID))
+        self.assertEqual(job['state'], 'done')
+
+    def test_an_incomplete_title_list_does_not_refuse_a_patch(self):
+        tree = {'/': None, '/games': None, '/games/GTA.pkg': self.pkg_bytes(flags=0x4A420000)}
+        manager = self.ranged_manager(tree, ListingInstaller({'state': 'done'}, titles=[], incomplete=True))
+        job = wait(manager, manager.start_package(self.ident, '/games/GTA.pkg')['id'])
+        self.assertEqual(job['state'], 'done')
+
+    def test_an_appledouble_companion_is_refused_by_name(self):
+        tree = {'/': None, '/games': None, '/games/._GTA.pkg': b'\x00\x05\x16\x07' + bytes(0x100)}
+        manager = self.ranged_manager(tree, FakeInstaller({'state': 'done'}))
+        with self.assertRaisesRegex(ValueError, '伴生'):
+            manager.start_package(self.ident, '/games/._GTA.pkg')
+        self.assertEqual(manager.snapshot(), [])
+
+    def test_a_file_whose_header_is_not_a_package_is_refused(self):
+        tree = {'/': None, '/games': None, '/games/fake.pkg': b'P' * 4096}
+        manager = self.ranged_manager(tree, FakeInstaller({'state': 'done'}))
+        with self.assertRaisesRegex(ValueError, '不是有效的 PKG'):
+            manager.start_package(self.ident, '/games/fake.pkg')
+
+    def test_a_source_that_cannot_read_a_range_is_still_installed(self):
+        """No header read is not a verdict on the package: the console still decides."""
+        manager = self.manager(FakeInstaller({'state': 'done', 'verdict': 'installed'}))
+        job = wait(manager, manager.start_package(self.ident, '/games/CUSA12345.pkg')['id'])
+        self.assertEqual((job['state'], job['pkg_kind']), ('done', ''))
 
     def test_start_extracts_validates_conflicts_space_and_queues_in_order(self):
         manager = self.manager(None)

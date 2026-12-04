@@ -29,12 +29,13 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import archive
+import pkg_ref
 import shutil
 import subprocess
 import sys
 import unrar
 from files import FileServiceError, VOLUME_PATTERN
-from game_services import TITLE, install_timeout, parse_cheat_zip, write_cheats
+from game_services import TITLE, GameServiceError, install_timeout, parse_cheat_zip, write_cheats
 from ftp_files import listing
 from migrate import Canceled as _Canceled, MigrationJobs
 from uninstall import UninstallJobs
@@ -472,6 +473,32 @@ def _quiet(action, *args):
 def _entry(path, name, is_dir, size=0, mtime=0):
     return {'name': name, 'path': posixpath.join(path, name) if path != '/' else '/' + name,
             'dir': bool(is_dir), 'size': 0 if is_dir else int(size or 0), 'mtime': int(mtime or 0)}
+
+
+def _read_pkg_ref(client, path, size):
+    """(ref, problem) for one package, read over the NAS client's range requests.
+
+    A source that cannot read a range returns no header at all; that is not a
+    verdict on the package, so the install is left to the console and `ref` is
+    None. Only bytes that were actually read and are not a package are a
+    `problem`.
+    """
+    read_at = getattr(client, 'read_at', None)
+    if read_at is None:
+        return None, None
+
+    def read(offset, length):
+        data = read_at(path, offset, length)
+        if data is None or len(data) < min(length, size - offset):
+            raise OSError('package range unavailable')
+        return data
+
+    try:
+        return pkg_ref.read_ref(read, size), None
+    except pkg_ref.PkgError as exc:
+        return None, str(exc)
+    except (NasError, OSError):
+        return None, None
 
 
 # ------------------------------------------------------------------ WebDAV --
@@ -1287,7 +1314,14 @@ class TransferManager(MigrationJobs, UninstallJobs):
                 info = client.stat(path)
                 if info.get('dir') or not info.get('size'):
                     raise ValueError('所选 PKG 不存在或是空文件')
-                verified.append((path, title, info))
+                name = path.rsplit('/', 1)[-1]
+                if name.startswith('._'):
+                    raise ValueError(f'{name} 是 macOS 写在共享盘上的伴生元数据文件，不是安装包；'
+                                     '请选同名的那个大文件')
+                ref, problem = _read_pkg_ref(client, path, int(info['size']))
+                if problem is not None:
+                    raise ValueError(f'{name}：{problem}')
+                verified.append((path, title, info, ref))
         finally:
             try:
                 client.close()
@@ -1295,7 +1329,7 @@ class TransferManager(MigrationJobs, UninstallJobs):
                 pass
         now = time.time()
         jobs = []
-        for path, title, info in verified:
+        for path, title, info, ref in verified:
             ident = uuid.uuid4().hex[:10]
             name = path.rsplit('/', 1)[-1]
             jobs.append({'id': ident, 'kind': 'package', 'source': config['name'], 'nas_id': nas_id,
@@ -1307,6 +1341,9 @@ class TransferManager(MigrationJobs, UninstallJobs):
                          'created': now, 'started': None, 'finished': None, 'elapsed': 0, 'speed': 0,
                          'eta': None, 'percent': 0, 'error': '', 'error_code': '', 'errors': [], 'warning': '',
                          'verdict': '', 'host': host, 'title': title,
+                         'pkg_kind': (ref or {}).get('kind') or '',
+                         'pkg_title': (ref or {}).get('title_id') or '',
+                         'pkg_content_id': (ref or {}).get('content_id') or '',
                          'retries': 0, 'resumed': 0})
         self._enqueue_many(jobs)
         return [self.snapshot_one(job['id']) for job in jobs]
@@ -1315,8 +1352,27 @@ class TransferManager(MigrationJobs, UninstallJobs):
         """Queue a PKG install: the console reads the file from the NAS through pkg_host."""
         return self.start_packages(nas_id, [(path, title)], host=host)[0]
 
+    def _check_package_base(self, job):
+        # Probe at execution time so a base earlier in the queue can install first.
+        ref = {'kind': job.get('pkg_kind'), 'title_id': job.get('pkg_title')}
+        if not pkg_ref.needs_base(ref):
+            return
+        try:
+            listing = self.game_services.installed(job['host'])
+        except (GameServiceError, OSError):
+            return
+        titles = listing.get('titles')
+        if titles and not listing.get('incomplete') and not listing.get('registered_unavailable'):
+            if pkg_ref.base_missing(ref, titles):
+                self._set(job, error_code='base_missing')
+                raise NasError(f"这个{pkg_ref.kind_label(ref)}属于 {ref['title_id']}，"
+                               '主机的已安装列表中没有该游戏，请先安装本体')
+
     def _execute_package(self, job, cancel):
         self._set(job, state='running', started=time.time(), phase='prepare')
+        self._check_package_base(job)
+        if cancel.is_set():
+            raise _Canceled()
         # usbnet fetches over the USB adapter first, so requests can arrive from
         # the adapter IP rather than the host we were given.
         info = {}
@@ -1349,7 +1405,7 @@ class TransferManager(MigrationJobs, UninstallJobs):
         finally:
             self.pkg_host.revoke(token)
         state = result.get('state')
-        self._set(job, verdict=str(result.get('verdict') or ''))
+        self._set(job, verdict=str(result.get('verdict') or ''), sony_code=str(result.get('sony_code') or ''))
         if state == 'canceled' or cancel.is_set():
             raise _Canceled()
         if state == 'conflict':

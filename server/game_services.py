@@ -14,6 +14,7 @@ import time
 import zipfile
 from io import BytesIO
 
+import pkg_ref
 from usbnet import UsbnetError
 
 _GAME_PREFIXES = (
@@ -506,13 +507,19 @@ class GameServices:
                 if state == 'canceled':
                     return {'state': 'canceled', 'error_code': 'canceled', 'error': '安装已取消'}
                 error_code = str(status.get('error') or 'install_failed')
+                sony_code = pkg_ref.parse_code(detail)
                 text = _PKG_ERROR_TEXTS.get(error_code)
                 if text is None:
+                    text = pkg_ref.refusal_text(sony_code)
+                elif sony_code:
+                    text += f'（0x{sony_code:08X}）'
+                if not text:
                     if error_code == 'install_refused':
-                        text = f"主机安装器拒绝了这个 PKG（{detail}）" if detail else '主机安装器拒绝了这个 PKG'
+                        text = f'主机安装器拒绝了这个 PKG（{detail}）' if detail else '主机安装器拒绝了这个 PKG'
                     else:
                         text = f'安装失败（{error_code}）'
-                return {'state': 'failed', 'error_code': error_code, 'error': text}
+                return {'state': 'failed', 'error_code': error_code, 'error': text,
+                        'sony_code': f'0x{sony_code:08X}' if sony_code else ''}
             if cancel_deadline is not None and time.monotonic() >= cancel_deadline:
                 return {'state': 'canceled', 'error_code': 'canceled', 'error': '已取消'}
             if time.monotonic() >= deadline:
