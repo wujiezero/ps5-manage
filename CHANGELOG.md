@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.19.1 — 2026-12-15
+
+**修复**
+- 修复配置网络代理后「插件仓库 → 检查更新」失败（`无法连接上游：_ssl.c:1012: The handshake operation timed out`）而管家版本与 WebKit 版本检查正常的问题：插件上游索引默认位于 GitHub Pages（`itsplk.github.io`），代理只转发 `github.com` / `api.github.com` 时到 `github.io` 的 TLS 握手会超时。现在默认索引失败会依次回退到同一官方仓库的 `raw.githubusercontent.com` 与 GitHub contents API（请求原始 JSON），并记住上次成功的源优先重试；自定义 `[repo] upstream` 时仍只使用配置的地址。
+- 插件上游检查请求的超时时间由 45 秒放宽到 90 秒，覆盖多源回退的耗时。
+
+**测试**
+- 新增插件上游索引回退、成功源记忆、全部源失败错误汇总与 GitHub API 原始 JSON 请求头测试。
+
 ## 1.19.0 — 2026-12-15
 
 **新增与改进**

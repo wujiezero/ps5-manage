@@ -27,10 +27,26 @@ import netproxy
 from version import VERSION
 
 DEFAULT_URL = 'https://itsplk.github.io/ps5-payloads-mirror/payloads_v2.json'
+# The same official index in its GitHub repository. A proxy that reaches
+# github.com and api.github.com may still route github.io directly (or not at
+# all), which only shows up as a TLS handshake timeout on the Pages host.
+FALLBACK_URLS = (
+    'https://raw.githubusercontent.com/itsPLK/ps5-payloads-mirror/main/payloads_v2.json',
+    'https://api.github.com/repos/itsPLK/ps5-payloads-mirror/contents/payloads_v2.json',
+)
 INDEX_LIMIT = 4 << 20
 UA = {'User-Agent': f'ps5-manage/{VERSION} (+plugin updates)', 'Accept': 'application/json'}
 _DIGEST = re.compile(r'[0-9a-f]{64}\Z')
 _FILENAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(?:elf|bin)\Z', re.IGNORECASE)
+
+
+def _headers(url):
+    """Request headers for one upstream source."""
+    headers = dict(UA)
+    if url.startswith('https://api.github.com/'):
+        # The contents API wraps the file in JSON unless raw media is asked for.
+        headers['Accept'] = 'application/vnd.github.raw+json'
+    return headers
 
 
 def _open(request, timeout):
@@ -124,13 +140,18 @@ def match_upstream(item, index):
 
 class PluginUpdates:
     def __init__(self, repo, cache_path, url=DEFAULT_URL, opener=None, timeout=20,
-                 download_timeout=120):
+                 download_timeout=120, fallbacks=None):
         self.repo = repo
         self.cache_path = Path(cache_path)
         self.url = url or DEFAULT_URL
         self.opener = opener or _open
         self.timeout = timeout
         self.download_timeout = download_timeout
+        if fallbacks is None:
+            fallbacks = FALLBACK_URLS if self.url == DEFAULT_URL else ()
+        self.urls = list(dict.fromkeys(
+            candidate for candidate in (self.url, *fallbacks)
+            if isinstance(candidate, str) and candidate))
         self.lock = threading.Lock()
         self.applying = threading.Lock()
         self._progress = None
@@ -166,7 +187,7 @@ class PluginUpdates:
         os.replace(temporary, self.cache_path)
 
     def _fetch(self, url, limit, timeout, progress=None):
-        request = urllib.request.Request(url, headers=UA)
+        request = urllib.request.Request(url, headers=_headers(url))
         try:
             with self.opener(request, timeout=timeout) as response:
                 if progress is None:
@@ -194,28 +215,46 @@ class PluginUpdates:
             raise PluginUpdateError('上游文件超过大小上限')
         return data
 
+    def _sources(self):
+        """Index URLs to try in order, putting the last working one first."""
+        cached = self._cache().get('url')
+        ordered = list(self.urls)
+        if cached in ordered:
+            ordered.remove(cached)
+            ordered.insert(0, cached)
+        return ordered
+
     def check(self):
         """Fetch the upstream index now; a failure keeps the last good one."""
         with self.lock:
             now = datetime.datetime.now().isoformat(timespec='seconds')
             cache = self._cache()
-            try:
-                document = json.loads(self._fetch(self.url, INDEX_LIMIT, self.timeout))
-                raw = document.get('payloads') if isinstance(document, dict) else document
-                if not isinstance(raw, list):
-                    raise PluginUpdateError('上游索引格式不正确')
-                entries = [entry for entry in map(_clean_entry, raw) if entry]
-                if not entries:
-                    raise PluginUpdateError('上游索引里没有可用的插件')
-            except (PluginUpdateError, ValueError) as exc:
-                message = str(exc) if isinstance(exc, PluginUpdateError) else '上游索引不是有效的 JSON'
+            failures = []
+            for url in self._sources():
+                try:
+                    document = json.loads(self._fetch(url, INDEX_LIMIT, self.timeout))
+                    raw = document.get('payloads') if isinstance(document, dict) else document
+                    if not isinstance(raw, list):
+                        raise PluginUpdateError('上游索引格式不正确')
+                    entries = [entry for entry in map(_clean_entry, raw) if entry]
+                    if not entries:
+                        raise PluginUpdateError('上游索引里没有可用的插件')
+                except (PluginUpdateError, ValueError) as exc:
+                    message = (str(exc) if isinstance(exc, PluginUpdateError)
+                               else '上游索引不是有效的 JSON')
+                    failures.append(f'{url}：{message}')
+                    logging.warning('plugin upstream check failed via %s: %s', url, message)
+                    continue
+                self._save_cache({'url': url, 'checked_at': now, 'attempted_at': now,
+                                  'error': '', 'payloads': entries})
+                logging.info('plugin upstream index: %d entries (%s)', len(entries), url)
+                break
+            else:
+                message = failures[0] if len(failures) == 1 else '；'.join(failures)
                 cache.update({'error': message, 'attempted_at': now})
                 self._save_cache(cache)
                 logging.warning('plugin upstream check failed: %s', message)
                 return self.status()
-            self._save_cache({'url': self.url, 'checked_at': now, 'attempted_at': now,
-                              'error': '', 'payloads': entries})
-            logging.info('plugin upstream index: %d entries', len(entries))
         return self.status()
 
     # -------------------------------------------------------------- compare

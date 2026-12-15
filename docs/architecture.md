@@ -180,7 +180,9 @@ payload 在 JSON 里带 `load_checked` / `checked`，表示已经尝试过对应
 
 - 上游索引：`[repo] upstream`（默认 `https://itsplk.github.io/ps5-payloads-mirror/payloads_v2.json`，即 Payload Manager
   内置的 Official Repository）。只在管理员点「检查更新」时抓取，结果缓存到 `<data>/plugin-upstream.json`；失败保留上次结果。
-  只接受 https 地址、文件名合法且带 64 位 SHA-256 的条目。
+  只接受 https 地址、文件名合法且带 64 位 SHA-256 的条目。默认地址不可用（例如代理只放行 github.com / api.github.com、
+  不转发 github.io 的 GitHub Pages）时，依次回退到同一仓库的 `raw.githubusercontent.com` 与 GitHub contents API
+  （请求原始 JSON）；上次成功的地址优先重试并记入缓存。自定义 `[repo] upstream` 时只使用配置的地址。
 - 匹配（`plugin_updates.match_upstream`）：条目里记过的 `upstream` 名 → 文件名或 SHA-256 完全相同 → 文件名形如
   `<上游名>[_- ]<版本或 ps5>`（最长名字优先，`ftpsrv-drakmor` 不会被认成 `ftpsrv`）→ 名称或 id 相同。
   状态：校验和相同为 `current`；本地版本号的数字序列更大为 `local_newer`（不提示）；其余为 `available`。

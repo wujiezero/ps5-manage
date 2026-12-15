@@ -249,6 +249,48 @@ class PluginUpdatesTests(unittest.TestCase):
         self.assertIn('无法连接上游', status['error'])
         self.assertEqual(status['available'], 1, 'last good index still answers')
 
+    def test_failed_index_host_falls_back_to_a_mirror_and_remembers_it(self):
+        primary = 'https://primary.test/index.json'
+        mirror = 'https://mirror.test/index.json'
+        self.opener.files[mirror] = self.opener.files[INDEX_URL]
+        updates = PluginUpdates(self.repo, Path(self.tmp.name) / 'data/fallback.json',
+                                url=primary, opener=self.opener, fallbacks=[mirror])
+        status = updates.check()
+        self.assertEqual(status['error'], '')
+        self.assertEqual(status['source'], mirror)
+        self.assertEqual(status['items']['ftpsrv_v0.21.elf']['state'], 'available')
+        self.opener.requests.clear()
+        status = updates.check()
+        self.assertEqual(self.opener.requests, [mirror], 'the last working mirror is tried first')
+        self.assertEqual(status['available'], 1)
+
+    def test_all_index_sources_failing_reports_every_source(self):
+        updates = PluginUpdates(
+            self.repo, Path(self.tmp.name) / 'data/missing.json',
+            url='https://primary.test/index.json', opener=self.opener,
+            fallbacks=['https://mirror.test/index.json'])
+        status = updates.check()
+        self.assertIn('primary.test', status['error'])
+        self.assertIn('mirror.test', status['error'])
+        self.assertIn('无法连接上游', status['error'])
+
+    def test_github_api_fallback_requests_raw_json(self):
+        api = 'https://api.github.com/repos/itsPLK/ps5-payloads-mirror/contents/payloads_v2.json'
+        seen = []
+
+        def opener(request, timeout=None):
+            seen.append((request.full_url, request.get_header('Accept')))
+            if request.full_url != api:
+                raise urllib.error.URLError('unreachable')
+            return FakeResponse(json.dumps({'payloads': self.entries}).encode())
+
+        updates = PluginUpdates(
+            self.repo, Path(self.tmp.name) / 'data/api.json',
+            url='https://primary.test/index.json', opener=opener, fallbacks=[api])
+        status = updates.check()
+        self.assertEqual(status['error'], '')
+        self.assertEqual(seen[-1], (api, 'application/vnd.github.raw+json'))
+
     def test_index_entries_must_be_https_with_checksums(self):
         self.entries = [{**self.entries[0], 'url': 'http://mirror.test/x.elf'},
                         {**self.entries[1], 'checksum': 'nope'}]

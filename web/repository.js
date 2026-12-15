@@ -501,7 +501,7 @@ async function checkUpstream() {
   buttonBusy('repo-upstream-check', true, '检查中…');
   const requestEpoch = epoch;
   try {
-    const status = await api('/api/repo/upstream/check', {}, 45000);
+    const status = await api('/api/repo/upstream/check', {}, 90000);
     if (requestEpoch !== epoch) return;
     repo.upstream = normalizeUpstream(status);
     repoRendered = '';
