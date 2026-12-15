@@ -287,11 +287,6 @@ class CheatsManagerTests(unittest.TestCase):
         self.mgr.write_file('json', 'CUSA00900_01.09.json', b'{"mods":[{"name":"HP"}]}')
         self.mgr.write_file('shn', 'PPSA01342_01.004.shn', b'<Trainer><Cheat Text="MP"/></Trainer>')
 
-        # Read-only NAS is rejected with 403
-        with self.assertRaises(NasError) as ctx:
-            self.mgr.backup_to_nas('nas-ro', '/cheats-bak', mode='zip')
-        self.assertEqual(ctx.exception.status, 403)
-
         # ZIP snapshot backup
         bak_zip = self.mgr.backup_to_nas('nas-rw', '/cheats-bak', mode='zip')
         self.assertEqual(bak_zip['files'], 2)

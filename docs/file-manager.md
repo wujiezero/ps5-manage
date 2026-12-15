@@ -1,6 +1,7 @@
 # PS5 文件管理：接口与实现
 
-管理页里的「PS5 文件」不是自己造的文件服务，而是**代理**运行在 PS5 上的 payload 的文件接口。
+管理页里的「文件管理」把 PS5 存储和 NAS 存储并列：PS5 侧不是自己造的文件服务，而是**代理**运行在 PS5 上的 payload 的文件接口；
+NAS 侧通过服务器直接连接 SMB / WebDAV / FTP。即使 PS5 未连接，左侧的 NAS 连接仍然可以浏览、上传、下载和整理文件。
 来源是同一作者的项目 `tom-ps5-usbnet`（该项目的网卡驱动部分没有被引入，只取文件管理与界面风格）。
 
 ## 为什么需要代理
@@ -71,8 +72,16 @@ PS5 的 `/data/tom-ps5-usbnet/log.txt`，没有链路时会写 `no Ethernet link
 | FTP | `ftplib`，可选 FTPS | 以父目录列表判断文件/目录（不少服务器对目录执行 `SIZE` 也返回 0） |
 
 接口：`GET /api/nas`、`GET /api/nas/list?id=&path=`、`POST /api/nas/{save,delete,test,transfer}`、
+`GET /api/nas/download?id=&path=`、`GET /api/nas/size?id=&path=`、
+`POST /api/nas/{mkdir,rename,copy,move,remove}`、`POST /api/nas/upload?id=&path=&overwrite=`（原始请求体流式写入）、
 `GET /api/transfers`、`POST /api/transfers/{cancel,clear,retry}`。NAS 侧鉴权失败一律返回 502，
 避免被页面当成管理员会话过期（401）。
+
+NAS 文件管理复用同一组客户端：复制由服务器把源文件读出来写成目标 `.part` 再改名（文件夹递归），移动用
+`rename`，删除递归清理，文件夹大小按目录遍历统计（上限 20,000 项）。根目录不能修改；已存在同名目标时返回 409。
+写入权限由 NAS 共享和账号权限决定，不再有客户端侧的「允许写入」开关：保存连接时自动建、删
+`.ps5manage-write-test-*` 临时目录探测，结果记为 `writable` / `write_checked` / `write_error`；
+旧连接在下次 `GET /api/nas` 时由后台线程补做一次探测。备份和文件操作直接尝试写入，NAS 拒绝时由客户端报错。
 
 传输任务（`TransferManager`）：单线程顺序执行、其余排队；先统计（`scanning`）再传输（`running`）；
 每个文件从 NAS 读 256 KiB 块直接喂给 `FileProxy.upload`（FTP `STOR` 或 HTTP `/fs/put`），
@@ -210,8 +219,8 @@ etaHEN 的布局（`json` / `shn` / `mc4`）把文件写到 `/data/etaHEN/cheats
 **NAS 写入**：三种客户端都有 `mkdir` / `write` / `rename` / `delete` / `rmdir`。WebDAV 用 `MKCOL` / 流式 `PUT` /
 `MOVE`（`Overwrite: T`）/ `DELETE`；SMB 用 smbc 的 `mkdir` / `open(O_CREAT|O_TRUNC)` / `rename` / `unlink` / `rmdir`；
 FTP 用 `MKD` / `STOR` / `RNFR`+`RNTO` / `DELE` / `RMD`。每个文件先写 `<名字>.part`，写完核对大小，再删掉旧文件、改名到位。
-连接默认只读，必须在 NAS 对话框里勾选「允许写入」（`writable`）；关闭时所有写方法直接报错。开启后「测试连接」会建一个
-`.ps5jb-write-test-*` 文件夹、写入并删除一个小文件，再删掉文件夹。
+连接不再需要手动勾选「允许写入」：NAS 的共享 / 账号权限就是写入权限，保存和「测试连接」时自动建、删一个
+`.ps5manage-write-test-*` 文件夹探测并记录 `writable`，只读时仍可正常浏览和作为安装来源。
 
 WebDAV 的流式 `PUT` 不能在 401 质询后重发，所以写入前先用一个不带认证的 `PROPFIND` 看服务器要哪种认证：Basic 就在 `PUT`
 上直接带 `Authorization`，只接受 Digest 的服务器直接报错（读取不受影响）。

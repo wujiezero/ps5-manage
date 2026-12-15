@@ -216,10 +216,11 @@ class SecretBox:
 
 class NasStore:
     FIELDS = ('name', 'protocol', 'host', 'port', 'share', 'path', 'username',
-              'tls', 'verify_tls', 'workgroup', 'writable')
+              'tls', 'verify_tls', 'workgroup', 'writable', 'write_checked', 'write_error')
     # Written to disk: never the username or password themselves.
     STORED = ('id', 'name', 'protocol', 'host', 'port', 'share', 'path',
-              'tls', 'verify_tls', 'workgroup', 'writable', 'credentials')
+              'tls', 'verify_tls', 'workgroup', 'writable', 'write_checked', 'write_error',
+              'credentials')
 
     def __init__(self, path, key_path=None):
         self.path = Path(path)
@@ -265,6 +266,8 @@ class NasStore:
     def public(self, item):
         result = {key: item.get(key) for key in self.FIELDS if key != 'username'}
         result['writable'] = item.get('writable') is True
+        result['write_checked'] = int(item.get('write_checked') or 0)
+        result['write_error'] = str(item.get('write_error') or '')
         result['id'] = item['id']
         try:
             username, password = self._credentials(item)
@@ -275,6 +278,24 @@ class NasStore:
         result['username'] = username
         result['has_password'] = bool(password)
         return result
+
+    def record_write(self, ident, writable, error='', checked=True):
+        """Remember the result of a write probe for one connection.
+
+        `checked=False` means the probe could not reach the NAS at all: keep the
+        previous verdict and timestamp so the next page load can try again.
+        """
+        with self.lock:
+            for item in self.items:
+                if item['id'] != ident:
+                    continue
+                if checked:
+                    item['writable'] = bool(writable)
+                    item['write_checked'] = int(time.time())
+                item['write_error'] = str(error or '')[:300]
+                self._save()
+                return True
+        return False
 
     def list_public(self):
         with self.lock:
@@ -335,8 +356,6 @@ class NasStore:
             'username': username, 'password': password,
             'tls': bool(raw.get('tls')), 'verify_tls': bool(raw.get('verify_tls', False)),
             'workgroup': workgroup,
-            # PS5 -> NAS backups write here only when this is switched on.
-            'writable': raw.get('writable') is True,
         }
 
     def save(self, raw):
@@ -433,11 +452,6 @@ class _ChunkStream:
         return data
 
 
-def _require_writable(config):
-    if config.get('writable') is not True:
-        raise NasError('这个 NAS 连接没有开启「允许写入」', status=403)
-
-
 PART = '.part'
 
 
@@ -468,6 +482,171 @@ def _quiet(action, *args):
         action(*args)
     except Exception:
         pass
+
+
+def _check_modify_path(path):
+    """A clean non-root NAS path for create/delete/rename/copy targets."""
+    path = clean_path(path)
+    if path == '/':
+        raise ValueError('不能修改 NAS 根目录')
+    return path
+
+
+def check_file_name(name):
+    """Validate one file or folder name (no slashes, control characters or dot names)."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError('名称不能为空')
+    if name in ('.', '..'):
+        raise ValueError('名称不能是 . 或 ..')
+    if '/' in name or '\\' in name or any(ord(char) < 32 or ord(char) == 127 for char in name):
+        raise ValueError('名称不能包含斜杠或控制字符')
+    if len(name) > 255:
+        raise ValueError('名称过长')
+    return name
+
+
+def folder_size(client, path, max_entries=20000):
+    """Total bytes/files/folders below a NAS folder, bounded by max_entries."""
+    path = clean_path(path)
+    total = files = folders = 0
+    stack = [path]
+    seen = 0
+    while stack:
+        current = stack.pop()
+        for item in client.list(current):
+            seen += 1
+            if seen > max_entries:
+                raise NasError('文件夹内容过多，无法一次统计大小')
+            if item.get('dir'):
+                folders += 1
+                stack.append(item['path'])
+            else:
+                files += 1
+                total += int(item.get('size') or 0)
+    return {'path': path, 'size': total, 'files': files, 'folders': folders}
+
+
+def make_dir(client, path):
+    """Create one folder; an existing entry with the same name is a conflict."""
+    path = _check_modify_path(path)
+    try:
+        info = client.stat(path)
+    except NasError as exc:
+        if exc.status != 404:
+            raise
+    else:
+        raise NasError('同名文件夹已存在' if info.get('dir') else '已有同名文件',
+                       status=409)
+    client.mkdir(path)
+    return {'path': path}
+
+
+def move_path(client, source, target):
+    """Rename/move one file or folder inside the NAS connection."""
+    source = _check_modify_path(source)
+    target = _check_modify_path(target)
+    if target == source:
+        raise ValueError('源路径和目标路径相同')
+    if target.startswith(source.rstrip('/') + '/'):
+        raise ValueError('不能移动到自己的子目录')
+    try:
+        client.stat(target)
+    except NasError as exc:
+        if exc.status != 404:
+            raise
+    else:
+        raise NasError('目标位置已有同名文件或文件夹', status=409)
+    client.rename(source, target)
+    return {'from': source, 'to': target}
+
+
+def _copy_chunks(reader, size):
+    remaining = int(size)
+    while remaining > 0:
+        chunk = reader.read(min(CHUNK, remaining))
+        if not chunk:
+            break
+        remaining -= len(chunk)
+        yield chunk
+
+
+def _copy_file(client, source, target, size):
+    reader = client.open(source)
+    try:
+        put_file(client, target, _copy_chunks(reader, size), int(size))
+    finally:
+        try:
+            reader.close()
+        except Exception:
+            pass
+
+
+def copy_path(client, source, target, max_entries=20000):
+    """Copy one file or folder inside a NAS connection (bytes pass through this service)."""
+    source = _check_modify_path(source)
+    target = _check_modify_path(target)
+    if target == source:
+        raise ValueError('源路径和目标路径相同')
+    if target.startswith(source.rstrip('/') + '/'):
+        raise ValueError('不能复制到自己的子目录')
+    try:
+        client.stat(target)
+    except NasError as exc:
+        if exc.status != 404:
+            raise
+    else:
+        raise NasError('目标位置已有同名文件或文件夹', status=409)
+    info = client.stat(source)
+    count = 0
+    if not info.get('dir'):
+        _copy_file(client, source, target, int(info.get('size') or 0))
+        return {'from': source, 'to': target, 'files': 1}
+    client.mkdir(target)
+    stack = [(source, target)]
+    while stack:
+        src_dir, dst_dir = stack.pop()
+        for item in client.list(src_dir):
+            count += 1
+            if count > max_entries:
+                raise NasError('文件夹内容过多，无法一次复制')
+            child = item['path']
+            destination = posixpath.join(dst_dir, item['name'])
+            if item.get('dir'):
+                client.mkdir(destination)
+                stack.append((child, destination))
+            else:
+                _copy_file(client, child, destination, int(item.get('size') or 0))
+    return {'from': source, 'to': target, 'files': count}
+
+
+def remove_path(client, path, max_entries=20000):
+    """Delete one file or folder (recursively) from a NAS connection."""
+    path = _check_modify_path(path)
+    info = client.stat(path)
+    if not info.get('dir'):
+        client.delete(path)
+        return {'path': path, 'removed': 1}
+    count = 0
+    stack = [(path, False)]
+    while stack:
+        current, expanded = stack.pop()
+        if expanded:
+            client.rmdir(current)
+            continue
+        if current != path:
+            count += 1
+            if count > max_entries:
+                raise NasError('文件夹内容过多，无法一次删除')
+        stack.append((current, True))
+        for item in client.list(current):
+            if item.get('dir'):
+                stack.append((item['path'], False))
+            else:
+                count += 1
+                if count > max_entries:
+                    raise NasError('文件夹内容过多，无法一次删除')
+                client.delete(item['path'])
+    return {'path': path, 'removed': count}
 
 
 def _entry(path, name, is_dir, size=0, mtime=0):
@@ -633,9 +812,8 @@ class WebDavClient:
                 return None
             return response.read(size)
 
-    # -- writing (only with "writable") --
+    # -- writing (the NAS share permissions decide) --
     def mkdir(self, path):
-        _require_writable(self.config)
         try:
             self._request('MKCOL', path).close()
         except NasError as exc:
@@ -661,7 +839,6 @@ class WebDavClient:
         return self.scheme
 
     def write(self, path, chunks, size):
-        _require_writable(self.config)
         headers = {'Content-Length': str(int(size)), 'Content-Type': 'application/octet-stream'}
         # A streamed body cannot be sent twice, so it must not meet a 401 challenge.
         scheme = self._auth_scheme()
@@ -673,11 +850,9 @@ class WebDavClient:
         self._request('PUT', path, _ChunkStream(chunks), headers).close()
 
     def rename(self, source, target):
-        _require_writable(self.config)
         self._request('MOVE', source, headers={'Destination': self._url(target), 'Overwrite': 'T'}).close()
 
     def delete(self, path):
-        _require_writable(self.config)
         self._request('DELETE', path).close()
 
     rmdir = delete
@@ -803,9 +978,8 @@ class SmbClient:
         except Exception as exc:
             raise self._wrap(exc, '读取文件') from exc
 
-    # -- writing (only with "writable") --
+    # -- writing (the NAS share permissions decide) --
     def mkdir(self, path):
-        _require_writable(self.config)
         try:
             self.context.mkdir(self._url(path), 0o755)
         except Exception as exc:
@@ -817,7 +991,6 @@ class SmbClient:
             raise self._wrap(exc, '建文件夹') from exc
 
     def write(self, path, chunks, size):
-        _require_writable(self.config)
         try:
             handle = self.context.open(self._url(path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
         except Exception as exc:
@@ -838,21 +1011,18 @@ class SmbClient:
                 pass
 
     def rename(self, source, target):
-        _require_writable(self.config)
         try:
             self.context.rename(self._url(source), self._url(target))
         except Exception as exc:
             raise self._wrap(exc, '改名') from exc
 
     def delete(self, path):
-        _require_writable(self.config)
         try:
             self.context.unlink(self._url(path))
         except Exception as exc:
             raise self._wrap(exc, '删除') from exc
 
     def rmdir(self, path):
-        _require_writable(self.config)
         try:
             self.context.rmdir(self._url(path))
         except Exception as exc:
@@ -973,9 +1143,8 @@ class FtpClient:
     def open(self, path):
         return self.open_at(path, 0)
 
-    # -- writing (only with "writable") --
+    # -- writing (the NAS share permissions decide) --
     def _command(self, what, action, *args):
-        _require_writable(self.config)
         conn = self._connect()
         try:
             return action(conn, *args)
@@ -984,7 +1153,6 @@ class FtpClient:
                            status=404 if str(exc).startswith('550') else None) from exc
 
     def mkdir(self, path):
-        _require_writable(self.config)
         try:
             self._command('建文件夹', lambda conn, full: conn.mkd(full), self._full(path))
         except NasError:
@@ -1430,7 +1598,6 @@ class TransferManager(MigrationJobs, UninstallJobs):
         snapshot: into dest/<host>/<YYYYMMDD-HHMMSS>/ (or the given target on retry).
         """
         config = self.store.get(nas_id)
-        _require_writable(config)
         if mode not in self.BACKUP_MODES:
             raise ValueError('备份方式只能是镜像或快照')
         if not isinstance(paths, list) or not 0 < len(paths) <= 20:
@@ -1486,7 +1653,6 @@ class TransferManager(MigrationJobs, UninstallJobs):
 
     def _execute_backup(self, job, cancel):
         config = self.store.get(job['nas_id'])
-        _require_writable(config)
         client = self.client_factory(config)
         self._set(job, state='scanning', started=time.time())
         try:
@@ -2359,13 +2525,23 @@ def _lower_priority():
 
 
 def check_connection(config):
-    """List the configured folder once; returns a short summary for the page."""
+    """List the configured folder once and probe whether the account can write.
+
+    Write access is decided by the NAS itself (the user's share permissions),
+    not by a client-side switch. The probe only creates and removes a tiny
+    temporary folder; a failure is reported instead of raising so a readable
+    connection can still be saved or tested.
+    """
     client = client_for(config, timeout=10)
     try:
         entries = client.list('/')
         result = {'ok': True, 'entries': len(entries)}
-        if config.get('writable') is True:
-            result['write'] = _write_check(client)
+        try:
+            _write_check(client)
+            result['write'] = 'ok'
+        except NasError as exc:
+            result['write'] = 'failed'
+            result['write_error'] = str(exc)[:300]
     finally:
         client.close()
     return result
@@ -2386,4 +2562,3 @@ def _write_check(client):
         _quiet(client.rmdir, folder)
         raise NasError(f'可以读取，但写入测试失败：{exc}', status=exc.status) from exc
     return 'ok'
-

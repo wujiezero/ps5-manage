@@ -6,6 +6,7 @@ const nasDirPicker = {
   nasId: '',
   nasName: '',
   path: '/',
+  noteText: '',
   onPick: null,
   loading: false
 };
@@ -46,7 +47,7 @@ async function loadNasDirPicker(path) {
       }
       list.replaceChildren(frag);
     }
-    noteNode.textContent = `当前路径：${nasDirPicker.path}（可直接在上方输入框追加新的子目录名，备份时会自动创建）`;
+    noteNode.textContent = nasDirPicker.noteText || `当前路径：${nasDirPicker.path}（可直接在上方输入框追加新的子目录名，备份时会自动创建）`;
   } catch (error) {
     if (error.status === 401) { showLogin(error.message); return; }
     // Configured default path might not exist yet — fall back to root once.
@@ -55,7 +56,7 @@ async function loadNasDirPicker(path) {
       $('nas-dir-picker-path').value = target;
       await loadNasDirPicker('/');
       $('nas-dir-picker-path').value = target;
-      noteNode.textContent = `目录 ${target} 尚未创建（备份时会自动创建）；下方显示 NAS 根目录。`;
+      noteNode.textContent = nasDirPicker.noteText || `目录 ${target} 尚未创建（备份时会自动创建）；下方显示 NAS 根目录。`;
       return;
     }
     list.replaceChildren();
@@ -67,7 +68,7 @@ async function loadNasDirPicker(path) {
   }
 }
 
-function openNasDirPicker({ nasId, initialPath, onPick }) {
+function openNasDirPicker({ nasId, initialPath, onPick, title = '选择 NAS 备份目录', subtitle = '', noteText = '' }) {
   if (!nasId) {
     toast('请先选择一个 NAS 连接。', 'warning');
     return;
@@ -75,9 +76,11 @@ function openNasDirPicker({ nasId, initialPath, onPick }) {
   const conn = (nas.connections || []).find((c) => c.id === nasId);
   nasDirPicker.nasId = nasId;
   nasDirPicker.nasName = conn ? conn.name : nasId;
+  nasDirPicker.noteText = noteText;
   nasDirPicker.path = String(initialPath || '/').trim() || '/';
   nasDirPicker.onPick = onPick;
-  $('nas-dir-picker-sub').textContent = `NAS：${nasDirPicker.nasName}${conn && !conn.writable ? '（只读，仅可浏览/恢复）' : ''}`;
+  $('nas-dir-picker-title').textContent = title;
+  $('nas-dir-picker-sub').textContent = subtitle || `NAS：${nasDirPicker.nasName}${conn && conn.write_checked && !conn.writable ? '（只读，仅可浏览）' : ''}`;
   $('nas-dir-picker-path').value = nasDirPicker.path;
   $('nas-dir-picker-error').hidden = true;
   $('nas-dir-picker-dialog').showModal();
@@ -90,7 +93,7 @@ function populateNasSelect(selectId, preferredId, { requireWritable = false } = 
   const list = Array.isArray(nas.connections) ? nas.connections : [];
   const current = preferredId || select.value || '';
   if (!list.length) {
-    const opt = makeElement('option', '', '请先在「PS5 文件 → NAS 存储」添加 NAS');
+    const opt = makeElement('option', '', '请先在「文件管理 → NAS 存储」添加 NAS');
     opt.value = '';
     select.replaceChildren(opt);
     select.value = '';
@@ -100,7 +103,7 @@ function populateNasSelect(selectId, preferredId, { requireWritable = false } = 
   for (const conn of list) {
     const opt = document.createElement('option');
     opt.value = conn.id;
-    const tag = conn.writable ? '' : '（只读）';
+    const tag = !conn.write_checked ? '（检测中）' : conn.writable ? '' : '（只读）';
     opt.textContent = `${conn.name} · ${String(conn.protocol || '').toUpperCase()} ${conn.host}${tag}`;
     frag.append(opt);
   }
@@ -161,7 +164,7 @@ function renderCheatsNasControls() {
       const modeLabel = lb.mode === 'mirror' ? '目录镜像' : 'ZIP 快照';
       lastNode.textContent = `上次备份：${formatTime(lb.at, true)} · ${asText(lb.nas_name)} · ${modeLabel} · ${lb.files || 0} 个文件 → ${asText(lb.path)}`;
     } else if (!chosen) {
-      lastNode.textContent = '尚未添加 NAS 连接：请先到「PS5 文件 → NAS 存储」添加并勾选「允许写入」。';
+      lastNode.textContent = '尚未添加 NAS 连接：请先到「文件管理 → NAS 存储」添加；保存后会自动检测写入权限。';
     } else {
       lastNode.textContent = '尚未向 NAS 备份过金手指。';
     }
@@ -213,7 +216,7 @@ function renderCheatsConsole() {
   if ($('cheats-summary')) {
     $('cheats-summary').textContent = cheatsState.configured
       ? `主机 ${cheatsState.host} · 共 ${cheatsState.games.length} 个游戏 · ${cheatsState.totalFiles} 个金手指文件（${formatBytes(cheatsState.totalBytes)}）`
-      : '尚未选择 PS5 文件主机；选择主机后即可管理 /data/etaHEN/cheats，或直接浏览社区库 / NAS 备份。';
+      : '尚未选择 PS5 主机；选择主机后即可管理 /data/etaHEN/cheats，或直接浏览社区库 / NAS 备份。';
   }
   if ($('cheats-download-all')) $('cheats-download-all').disabled = !cheatsState.configured || !cheatsState.totalFiles;
 
@@ -579,7 +582,7 @@ async function backupCheatsToNas(titleIds, triggerButton) {
   const destPath = ($('cheats-nas-path') ? $('cheats-nas-path').value : '').trim() || '/ps5-cheats-backup';
   const mode = $('cheats-nas-mode') ? $('cheats-nas-mode').value : 'zip';
   if (!nasId) {
-    toast('请先在上方选择一个允许写入的 NAS 连接。', 'warning');
+    toast('请先在上方选择一个可写的 NAS 连接（只读连接无法备份，可在连接里点「测试连接」重新检测）。', 'warning');
     return;
   }
   if (!cheatsState.configured) {

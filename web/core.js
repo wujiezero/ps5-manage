@@ -49,7 +49,7 @@ const SECTION_META = {
   policy: { title: '访问策略', subtitle: '域名、IPv4 / CIDR 白名单与上游 DNS' },
   activity: { title: '网络活动', subtitle: '网关连接、DNS 查询与本机服务事件' },
   ps5: { title: 'PS5 主机', subtitle: '发现局域网主机，安装并运行插件载荷' },
-  files: { title: 'PS5 文件', subtitle: '浏览主机存储、上传与整理文件' },
+  files: { title: '文件管理', subtitle: '浏览 PS5 与 NAS 存储、上传与整理文件' },
   library: { title: '游戏库', subtitle: 'ShadowMount+ 扫描路径里的游戏、大小与封面' },
   cheats: { title: '金手指管理', subtitle: 'etaHEN 金手指浏览、社区库一键安装与 NAS 备份恢复' },
   saves: { title: '存档管理', subtitle: 'PS5 / PS4 存档查看、跨用户复制、NAS 版本备份与安全恢复' },
@@ -121,12 +121,15 @@ const ps5 = {
 let filesInfoRequested = '';
 let filesNameMode = '';
 let filesNameTarget = null;
+let filesNameSource = 'ps5';
+let filesDeleteSource = 'ps5';
 let filesOverwritePending = null;
 let filesPollTimer = null;
 let nasJobs = [];
-const nas = { loaded: false, backupRoots: [], connections: [], protocols: { webdav: true, smb: true, ftp: true }, activeId: '', path: '/', entries: [], selected: new Set(), loading: false, error: '', editing: null, busy: false, seq: 0 };
+const nas = { loaded: false, backupRoots: [], connections: [], protocols: { webdav: true, smb: true, ftp: true }, activeId: '', path: '/', entries: [], selected: new Set(), loading: false, error: '', editing: null, busy: false, opBusy: false, menuTarget: null, menuTrigger: null, writeRefreshTries: 0, seq: 0 };
 let filesPollBusy = false;
 let filesDragDepth = 0;
+let filesAutoNasChecked = false;
 const files = {
   loaded: false,
   info: null,

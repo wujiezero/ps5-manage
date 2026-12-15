@@ -1806,6 +1806,7 @@ def main():
     admin.app.titles = TitleCatalog(settings.titles_path, data / 'titles-cache.json',
                                     reader=proxy_reader(admin.app.console.files))
     admin.app.console.library.titles = admin.app.titles
+    admin.app.console.nas_library.titles = admin.app.titles
     admin.app.console.telemetry.titles = admin.app.titles
     admin.app.console.cheats.titles = admin.app.titles
     admin.app.console.saves.titles = admin.app.titles

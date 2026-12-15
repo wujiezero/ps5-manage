@@ -7,14 +7,18 @@ import ipaddress
 import json
 import logging
 import os
+import posixpath
 import shutil
+import threading
 import urllib.parse
 
 import archive
 from cheats_manager import CHEAT_ZIP_MAX, CheatsManager
 from files import FileServiceError, FileProxy
-from nas import NasError, NasStore, SecretBox, TransferManager, check_connection, client_for, \
-    clean_path, smb_available, unrar_engine_available
+from nas import NasError, NasStore, SecretBox, TransferManager, check_connection, check_file_name, \
+    clean_path, client_for, copy_path, folder_size, make_dir, move_path, put_file, remove_path, \
+    smb_available, unrar_engine_available
+from nas_library import NasLibrary
 from notify import Notifier, NotifyStore
 from power import PairingStore, PowerError, PowerManager
 from game_services import GameServices, parse_cheat_zip, write_cheats
@@ -49,6 +53,8 @@ class ConsoleAPI:
         self.file_manager = settings.file_manager
         self.nas = NasStore(settings.data_dir / 'nas.json',
                             getattr(settings, 'secret_key_path', None))
+        self.nas_probe_lock = threading.Lock()
+        self.nas_probing = set()
         self.usbnet = UsbnetClient(candidates=self._usbnet_candidates)
         self.files.usbnet = self.usbnet
         self.game_services = GameServices(self.usbnet)
@@ -65,6 +71,7 @@ class ConsoleAPI:
         # titles is attached by the server once its TitleCatalog exists.
         self.library = Library(self.files, settings.data_dir,
                                getattr(settings, 'game_dirs', None) or ('games', 'homebrew', 'etaHEN/games'))
+        self.nas_library = NasLibrary(self.nas, client_for, settings.data_dir)
         # Channel secrets share the NAS key (and its backup / restore).
         self.notify_store = NotifyStore(settings.data_dir / 'notify.json', self.nas.box)
         self.notifier = Notifier(self.notify_store, state_path=settings.data_dir / 'notify-state.json')
@@ -182,8 +189,9 @@ class ConsoleAPI:
             handler.send_body(502, {'error': str(exc)})
         elif isinstance(exc, NasError):
             # Never 401 here: the page treats 401 as "admin session expired".
-            # 403 here means "this connection is read-only": a request problem, not a gateway one.
-            handler.send_body(404 if exc.status == 404 else 400 if exc.status == 403 else 502, {'error': str(exc)})
+            status = 404 if exc.status == 404 else 409 if exc.status == 409 else 400 if exc.status == 403 else 502
+            handler.send_body(status, {'error': str(exc),
+                                       **({'code': 'exists'} if status == 409 else {})})
         else:
             logging.exception('console api failed')
             handler.send_body(500, {'error': '操作失败，请检查服务日志'})
@@ -222,8 +230,13 @@ class ConsoleAPI:
         '/api/nas/archive': '_get_nas_archive',
         '/api/nas/plan': '_get_nas_plan',
         '/api/nas/list': '_get_nas_list',
+        '/api/nas/download': '_get_nas_download',
+        '/api/nas/size': '_get_nas_size',
         '/api/transfers': '_get_transfers',
         '/api/library': '_get_library',
+        '/api/library/nas': '_get_library_nas',
+        '/api/library/nas/size': '_get_library_nas_size',
+        '/api/library/nas/icon': '_get_library_nas_icon',
         '/api/library/size': '_get_library_size',
         '/api/library/icon': '_get_library_icon',
         '/api/library/apps': '_get_library_apps',
@@ -389,13 +402,52 @@ class ConsoleAPI:
         handler.send_body(200, self.files.job())
 
     def _get_nas(self, handler):
-        handler.send_body(200, {'connections': self.nas.list_public(),
+        connections = self.nas.list_public()
+        self._queue_unchecked_nas_probes(connections)
+        handler.send_body(200, {'connections': connections,
                                 'protocols': {'webdav': True, 'smb': smb_available(), 'ftp': True},
                                 'encryption': SecretBox.available(),
                                 'archive': archive.available() or unrar_engine_available(),
                                 'unrar': unrar_engine_available(),
                                 # [ps5] backup_roots: read-only extra sources offered in the backup dialog.
                                 'backup_roots': list(getattr(self.files, 'read_roots', ()))})
+
+    def _queue_unchecked_nas_probes(self, connections):
+        """Start one background write probe per connection that has none yet."""
+        for item in connections:
+            if item.get('write_checked'):
+                continue
+            ident = item.get('id')
+            if not ident:
+                continue
+            with self.nas_probe_lock:
+                if ident in self.nas_probing:
+                    continue
+                self.nas_probing.add(ident)
+
+            def run(nas_id=ident):
+                try:
+                    self._probe_nas(nas_id)
+                finally:
+                    with self.nas_probe_lock:
+                        self.nas_probing.discard(nas_id)
+
+            threading.Thread(target=run, name='nas-write-probe', daemon=True).start()
+
+    def _probe_nas(self, nas_id):
+        """Probe one saved connection and remember whether the NAS allows writing."""
+        try:
+            config = self.nas.get(nas_id)
+        except NasError:
+            return None
+        try:
+            result = check_connection(config)
+        except NasError as exc:
+            self.nas.record_write(nas_id, False, f'无法连接 NAS：{exc}'[:300], checked=False)
+            return {'ok': False, 'write': 'failed', 'write_error': str(exc)[:300]}
+        writable = result.get('write') == 'ok'
+        self.nas.record_write(nas_id, writable, result.get('write_error') or '', checked=True)
+        return result
 
     def _get_nas_archive(self, handler):
         handler.send_body(200, self.transfers.inspect_archive(
@@ -428,6 +480,63 @@ class ConsoleAPI:
         entries.sort(key=lambda item: (not item['dir'], item['name'].lower()))
         handler.send_body(200, {'path': target, 'entries': entries})
 
+    def _get_nas_size(self, handler):
+        config = self.nas.get(self._arg(handler, 'id'))
+        target = clean_path(self._arg(handler, 'path', '/'))
+        client = client_for(config)
+        try:
+            info = client.stat(target)
+            if info.get('dir'):
+                result = folder_size(client, target)
+            else:
+                result = {'path': target, 'size': int(info.get('size') or 0), 'files': 1, 'folders': 0}
+        finally:
+            client.close()
+        handler.send_body(200, result)
+
+    def _get_nas_download(self, handler):
+        config = self.nas.get(self._arg(handler, 'id'))
+        target = clean_path(self._arg(handler, 'path'))
+        client = client_for(config)
+        try:
+            info = client.stat(target)
+            if info.get('dir'):
+                raise ValueError('只能下载文件，不能下载文件夹')
+            reader = client.open(target)
+        except Exception:
+            client.close()
+            raise
+        known = int(info.get('size') or 0)
+        filename = _basename(target, 'download.bin')
+        try:
+            handler.send_response(200)
+            handler.send_header('Content-Type', 'application/octet-stream')
+            handler.send_header('Content-Disposition', _disposition(filename))
+            handler.send_header('Cache-Control', 'no-store')
+            handler.send_header('X-Content-Type-Options', 'nosniff')
+            handler.send_header('Content-Length', str(known))
+            handler.end_headers()
+            sent = 0
+            try:
+                while True:
+                    chunk = reader.read(CHUNK)
+                    if not chunk:
+                        break
+                    handler.wfile.write(chunk)
+                    sent += len(chunk)
+            except OSError:
+                logging.info('NAS download interrupted by client')
+                handler.close_connection = True
+            if sent != known:
+                handler.close_connection = True
+        finally:
+            try:
+                reader.close()
+            except Exception:
+                pass
+            client.close()
+        return True
+
     def _get_library(self, handler):
         refresh = self._arg(handler, 'refresh') in ('1', 'true', 'yes')
         handler.send_body(200, self.library.scan(refresh=refresh))
@@ -451,6 +560,32 @@ class ConsoleAPI:
         try:
             data, etag, ctype = self.library.icon(self._arg(handler, 'path'))
         except LibraryError as exc:
+            handler.send_body(404, {'error': str(exc)})
+            return
+        if handler.headers.get('If-None-Match') == etag:
+            handler.send_body(304, b'', ctype=ctype, cache='private, max-age=86400', etag=etag)
+            return
+        handler.send_body(200, data, ctype=ctype, cache='private, max-age=86400', etag=etag)
+
+    def _get_library_nas(self, handler):
+        nas_id = self._arg(handler, 'id')
+        if not nas_id:
+            raise ValueError('请选择 NAS 连接')
+        refresh = self._arg(handler, 'refresh') in ('1', 'true', 'yes')
+        handler.send_body(200, self.nas_library.scan(
+            nas_id, self._arg(handler, 'path', ''), refresh=refresh))
+
+    def _get_library_nas_size(self, handler):
+        nas_id = self._arg(handler, 'id')
+        if not nas_id:
+            raise ValueError('请选择 NAS 连接')
+        handler.send_body(200, self.nas_library.size(nas_id, self._arg(handler, 'path')))
+
+    def _get_library_nas_icon(self, handler):
+        try:
+            data, etag, ctype = self.nas_library.icon(
+                self._arg(handler, 'id'), self._arg(handler, 'path'))
+        except (LibraryError, NasError) as exc:
             handler.send_body(404, {'error': str(exc)})
             return
         if handler.headers.get('If-None-Match') == etag:
@@ -698,6 +833,11 @@ class ConsoleAPI:
         '/api/nas/save': '_post_nas_save',
         '/api/nas/delete': '_post_nas_delete',
         '/api/nas/test': '_post_nas_test',
+        '/api/nas/mkdir': '_post_nas_mkdir',
+        '/api/nas/rename': '_post_nas_rename',
+        '/api/nas/remove': '_post_nas_remove',
+        '/api/nas/copy': '_post_nas_copy',
+        '/api/nas/move': '_post_nas_move',
         '/api/nas/transfer': '_post_nas_transfer',
         '/api/nas/extract': '_post_nas_extract',
         '/api/nas/install': '_post_nas_install',
@@ -725,6 +865,7 @@ class ConsoleAPI:
     # Raw request bodies: the handler checks session and CSRF itself.
     RAW_POST_ROUTES = {
         '/api/files/upload': '_upload',
+        '/api/nas/upload': '_upload_nas',
         '/api/files/cheats': '_upload_cheats',
         '/api/cheats/upload': '_upload_cheat_file',
         '/api/ps5/profile/np/upload': '_upload_np_signin_payload',
@@ -854,16 +995,82 @@ class ConsoleAPI:
         self._ok(handler, self.files.cancel())
 
     def _post_nas_save(self, handler, body, path):
-        handler.send_body(200, {'ok': True, 'connection': self.nas.save(body)})
+        saved = self.nas.save(body)
+        self.nas_library.forget(saved['id'])
+        with self.nas_probe_lock:
+            if saved['id'] not in self.nas_probing:
+                self.nas_probing.add(saved['id'])
+
+                def run(nas_id=saved['id']):
+                    try:
+                        self._probe_nas(nas_id)
+                    finally:
+                        with self.nas_probe_lock:
+                            self.nas_probing.discard(nas_id)
+
+                threading.Thread(target=run, name='nas-write-probe', daemon=True).start()
+        handler.send_body(200, {'ok': True, 'connection': saved})
 
     def _post_nas_delete(self, handler, body, path):
         self.nas.delete(body.get('id'))
+        self.nas_library.forget(body.get('id'))
         handler.send_body(200, {'ok': True})
 
     def _post_nas_test(self, handler, body, path):
         existing = self.nas.get(body['id']) if body.get('id') else None
         config = self.nas.validate(body, existing)
-        handler.send_body(200, check_connection(config))
+        result = check_connection(config)
+        if body.get('id'):
+            self.nas.record_write(body['id'], result.get('write') == 'ok',
+                                  result.get('write_error') or '', checked=True)
+        handler.send_body(200, result)
+
+    def _nas_file_client(self, nas_id):
+        config = self.nas.get(nas_id)
+        return config, client_for(config)
+
+    def _post_nas_mkdir(self, handler, body, path):
+        nas_id = body.get('id')
+        _, client = self._nas_file_client(nas_id)
+        try:
+            result = make_dir(client, body.get('path'))
+        finally:
+            client.close()
+        self.nas_library.forget(nas_id)
+        self._ok(handler, result)
+
+    def _post_nas_rename(self, handler, body, path):
+        nas_id = body.get('id')
+        _, client = self._nas_file_client(nas_id)
+        try:
+            result = move_path(client, body.get('from'), body.get('to'))
+        finally:
+            client.close()
+        self.nas_library.forget(nas_id)
+        self._ok(handler, result)
+
+    def _post_nas_move(self, handler, body, path):
+        self._post_nas_rename(handler, body, path)
+
+    def _post_nas_remove(self, handler, body, path):
+        nas_id = body.get('id')
+        _, client = self._nas_file_client(nas_id)
+        try:
+            result = remove_path(client, body.get('path'))
+        finally:
+            client.close()
+        self.nas_library.forget(nas_id)
+        self._ok(handler, result)
+
+    def _post_nas_copy(self, handler, body, path):
+        nas_id = body.get('id')
+        _, client = self._nas_file_client(nas_id)
+        try:
+            result = copy_path(client, body.get('from'), body.get('to'))
+        finally:
+            client.close()
+        self.nas_library.forget(nas_id)
+        self._ok(handler, result)
 
     def _post_nas_transfer(self, handler, body, path):
         host = self._resolve_host(body.get('host'))
@@ -1210,6 +1417,68 @@ class ConsoleAPI:
         try:
             handler.send_body(200, self.files.upload(directory, name, chunks(), length,
                                                      overwrite=overwrite))
+        except Exception as exc:
+            self._fail(handler, exc)
+        return True
+
+    def _upload_nas(self, handler):
+        """Stream an uploaded file straight into the NAS connection."""
+        if not handler.require_session(write=True):
+            return True
+        if self._disabled(handler, '/api/nas'):
+            return True
+        if handler.headers.get('Transfer-Encoding'):
+            handler.send_body(400, {'error': '不支持分块上传'})
+            return True
+        try:
+            length = int(handler.headers.get('Content-Length', '0'))
+        except ValueError:
+            length = 0
+        if length <= 0:
+            handler.send_body(400, {'error': '文件为空'})
+            return True
+        limit = getattr(self.settings, 'max_file_upload', 0)
+        if limit and length > limit:
+            handler.close_connection = True
+            handler.send_body(413, {'error': f'文件超过上传上限（{limit // (1024 * 1024)} MB）'})
+            return True
+        directory = clean_path(self._arg(handler, 'path', '/'))
+        overwrite = self._arg(handler, 'overwrite', '').lower() in ('1', 'true', 'yes')
+        name = urllib.parse.unquote(handler.headers.get('X-Filename', ''))
+
+        def chunks():
+            remaining = length
+            while remaining > 0:
+                data = handler.rfile.read(min(CHUNK, remaining))
+                if not data:
+                    break
+                remaining -= len(data)
+                yield data
+
+        try:
+            name = check_file_name(name)
+            nas_id = self._arg(handler, 'id')
+            config = self.nas.get(nas_id)
+            target = clean_path(posixpath.join(directory, name))
+            client = client_for(config)
+            try:
+                try:
+                    existing = client.stat(target)
+                except NasError as exc:
+                    if exc.status != 404:
+                        raise
+                    existing = None
+                if existing is not None:
+                    if existing.get('dir'):
+                        raise NasError('同名文件夹已存在，不能用文件覆盖', status=409)
+                    if not overwrite:
+                        handler.send_body(409, {'error': 'exists'})
+                        return True
+                put_file(client, target, chunks(), length)
+            finally:
+                client.close()
+            self.nas_library.forget(nas_id)
+            handler.send_body(200, {'ok': True, 'path': target})
         except Exception as exc:
             self._fail(handler, exc)
         return True

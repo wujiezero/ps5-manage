@@ -117,9 +117,9 @@
             <span class="nav-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none"><rect x="3.4" y="5.4" width="17.2" height="11.6" rx="2.4" stroke="currentColor" stroke-width="1.6"/><path d="M8.4 20.6h7.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M7.6 9.4h6.2M7.6 12.8h3.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="16.6" cy="12.8" r="1.15" fill="currentColor"/></svg></span>
             <span class="nav-label">PS5 主机</span>
           </a>
-          <a class="nav-item" href="#/files" data-section="files" aria-label="PS5 文件" title="PS5 文件">
+          <a class="nav-item" href="#/files" data-section="files" aria-label="文件管理" title="文件管理">
             <span class="nav-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none"><use href="#i-folder"></use></svg></span>
-            <span class="nav-label">PS5 文件</span>
+            <span class="nav-label">文件管理</span>
           </a>
           <a class="nav-item" href="#/library" data-section="library" aria-label="游戏库" title="游戏库">
             <span class="nav-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none"><rect x="3.6" y="4.4" width="6.4" height="15.2" rx="1.6" stroke="currentColor" stroke-width="1.6"/><rect x="12" y="4.4" width="3.6" height="15.2" rx="1.2" stroke="currentColor" stroke-width="1.6"/><path d="m17.4 5.6 3 13.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>
@@ -423,7 +423,7 @@
                   </a>
                   <a class="quick-link" href="#/files">
                     <span class="quick-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none"><use href="#i-folder"></use></svg></span>
-                    <span class="quick-text"><strong>PS5 文件</strong><span id="quick-files">浏览主机存储、上传与整理文件</span></span>
+                    <span class="quick-text"><strong>文件管理</strong><span id="quick-files">浏览 PS5 与 NAS 存储、上传与整理文件</span></span>
                     <span class="quick-arrow" aria-hidden="true">→</span>
                   </a>
                 </div>
@@ -940,41 +940,13 @@
           <section class="card files-shell" aria-labelledby="files-title">
             <header class="card-head">
               <div>
-                <h2 id="files-title">PS5 文件 <button class="help-tip" type="button" data-help="files"></button></h2>
-                <p id="files-host-sub" class="card-sub">浏览主机存储、上传与整理文件。</p>
+                <h2 id="files-title">文件管理 <button class="help-tip" type="button" data-help="files"></button></h2>
+                <p id="files-host-sub" class="card-sub">浏览 PS5 主机存储与 NAS 文件，上传与整理文件。</p>
               </div>
               <span id="files-host-chip" class="tag">未连接</span>
             </header>
             <p id="files-error" class="banner banner-error" role="alert" hidden></p>
-            <p id="files-loading" class="files-loading" role="status" hidden>
-              <span class="spinner" aria-hidden="true"></span>
-              <span>正在连接文件服务…</span>
-            </p>
-
-            <div id="files-setup" class="files-setup" hidden>
-              <p class="files-setup-text">选择要浏览的 PS5 主机。文件服务由后台代理访问，浏览器不会直连主机。</p>
-              <div class="files-setup-row">
-                <label class="visually-hidden" for="files-setup-host">主机地址</label>
-                <select id="files-setup-host"></select>
-                <button id="files-setup-connect" class="button button-primary" type="button" aria-label="连接所选主机的文件服务">
-                  <span class="spinner" aria-hidden="true" hidden></span>
-                  <span class="button-label">连接</span>
-                </button>
-              </div>
-              <p id="files-setup-error" class="field-error" role="alert" hidden></p>
-            </div>
-
-            <div id="files-unreachable" class="files-unreachable" hidden>
-              <span class="files-empty-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none"><use href="#i-off"></use></svg></span>
-              <p><strong>未连接文件服务</strong></p>
-              <p id="files-unreachable-text" class="muted">请在 PS5 上运行 zftpd（FTP，端口 2120）或 tom-ps5-usbnet（需要 USB 网卡已接网线）后重试。</p>
-              <div class="files-empty-actions">
-                <button id="files-retry" class="button button-secondary" type="button" aria-label="重试连接文件服务">重试</button>
-                <button id="files-switch-host" class="button button-secondary" type="button" aria-label="切换文件服务主机">切换主机</button>
-              </div>
-            </div>
-
-            <div id="files-main" class="files-layout" hidden>
+            <div id="files-main" class="files-layout">
               <aside class="files-rail" aria-label="存储位置">
                 <h3 class="files-rail-title">PS5 存储 <button class="help-tip" type="button" data-help="ps5-storage"></button></h3>
                 <div id="files-volumes" class="files-volumes"></div>
@@ -986,6 +958,14 @@
               </aside>
               <div id="files-nas-pane" class="files-workspace" hidden>
                 <div class="files-toolbar">
+                  <button id="nas-upload" class="button button-primary" type="button" aria-label="上传文件到当前 NAS 文件夹">
+                    <svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg>
+                    <span class="button-label">上传</span>
+                  </button>
+                  <button id="nas-mkdir" class="button button-secondary" type="button" aria-label="在当前 NAS 文件夹新建文件夹">
+                    <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+                    <span class="button-label">新建文件夹</span>
+                  </button>
                   <button id="nas-send" class="button button-primary" type="button" aria-label="把选中的 NAS 文件传到 PS5" disabled>
                     <svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg>
                     <span class="button-label">传到 PS5</span>
@@ -1026,6 +1006,7 @@
                         <th scope="col">名称</th>
                         <th scope="col" class="files-size-col">大小</th>
                         <th scope="col" class="files-time-col">修改时间</th>
+                        <th scope="col" class="files-actions-col"><span class="visually-hidden">操作</span></th>
                       </tr>
                     </thead>
                     <tbody id="nas-body"></tbody>
@@ -1034,53 +1015,81 @@
                 <p id="nas-status" class="files-status" aria-live="polite"></p>
               </div>
               <div id="files-ps5-pane" class="files-workspace">
-                <div class="files-toolbar">
-                  <button id="files-upload" class="button button-primary" type="button" aria-label="上传文件到当前文件夹">
-                    <svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg>
-                    <span class="button-label">上传</span>
-                  </button>
-                  <button id="files-mkdir" class="button button-secondary" type="button" aria-label="新建文件夹">
-                    <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
-                    <span class="button-label">新建文件夹</span>
-                  </button>
-                  <button id="files-refresh" class="button button-secondary button-icon" type="button" aria-label="刷新文件列表" title="刷新">
-                    <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
-                  </button>
-                  <button id="files-transfers-toggle" class="button button-secondary button-small" type="button" data-files-transfers aria-expanded="false" aria-controls="files-transfers" aria-label="查看传输任务">
-                    <svg class="icon" aria-hidden="true"><use href="#i-transfer"></use></svg>
-                    <span class="button-label">传输任务</span>
-                    <span id="files-transfers-count" class="files-count-badge" data-files-transfers-count hidden></span>
-                  </button>
-                  <button id="files-migrate" class="button button-secondary button-small" type="button" aria-label="在扫描路径之间迁移游戏">
-                    <svg class="icon" aria-hidden="true"><use href="#i-transfer"></use></svg>
-                    <span class="button-label">迁移游戏</span>
-                  </button>
-                  <label class="files-search" for="files-filter">
-                    <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
-                    <input id="files-filter" type="search" placeholder="筛选当前文件夹" autocomplete="off" spellcheck="false" aria-label="筛选当前文件夹">
-                  </label>
+                <p id="files-loading" class="files-loading" role="status" hidden>
+                  <span class="spinner" aria-hidden="true"></span>
+                  <span>正在连接文件服务…</span>
+                </p>
+                <div id="files-setup" class="files-setup" hidden>
+                  <p class="files-setup-text">选择要浏览的 PS5 主机。文件服务由后台代理访问，浏览器不会直连主机。未连接时仍可在左侧打开 NAS 存储。</p>
+                  <div class="files-setup-row">
+                    <label class="visually-hidden" for="files-setup-host">主机地址</label>
+                    <select id="files-setup-host"></select>
+                    <button id="files-setup-connect" class="button button-primary" type="button" aria-label="连接所选主机的文件服务">
+                      <span class="spinner" aria-hidden="true" hidden></span>
+                      <span class="button-label">连接</span>
+                    </button>
+                  </div>
+                  <p id="files-setup-error" class="field-error" role="alert" hidden></p>
                 </div>
-                <nav id="files-crumbs" class="files-crumbs" aria-label="文件夹路径"></nav>
-                <div class="table-wrap files-table-wrap" role="region" aria-label="文件列表" tabindex="0">
-                  <table class="files-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">名称</th>
-                        <th scope="col" class="files-size-col">大小</th>
-                        <th scope="col" class="files-time-col">修改时间</th>
-                        <th scope="col" class="files-actions-col"><span class="visually-hidden">操作</span></th>
-                      </tr>
-                    </thead>
-                    <tbody id="files-body"><tr><td colspan="4" class="empty-state">正在读取文件列表…</td></tr></tbody>
-                  </table>
+                <div id="files-unreachable" class="files-unreachable" hidden>
+                  <span class="files-empty-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none"><use href="#i-off"></use></svg></span>
+                  <p><strong>未连接文件服务</strong></p>
+                  <p id="files-unreachable-text" class="muted">请在 PS5 上运行 zftpd（FTP，端口 2120）或 tom-ps5-usbnet（需要 USB 网卡已接网线）后重试。</p>
+                  <div class="files-empty-actions">
+                    <button id="files-retry" class="button button-secondary" type="button" aria-label="重试连接文件服务">重试</button>
+                    <button id="files-switch-host" class="button button-secondary" type="button" aria-label="切换文件服务主机">切换主机</button>
+                  </div>
                 </div>
-                <p id="files-status" class="files-status" aria-live="polite">正在读取文件列表…</p>
+                <div id="files-ps5-content" class="files-pane-content">
+                  <div class="files-toolbar">
+                    <button id="files-upload" class="button button-primary" type="button" aria-label="上传文件到当前文件夹">
+                      <svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg>
+                      <span class="button-label">上传</span>
+                    </button>
+                    <button id="files-mkdir" class="button button-secondary" type="button" aria-label="新建文件夹">
+                      <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+                      <span class="button-label">新建文件夹</span>
+                    </button>
+                    <button id="files-refresh" class="button button-secondary button-icon" type="button" aria-label="刷新文件列表" title="刷新">
+                      <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+                    </button>
+                    <button id="files-transfers-toggle" class="button button-secondary button-small" type="button" data-files-transfers aria-expanded="false" aria-controls="files-transfers" aria-label="查看传输任务">
+                      <svg class="icon" aria-hidden="true"><use href="#i-transfer"></use></svg>
+                      <span class="button-label">传输任务</span>
+                      <span id="files-transfers-count" class="files-count-badge" data-files-transfers-count hidden></span>
+                    </button>
+                    <button id="files-migrate" class="button button-secondary button-small" type="button" aria-label="在扫描路径之间迁移游戏">
+                      <svg class="icon" aria-hidden="true"><use href="#i-transfer"></use></svg>
+                      <span class="button-label">迁移游戏</span>
+                    </button>
+                    <label class="files-search" for="files-filter">
+                      <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+                      <input id="files-filter" type="search" placeholder="筛选当前文件夹" autocomplete="off" spellcheck="false" aria-label="筛选当前文件夹">
+                    </label>
+                  </div>
+                  <nav id="files-crumbs" class="files-crumbs" aria-label="文件夹路径"></nav>
+                  <div class="table-wrap files-table-wrap" role="region" aria-label="文件列表" tabindex="0">
+                    <table class="files-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">名称</th>
+                          <th scope="col" class="files-size-col">大小</th>
+                          <th scope="col" class="files-time-col">修改时间</th>
+                          <th scope="col" class="files-actions-col"><span class="visually-hidden">操作</span></th>
+                        </tr>
+                      </thead>
+                      <tbody id="files-body"><tr><td colspan="4" class="empty-state">正在读取文件列表…</td></tr></tbody>
+                    </table>
+                  </div>
+                  <p id="files-status" class="files-status" aria-live="polite">正在读取文件列表…</p>
+                </div>
               </div>
             </div>
           </section>
 
-          <p class="footnote">文件浏览通过后台代理访问主机，不经过互联网；上传会写入当前文件夹。删除、覆盖、复制和移动都需要确认，目标硬盘空间不足时主机可能拒绝操作。</p>
+          <p class="footnote">文件浏览通过后台代理访问 PS5 与 NAS，不经过互联网；上传会写入当前文件夹。删除、覆盖、复制和移动都需要确认，目标存储空间不足时可能拒绝操作。</p>
           <input id="files-upload-input" type="file" multiple hidden>
+          <input id="nas-upload-input" type="file" multiple hidden>
           <div id="files-drop" class="files-drop" hidden aria-hidden="true">
             <div class="files-drop-card">
               <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="#i-upload"></use></svg>
@@ -1102,6 +1111,10 @@
                 <span class="button-label">重新扫描</span>
               </button>
             </header>
+            <div id="library-source-tabs" class="library-tabs" role="group" aria-label="游戏库来源">
+              <button id="library-source-ps5" class="segment" type="button" aria-pressed="true">PS5 游戏库</button>
+              <button id="library-source-nas" class="segment" type="button" aria-pressed="false">NAS 游戏库</button>
+            </div>
             <div class="files-toolbar library-toolbar">
               <label class="files-search" for="library-search">
                 <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
@@ -1109,6 +1122,13 @@
               </label>
               <label class="visually-hidden" for="library-volume">按扫描路径筛选</label>
               <select id="library-volume"><option value="">全部路径</option></select>
+              <div id="library-nas-controls" class="library-nas-controls" hidden>
+                <label class="visually-hidden" for="library-nas-select">NAS 连接</label>
+                <select id="library-nas-select" aria-label="NAS 连接"></select>
+                <label class="visually-hidden" for="library-nas-path">NAS 上的扫描路径</label>
+                <input id="library-nas-path" class="mono" type="text" value="/" autocomplete="off" spellcheck="false" placeholder="/" aria-label="NAS 上的扫描路径">
+                <button id="library-nas-browse" class="button button-secondary button-small" type="button">选择目录</button>
+              </div>
               <label class="visually-hidden" for="library-sort">排序</label>
               <select id="library-sort">
                 <option value="name">按名称</option>
@@ -1171,7 +1191,7 @@
               <div class="cs-nas-grid">
                 <div class="field-group">
                   <label for="cheats-nas-select">备份到的 NAS</label>
-                  <select id="cheats-nas-select"><option value="">请先在「PS5 文件 → NAS 存储」添加 NAS</option></select>
+                  <select id="cheats-nas-select"><option value="">请先在「文件管理 → NAS 存储」添加 NAS</option></select>
                 </div>
                 <div class="field-group">
                   <label for="cheats-nas-path">NAS 路径</label>
@@ -1345,7 +1365,7 @@
               <div class="cs-nas-grid saves-nas-grid">
                 <div class="field-group">
                   <label for="saves-nas-select">备份到的 NAS</label>
-                  <select id="saves-nas-select"><option value="">请先在「PS5 文件 → NAS 存储」添加 NAS</option></select>
+                  <select id="saves-nas-select"><option value="">请先在「文件管理 → NAS 存储」添加 NAS</option></select>
                 </div>
                 <div class="field-group">
                   <label for="saves-nas-path">NAS 备份目录</label>
@@ -1799,7 +1819,7 @@
         <span class="tab-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none"><rect x="3.4" y="5.4" width="17.2" height="11.6" rx="2.4" stroke="currentColor" stroke-width="1.6"/><path d="M8.4 20.6h7.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M7.6 9.4h6.2M7.6 12.8h3.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="16.6" cy="12.8" r="1.15" fill="currentColor"/></svg></span>
         <span class="tab-label">主机</span>
       </a>
-      <a class="tab-item" href="#/files" data-section="files" aria-label="PS5 文件" title="PS5 文件">
+      <a class="tab-item" href="#/files" data-section="files" aria-label="文件管理" title="文件管理">
         <span class="tab-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none"><use href="#i-folder"></use></svg></span>
         <span class="tab-label">文件</span>
       </a>
@@ -2294,7 +2314,7 @@
     <div class="sheet-handle" aria-hidden="true"></div>
     <div class="dialog-content">
       <h2 id="files-delete-title">删除这个项目？</h2>
-      <p id="files-delete-description">将从主机删除 <span id="files-delete-name" class="mono">—</span>。<span id="files-delete-extra"></span>此操作不可撤销。</p>
+      <p id="files-delete-description"><span id="files-delete-lead">将从主机删除 </span><span id="files-delete-name" class="mono">—</span>。<span id="files-delete-extra"></span>此操作不可撤销。</p>
       <p id="files-delete-error" class="field-error" role="alert" hidden></p>
     </div>
     <div class="dialog-actions">
@@ -2437,10 +2457,8 @@
             <label class="nas-check"><input id="nas-tls" type="checkbox"> <span id="nas-tls-label">使用 HTTPS</span></label>
             <label class="nas-check"><input id="nas-verify" type="checkbox"> <span>校验证书（自签证书请勿勾选）</span></label>
           </div>
-          <div class="field-group field-full nas-checks">
-            <label class="nas-check"><input id="nas-writable" type="checkbox"> <span>允许写入（PS5 → NAS 备份用；测试连接时会建、删一个临时文件夹）</span></label>
-          </div>
         </div>
+        <p class="field-help">写入权限由 NAS 共享和账号权限决定：保存连接时会自动建、删一个临时文件夹来检测，可写时即可用于上传、备份金手指与存档。检测失败只会把连接标为只读，不会阻止浏览。</p>
         <p id="nas-hint" class="field-help"></p>
         <p id="nas-dialog-status" class="upload-status" role="status"></p>
         <p id="nas-dialog-error" class="field-error" role="alert" hidden></p>
@@ -2749,6 +2767,30 @@
     </button>
     <hr aria-hidden="true">
     <button id="files-menu-delete" class="files-menu-item" type="button" role="menuitem" data-files-menu="delete" data-tone="danger" aria-label="删除所选项目">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="#i-trash"></use></svg>
+      <span>删除</span>
+    </button>
+  </div>
+
+  <div id="nas-menu" class="files-menu" role="menu" aria-label="NAS 文件操作" hidden>
+    <button id="nas-menu-download" class="files-menu-item" type="button" role="menuitem" data-nas-menu="download" aria-label="下载所选项目">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="#i-download"></use></svg>
+      <span>下载</span>
+    </button>
+    <button id="nas-menu-rename" class="files-menu-item" type="button" role="menuitem" data-nas-menu="rename" aria-label="重命名所选项目">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="#i-edit"></use></svg>
+      <span>重命名</span>
+    </button>
+    <button id="nas-menu-copy" class="files-menu-item" type="button" role="menuitem" data-nas-menu="copy" aria-label="复制所选项目到…">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="#i-copy"></use></svg>
+      <span>复制到…</span>
+    </button>
+    <button id="nas-menu-move" class="files-menu-item" type="button" role="menuitem" data-nas-menu="move" aria-label="移动所选项目到…">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="#i-move"></use></svg>
+      <span>移动到…</span>
+    </button>
+    <hr aria-hidden="true">
+    <button id="nas-menu-remove" class="files-menu-item" type="button" role="menuitem" data-nas-menu="remove" data-tone="danger" aria-label="删除所选项目">
       <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="#i-trash"></use></svg>
       <span>删除</span>
     </button>

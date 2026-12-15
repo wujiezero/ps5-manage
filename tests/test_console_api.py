@@ -397,20 +397,19 @@ class ConsoleAPITests(unittest.TestCase):
         ])
         self.assertEqual([j['id'] for j in handler.payload['jobs']], ['e1', 'e2'])
 
-    def test_backup_route_and_read_only_connections(self):
+    def test_backup_route_does_not_gate_on_a_stored_writable_flag(self):
         with mock.patch.object(self.api.transfers, 'start_backup', return_value={'id': 'b1'}) as start:
             data, headers = json_body({'id': 'n1', 'paths': ['/data/savedata'], 'dest': '/ps5', 'mode': 'snapshot'})
             handler = StubHandler('/api/nas/backup', data, headers)
             self.api.handle_post(handler, '/api/nas/backup')
         self.assertEqual(handler.status, 200)
         self.assertEqual(start.call_args.args, ('n1', ['/data/savedata'], '/ps5', 'snapshot'))
-        saved = self.api.nas.save({'protocol': 'ftp', 'host': '192.0.2.9'})
-        data, headers = json_body({'id': saved['id'], 'paths': ['/data/savedata'], 'dest': '/ps5'})
-        handler = StubHandler('/api/nas/backup', data, headers)
-        self.api.handle_post(handler, '/api/nas/backup')
-        self.assertEqual(handler.status, 400)
-        self.assertIn('允许写入', handler.payload['error'])
-        self.api.nas.delete(saved['id'])
+        with mock.patch.object(self.api.transfers, 'start_backup', return_value={'id': 'b2'}) as start:
+            data, headers = json_body({'id': 'n1', 'paths': ['/data/savedata'], 'dest': '/ps5'})
+            handler = StubHandler('/api/nas/backup', data, headers)
+            self.api.handle_post(handler, '/api/nas/backup')
+        self.assertEqual(handler.status, 200)
+        self.assertEqual(start.call_args.args[:3], ('n1', ['/data/savedata'], '/ps5'))
 
     def test_nas_overview_lists_read_only_backup_roots(self):
         handler = StubHandler('/api/nas')

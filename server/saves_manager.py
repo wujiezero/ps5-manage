@@ -754,10 +754,8 @@ class SavesManager:
         return {'ok': True}
 
     def start_backup(self, host, nas_id, dest_path, paths, keep=None, layout=None):
-        """Queue a backup of one or more PS5 save folders to a connected writable NAS."""
+        """Queue a backup of one or more PS5 save folders to a connected NAS."""
         config = self.nas_store.get(nas_id)
-        if not config.get('writable'):
-            raise NasError('这个 NAS 连接设为只读，不能备份存档', status=403)
         dest_path = clean_path(dest_path or self.get_config()['dest_path'])
         saved_cfg = self.get_config()
         layout = layout or saved_cfg['layout']
@@ -947,8 +945,8 @@ class SavesManager:
             root_name = 'savedata_prospero' if kind == 'ps5' else 'savedata'
             target_info = parse_save_path(f'/user/home/{user_id}/{root_name}/{title_id}')
 
-            # Pre-restore safety snapshot of the console's existing save (if any & NAS writable).
-            if job['safety_backup'] and config.get('writable'):
+            # Pre-restore safety snapshot of the console's existing save (if any).
+            if job['safety_backup']:
                 self._set(job, current=f'恢复前先备份主机当前存档 {title_id}…')
                 stamp = time.strftime('%Y%m%d-%H%M%S')
                 safety_name = f'{title_id}_{user_id}_{stamp}_beforerestore.zip'
@@ -961,7 +959,7 @@ class SavesManager:
                     safety_nas = posixpath.join(safety_folder, safety_name)
                     put_file(client, safety_nas, _file_chunks(safety_local), sz)
                     self._set(job, safety_path=safety_nas)
-                except SaveError as exc:
+                except (SaveError, NasError) as exc:
                     # Target save might not exist yet on console — only log and proceed.
                     logging.info('saves: pre-restore snapshot skipped for %s: %s', target_info['path'], exc)
 

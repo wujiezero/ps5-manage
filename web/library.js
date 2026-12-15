@@ -3,17 +3,28 @@
 /* ── 游戏库 ─────────────────────────────────────────────────────────── */
 
 const library = { loaded: false, loading: false, games: [], volumes: [], errors: [], sizing: '', host: '', scanPaths: [], scanConfig: {},
+  source: 'ps5', nasId: '', nasPath: '/', nasName: '', root: '',
   apps: { loaded: false, loading: false, available: false, error: '', titles: [] } };
 
-function normalizeLibrary(data) {
+function savedLibrarySource() {
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage.getItem('ps5manage.librarySource') === 'nas') return 'nas';
+  } catch { /* file:// or privacy mode */ }
+  return 'ps5';
+}
+
+function normalizeLibrary(data, fallbackSource = '') {
   const games = Array.isArray(data && data.games) ? data.games.filter((game) => game && typeof game.path === 'string') : [];
+  const source = str(data && data.source) || str(fallbackSource) || 'ps5';
   return {
     games: games.map((game) => ({
       title: str(game.title), name: str(game.name) || str(game.folder) || game.path.split('/').pop(),
       folder: str(game.folder), path: game.path, volume: str(game.volume), volumeLabel: str(game.volume_label) || str(game.volume),
       platform: str(game.platform), mtime: Number(game.mtime) || 0,
-      size: Number.isFinite(game.size) ? game.size : null,
-      kind: game.kind === 'image' ? 'image' : 'folder', format: str(game.format), scanRoot: str(game.scan_root)
+      size: Number.isFinite(game.size) ? game.size : null, parts: Number(game.parts) || 1,
+      kind: ['image', 'package', 'archive'].includes(game.kind) ? game.kind : 'folder',
+      format: str(game.format), scanRoot: str(game.scan_root),
+      source: str(game.source) || source, nasId: str(game.nas_id) || str(data && data.nas_id)
     })),
     volumes: Array.isArray(data && data.volumes) ? data.volumes.filter((v) => v && typeof v.path === 'string') : [],
     errors: Array.isArray(data && data.errors) ? data.errors.map(str) : [],
@@ -25,17 +36,26 @@ function normalizeLibrary(data) {
     scanConfig: data && data.scan_config && typeof data.scan_config === 'object' ? {
       source: str(data.scan_config.source), file: str(data.scan_config.file), depth: Number(data.scan_config.depth) || 1,
       skipped: Array.isArray(data.scan_config.skipped) ? data.scan_config.skipped.map(str) : []
-    } : { source: '', file: '', depth: 1, skipped: [] }
+    } : { source: '', file: '', depth: 1, skipped: [] },
+    source,
+    nasId: str(data && data.nas_id),
+    nasName: str(data && data.nas_name),
+    root: str(data && data.root)
   };
 }
 
+if (savedLibrarySource() === 'nas') library.source = 'nas';
+
 function libraryVisible() {
   const text = $('library-search').value.trim().toLowerCase();
-  const volume = $('library-volume').value;
+  const isNas = library.source === 'nas';
+  const volume = isNas ? '' : $('library-volume').value;
   const match = (game) => !text || game.name.toLowerCase().includes(text) || game.title.toLowerCase().includes(text) || game.path.toLowerCase().includes(text);
   const list = library.games.filter((game) => (!volume || game.scanRoot === volume) && match(game));
-  if (!volume || volume === 'pkg') list.push(...libraryPackages().filter(match));
-  if (volume === 'pkg') return list.filter((game) => game.pkg);
+  if (!isNas) {
+    if (!volume || volume === 'pkg') list.push(...libraryPackages().filter(match));
+    if (volume === 'pkg') return list.filter((game) => game.pkg);
+  }
   if ($('library-sort').value === 'size') {
     list.sort((a, b) => (b.size === null ? -1 : b.size) - (a.size === null ? -1 : a.size) || a.name.localeCompare(b.name));
   } else {
@@ -46,14 +66,19 @@ function libraryVisible() {
 
 function libraryCover(game) {
   const blank = makeElement('span', 'library-cover library-cover-blank', game.platform || '游戏');
-  if (!game.title) return blank;
+  const source = game.source || library.source;
+  if (source === 'nas') {
+    if (game.kind !== 'folder') return blank;
+  } else if (!game.title) return blank;
   const image = document.createElement('img');
   image.className = 'library-cover';
   image.alt = '';
   image.loading = 'lazy';
   image.decoding = 'async';
   image.addEventListener('error', () => image.replaceWith(blank));
-  image.src = `/api/library/icon?path=${encodeURIComponent(game.path)}`;
+  image.src = source === 'nas'
+    ? `/api/library/nas/icon?id=${encodeURIComponent(game.nasId || library.nasId)}&path=${encodeURIComponent(game.path)}`
+    : `/api/library/icon?path=${encodeURIComponent(game.path)}`;
   return image;
 }
 
@@ -64,6 +89,29 @@ function libraryCard(game) {
     makeElement('span', 'library-name', game.name));
   const ids = [game.title, game.platform].filter(Boolean).join(' · ');
   node.append(makeElement('span', 'library-meta', ids || game.folder));
+  const source = game.source || library.source;
+  if (source === 'nas') {
+    const kind = game.kind === 'image' ? `镜像 ${game.format.toUpperCase()}`
+      : game.kind === 'package' ? 'PKG 安装包'
+        : game.kind === 'archive' ? `RAR 压缩包${game.parts > 1 ? `（${game.parts} 个分卷）` : ''}`
+          : '游戏文件夹';
+    node.append(makeElement('span', 'library-meta', `NAS ${game.volumeLabel || library.nasName || ''} · ${kind} · ${game.path}`));
+    const actions = makeElement('div', 'library-actions');
+    const button = (label, aria, handler, disabled = false) => {
+      const element = makeElement('button', 'button button-secondary button-small', label);
+      element.type = 'button';
+      element.setAttribute('aria-label', `${aria}：${game.name}`);
+      element.disabled = disabled || !authenticated;
+      element.addEventListener('click', handler);
+      return element;
+    };
+    const sizing = library.sizing === game.path;
+    actions.append(button(game.size === null ? (sizing ? '计算中…' : '计算大小') : formatBytes(game.size), '计算大小',
+      () => sizeLibraryGame(game), Boolean(library.sizing)));
+    actions.append(button('打开文件夹', '在文件管理里打开 NAS 所在文件夹', () => openLibraryFolder(game)));
+    node.append(actions);
+    return node;
+  }
   if (game.pkg) {
     node.append(makeElement('span', 'library-meta', 'PKG 安装 · 由主机管理'));
     const actions = makeElement('div', 'library-actions');
@@ -91,7 +139,7 @@ function libraryCard(game) {
   const sizing = library.sizing === game.path;
   actions.append(button(game.size === null ? (sizing ? '计算中…' : '计算大小') : formatBytes(game.size), '计算大小',
     () => sizeLibraryGame(game), Boolean(library.sizing)));
-  actions.append(button('打开文件夹', '在 PS5 文件页打开所在文件夹', () => openLibraryFolder(game)));
+  actions.append(button('打开文件夹', '在文件管理里打开所在文件夹', () => openLibraryFolder(game)));
   actions.append(button('迁移', '迁移到其它扫描路径', () => openMigrateDialog([game.path]), library.scanPaths.length < 2));
   if (game.kind === 'folder' && game.title && game.folder === game.title) {
     actions.append(button('注册图标', '重新注册主屏幕图标', () => registerLibraryGame(game)));
@@ -102,48 +150,92 @@ function libraryCard(game) {
 }
 
 function renderLibrary() {
+  const isNas = library.source === 'nas';
+  const tabs = [['library-source-ps5', !isNas], ['library-source-nas', isNas]];
+  for (const [id, active] of tabs) {
+    const button = $(id);
+    if (button) button.setAttribute('aria-pressed', String(active));
+  }
+  if ($('library-nas-controls')) $('library-nas-controls').hidden = !isNas;
+  $('library-volume').hidden = isNas;
+  const nasSelect = $('library-nas-select');
+  if (nasSelect) {
+    const connections = Array.isArray(nas.connections) ? nas.connections : [];
+    const current = library.nasId || (connections[0] ? connections[0].id : '');
+    const option = (label, value) => {
+      const element = makeElement('option', '', label);
+      element.value = value;
+      return element;
+    };
+    nasSelect.replaceChildren(...(connections.length
+      ? connections.map((conn) => option(`${conn.name || conn.host}${conn.write_checked && !conn.writable ? '（只读）' : ''}`, conn.id))
+      : [option('还没有 NAS 连接', '')]));
+    if (connections.some((conn) => conn.id === current)) nasSelect.value = current;
+  }
+  const nasPathInput = $('library-nas-path');
+  if (nasPathInput && document.activeElement !== nasPathInput) nasPathInput.value = library.nasPath || '/';
   const select = $('library-volume');
-  const chosen = select.value;
-  const option = (label, value) => {
-    const element = makeElement('option', '', label);
-    element.value = value;
-    return element;
-  };
-  select.replaceChildren(option('全部路径', ''), ...library.scanPaths.filter((item) => item.games).map((item) => option(`${item.path}（${item.games}）`, item.path)),
-    ...(libraryPackages().length ? [option('PKG 安装', 'pkg')] : []));
-  select.value = [...select.options].some((item) => item.value === chosen) ? chosen : '';
+  if (!isNas) {
+    const chosen = select.value;
+    const option = (label, value) => {
+      const element = makeElement('option', '', label);
+      element.value = value;
+      return element;
+    };
+    select.replaceChildren(option('全部路径', ''), ...library.scanPaths.filter((item) => item.games).map((item) => option(`${item.path}（${item.games}）`, item.path)),
+      ...(libraryPackages().length ? [option('PKG 安装', 'pkg')] : []));
+    select.value = [...(select.options || [])].some((item) => item.value === chosen) ? chosen : '';
+  }
   const visible = libraryVisible();
   $('library-grid').replaceChildren(...visible.map(libraryCard));
   $('library-grid').hidden = !visible.length;
   $('library-empty').hidden = visible.length > 0 || !library.loaded;
-  $('library-empty').textContent = library.games.length ? '没有符合条件的游戏。' : 'ShadowMount+ 的扫描路径里没有找到游戏。';
+  $('library-empty').textContent = library.games.length ? '没有符合条件的游戏。'
+    : isNas ? ((nas.connections || []).length ? '这个 NAS 路径里没有找到游戏。' : '还没有 NAS 连接，请先到「文件管理 → NAS 存储」添加。')
+      : 'ShadowMount+ 的扫描路径里没有找到游戏。';
   const known = library.games.filter((game) => game.size !== null);
   const total = known.reduce((sum, game) => sum + game.size, 0);
   const packages = libraryPackages().length;
   $('library-summary').textContent = library.loaded
-    ? `${library.host ? `PS5 ${library.host} · ` : ''}${libraryCounts()}${packages ? `、${packages} 个 PKG 安装` : ''}${known.length ? ` · 已知大小 ${known.length} 个，共 ${formatBytes(total)}` : ''}`
-    : 'ShadowMount+ 扫描路径里的游戏。';
+    ? (isNas
+      ? `NAS ${library.nasName || ''}${library.root ? ` · ${library.root}` : ''} · ${libraryCounts()}${known.length ? ` · 已知大小 ${known.length} 个，共 ${formatBytes(total)}` : ''}`
+      : `${library.host ? `PS5 ${library.host} · ` : ''}${libraryCounts()}${packages ? `、${packages} 个 PKG 安装` : ''}${known.length ? ` · 已知大小 ${known.length} 个，共 ${formatBytes(total)}` : ''}`)
+    : (isNas ? 'NAS 上的游戏库。' : 'ShadowMount+ 扫描路径里的游戏。');
   $('library-scan-note').textContent = library.loaded ? libraryScanNote() : '';
   $('library-scan-note').hidden = !$('library-scan-note').textContent;
+  $('library-apps-note').hidden = isNas;
   $('library-apps-note').textContent = library.apps.available
     ? 'PKG 安装的游戏来自主机 tom-ps5-usbnet 读取的应用列表；系统应用不显示。'
     : `通过 PKG 安装的游戏由主机 tom-ps5-usbnet 列出${library.apps.error ? `（现在不可用：${library.apps.error}）` : ''}；不可用时这里只显示扫描路径里的游戏。`;
-  $('library-migrate').disabled = !authenticated || library.scanPaths.length < 2;
-  $('library-uninstall').disabled = !authenticated || (!library.games.length && !packages);
+  $('library-migrate').disabled = !authenticated || isNas || library.scanPaths.length < 2;
+  $('library-migrate').hidden = isNas;
+  $('library-uninstall').disabled = !authenticated || isNas || (!library.games.length && !packages);
+  $('library-uninstall').hidden = isNas;
   $('library-warnings').textContent = library.errors.length ? `部分路径读取失败：${library.errors.join('；')}` : '';
   $('library-warnings').hidden = !library.errors.length;
 }
 
 function libraryCounts() {
-  const images = library.games.filter((game) => game.kind === 'image').length;
-  const folders = library.games.length - images;
-  return [folders ? `${folders} 个游戏文件夹` : '', images ? `${images} 个镜像` : ''].filter(Boolean).join('、') || '0 个游戏';
+  const byKind = (kind) => library.games.filter((game) => game.kind === kind).length;
+  const folders = byKind('folder');
+  const images = byKind('image');
+  const packages = byKind('package');
+  const archives = byKind('archive');
+  return [
+    folders ? `${folders} 个游戏文件夹` : '',
+    images ? `${images} 个镜像` : '',
+    packages ? `${packages} 个 PKG` : '',
+    archives ? `${archives} 个压缩包` : ''
+  ].filter(Boolean).join('、') || '0 个游戏';
 }
 
 // Where the list came from: ShadowMount+'s config.ini, or its built-in roots.
 function libraryScanNote() {
   const config = library.scanConfig;
   const roots = library.scanPaths.map((item) => item.path + (item.exists ? '' : '（不存在）'));
+  if (library.source === 'nas') {
+    return `扫描 NAS「${library.nasName || ''}」的 ${roots.join('、') || library.root || '/'}（最多向下 ${config.depth || 3} 层）：支持游戏文件夹、PKG、RAR 压缩包和镜像文件。`;
+  }
   const from = config.source === 'config' ? `按 ShadowMount+ 配置（${config.file}）扫描`
     : config.source === 'missing' ? '没找到 ShadowMount+ 配置，按它的默认路径和 [ps5] game_dirs 扫描'
       : 'ShadowMount+ 配置里没有扫描路径，按它的默认路径扫描';
@@ -153,12 +245,17 @@ function libraryScanNote() {
 
 async function loadLibrary(refresh = false) {
   if (!authenticated || library.loading) return;
+  if (library.source === 'nas') {
+    await loadNasLibrary(refresh);
+    return;
+  }
   library.loading = true;
   buttonBusy('library-refresh', true, '扫描中…');
   $('library-error').hidden = true;
   try {
     const data = await api(`/api/library${refresh ? '?refresh=1' : ''}`, undefined, 60000);
-    Object.assign(library, normalizeLibrary(data), { loaded: true });
+    Object.assign(library, normalizeLibrary(data), { loaded: true },
+      { nasId: library.nasId, nasPath: library.nasPath });
     loadLibraryApps();
   } catch (error) {
     if (error.status === 401) { showLogin(error.message); return; }
@@ -171,12 +268,79 @@ async function loadLibrary(refresh = false) {
   }
 }
 
+async function loadNasLibrary(refresh = false) {
+  if (!authenticated || library.loading) return;
+  library.loading = true;
+  buttonBusy('library-refresh', true, '扫描中…');
+  $('library-error').hidden = true;
+  const requestEpoch = epoch;
+  try {
+    if (!nas.loaded) await refreshNas();
+    const connections = Array.isArray(nas.connections) ? nas.connections : [];
+    if (!connections.length) {
+      Object.assign(library, normalizeLibrary({ source: 'nas', games: [], errors: [] }, 'nas'),
+        { loaded: true, source: 'nas', nasId: '', nasName: '' });
+      renderLibrary();
+      return;
+    }
+    if (!connections.some((conn) => conn.id === library.nasId)) {
+      const preferred = connections.find((conn) => conn.writable) || connections[0];
+      library.nasId = preferred.id;
+      library.nasPath = '/';
+    }
+    if (!library.nasPath) library.nasPath = '/';
+    const query = `id=${encodeURIComponent(library.nasId)}&path=${encodeURIComponent(library.nasPath)}${refresh ? '&refresh=1' : ''}`;
+    const data = await api(`/api/library/nas?${query}`, undefined, 60000);
+    if (requestEpoch !== epoch) return;
+    const normalized = normalizeLibrary(data, 'nas');
+    Object.assign(library, normalized, {
+      loaded: true, source: 'nas',
+      nasId: normalized.nasId || library.nasId,
+      nasPath: normalized.root || library.nasPath || '/',
+      nasName: normalized.nasName
+    });
+  } catch (error) {
+    if (requestEpoch !== epoch) return;
+    if (error.status === 401) { showLogin(error.message); return; }
+    $('library-error').textContent = `NAS 游戏库读取失败：${error.message}`;
+    $('library-error').hidden = false;
+  } finally {
+    library.loading = false;
+    buttonBusy('library-refresh', false, '重新扫描');
+    renderLibrary();
+  }
+}
+
+function setLibrarySource(source) {
+  const next = source === 'nas' ? 'nas' : 'ps5';
+  if (library.loading) return;
+  if (library.source === next) {
+    if (!library.loaded) loadLibrary();
+    else renderLibrary();
+    return;
+  }
+  library.source = next;
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem('ps5manage.librarySource', next);
+  } catch { /* file:// or privacy mode */ }
+  const keep = { nasId: library.nasId, nasPath: library.nasPath };
+  Object.assign(library, normalizeLibrary({ source: next, games: [], errors: [] }, next), keep,
+    { loaded: false, source: next, apps: { loaded: false, loading: false, available: false, error: '', titles: [] } });
+  $('library-error').hidden = true;
+  renderLibrary();
+  loadLibrary();
+}
+
 async function sizeLibraryGame(game) {
   if (library.sizing) return;
   library.sizing = game.path;
   renderLibrary();
   try {
-    const data = await api(`/api/library/size?path=${encodeURIComponent(game.path)}`, undefined, 600000);
+    const source = game.source || library.source;
+    const url = source === 'nas'
+      ? `/api/library/nas/size?id=${encodeURIComponent(game.nasId || library.nasId)}&path=${encodeURIComponent(game.path)}`
+      : `/api/library/size?path=${encodeURIComponent(game.path)}`;
+    const data = await api(url, undefined, 600000);
     game.size = Number(data.size) || 0;
   } catch (error) {
     if (error.status === 401) { showLogin(error.message); return; }
@@ -188,7 +352,12 @@ async function sizeLibraryGame(game) {
 }
 
 function openLibraryFolder(game) {
+  const source = game.source || library.source;
   const parent = game.path.slice(0, game.path.lastIndexOf('/')) || game.volume;
+  if (source === 'nas') {
+    openNasInFiles(game.nasId || library.nasId, game.path.slice(0, game.path.lastIndexOf('/')) || '/');
+    return;
+  }
   location.hash = '#/files';
   let tries = 0;
   const go = () => {
@@ -224,6 +393,7 @@ function volumeKind(path, label) {
 
 // PKG installs as library cards: from the console usbnet, not on any whitelisted volume.
 function libraryPackages() {
+  if (library.source === 'nas') return [];
   return library.apps.titles.filter((app) => app.origin === 'pkg' && !app.system).map((app) => ({
     pkg: true, title: app.title, name: app.name || app.title, folder: '', path: '', volume: '', volumeLabel: 'PKG 安装',
     platform: titlePlatform(app.title), size: null, mtime: 0, kind: 'pkg', format: '', scanRoot: ''
@@ -244,7 +414,7 @@ function libraryRegistration(game) {
 }
 
 async function loadLibraryApps() {
-  if (!authenticated || library.apps.loading) return;
+  if (!authenticated || library.apps.loading || library.source === 'nas') return;
   library.apps.loading = true;
   try {
     const data = await api(`/api/library/apps${library.host ? `?host=${encodeURIComponent(library.host)}` : ''}`, undefined, 40000);
@@ -499,6 +669,44 @@ function bindLibraryDialogs() {
   $('library-migrate').addEventListener('click', () => openMigrateDialog());
   $('files-migrate').addEventListener('click', () => openMigrateDialog());
   $('library-uninstall').addEventListener('click', () => openUninstallDialog());
+  $('library-source-ps5').addEventListener('click', () => setLibrarySource('ps5'));
+  $('library-source-nas').addEventListener('click', () => setLibrarySource('nas'));
+  $('library-nas-select').addEventListener('change', () => {
+    library.nasId = $('library-nas-select').value;
+    library.nasPath = '/';
+    library.loaded = false;
+    loadNasLibrary(true);
+  });
+  const loadNasPathFromInput = () => {
+    const value = ($('library-nas-path').value || '/').trim() || '/';
+    if (value === library.nasPath && library.loaded) return;
+    library.nasPath = value;
+    library.loaded = false;
+    loadNasLibrary(true);
+  };
+  $('library-nas-path').addEventListener('change', loadNasPathFromInput);
+  $('library-nas-path').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') { event.preventDefault(); loadNasPathFromInput(); }
+  });
+  $('library-nas-browse').addEventListener('click', async () => {
+    if (!authenticated) return;
+    if (!nas.loaded) await refreshNas();
+    const id = library.nasId || $('library-nas-select').value || (nas.connections[0] && nas.connections[0].id);
+    if (!id) { toast('请先到「文件管理 → NAS 存储」添加连接。', 'warning'); return; }
+    openNasDirPicker({
+      nasId: id,
+      initialPath: library.nasPath || '/',
+      title: '选择 NAS 游戏库目录',
+      subtitle: '选择要扫描游戏的 NAS 文件夹。',
+      noteText: '游戏可以是以游戏编号命名的文件夹、含 sce_sys + eboot.bin 的文件夹、.pkg / .fpkg、RAR 压缩包或镜像文件。',
+      onPick: (picked) => {
+        library.nasPath = picked || '/';
+        if ($('library-nas-path')) $('library-nas-path').value = library.nasPath;
+        library.loaded = false;
+        loadNasLibrary(true);
+      }
+    });
+  });
   $('migrate-source').addEventListener('change', () => { libraryMigrate.chosen.clear(); renderMigrateDialog(true); });
   for (const id of ['migrate-target', 'migrate-delete', 'migrate-register']) $(id).addEventListener('change', updateMigrateSummary);
   $('migrate-games').addEventListener('change', () => { syncAllBox('migrate-games', 'migrate-all'); updateMigrateSummary(); });

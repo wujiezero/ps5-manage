@@ -1233,19 +1233,18 @@ class WebDavWriteTests(unittest.TestCase):
         with self.assertRaisesRegex(NasError, 'Digest'):
             client.write('/a.bin', iter([b'x']), 1)
 
-    def test_read_only_connection_refuses_every_write(self):
+    def test_write_access_is_decided_by_the_nas_not_a_stored_flag(self):
         client = WebDavClient({**self.config, 'writable': False}, 5)
-        for action in (lambda: client.mkdir('/x'), lambda: client.write('/x', iter([b'']), 0),
-                       lambda: client.rename('/a', '/b'), lambda: client.delete('/a'), lambda: client.rmdir('/a')):
-            with self.assertRaisesRegex(NasError, '允许写入'):
-                action()
-        self.assertEqual([e for e in self.server.log if e[0] != 'PROPFIND'], [])
+        client.mkdir('/x')
+        client.write('/x/a.bin', iter([b'ok']), 2)
+        self.assertEqual(self.server.tree['/x/a.bin'], b'ok')
 
     def test_connection_check_does_a_write_round_trip(self):
         result = nas.check_connection(self.config)
         self.assertEqual(result['write'], 'ok')
         self.assertEqual(set(self.server.tree), {'/'}, 'test folder removed')
-        self.assertNotIn('write', nas.check_connection({**self.config, 'writable': False}))
+        # The probe always runs: the NAS permissions decide, not a stored switch.
+        self.assertEqual(nas.check_connection({**self.config, 'writable': False})['write'], 'ok')
 
 
 class FakeSmbModule:
@@ -1311,9 +1310,6 @@ class SmbWriteTests(unittest.TestCase):
             put_file(client, '/b/a b.bin', iter([b'12', b'34']), 4)
             self.assertEqual(fake.files['smb://nas/share/b/a%20b.bin'], b'1234')
             self.assertIn(('rename', 'smb://nas/share/b/a%20b.bin.part', 'smb://nas/share/b/a%20b.bin'), fake.calls)
-            read_only = nas.SmbClient({'protocol': 'smb', 'host': 'nas', 'share': 'share', 'path': '/'}, 5)
-            with self.assertRaisesRegex(NasError, '允许写入'):
-                read_only.write('/x', iter([b'']), 0)
 
     def test_short_part_is_removed_and_reported(self):
         fake = FakeSmbModule()
@@ -1345,11 +1341,11 @@ class FtpWriteTests(unittest.TestCase):
         conn.delete.assert_called_once_with('/root/b/old')
         conn.rmd.assert_called_once_with('/root/b/empty')
 
-    def test_read_only(self):
+    def test_write_does_not_require_a_stored_flag(self):
         client = nas.FtpClient({'protocol': 'ftp', 'host': '192.0.2.9'}, 5)
-        with mock.patch.object(client, '_connect') as connect, self.assertRaisesRegex(NasError, '允许写入'):
+        with mock.patch.object(client, '_connect') as connect:
             client.mkdir('/b')
-        connect.assert_not_called()
+        connect.assert_called_once()
 
 
 class MemoryNas(FakeClient):
@@ -1483,20 +1479,26 @@ class BackupTests(unittest.TestCase):
 
     def test_requests_are_checked(self):
         manager = self.manager()
-        with self.assertRaisesRegex(NasError, '允许写入'):
-            manager.start_backup(self.read_only, ['/data/savedata'], '/ps5')
         for paths in ([], ['/'], ['data'], ['/data/../etc'], ['/a', '/a'], ['/a'] * 21):
             with self.subTest(paths=paths), self.assertRaises(ValueError):
                 manager.start_backup(self.ident, paths, '/ps5')
         with self.assertRaises(ValueError):
             manager.start_backup(self.ident, ['/data/savedata'], '/ps5', 'zip')
 
-    def test_store_keeps_the_writable_switch(self):
-        listed = {item['id']: item['writable'] for item in self.store.list_public()}
-        self.assertEqual(listed, {self.ident: True, self.read_only: False})
+    def test_store_keeps_the_detected_write_state(self):
+        self.store.record_write(self.ident, True)
+        self.store.record_write(self.read_only, False, 'NAS 拒绝写入')
+        listed = {item['id']: item for item in self.store.list_public()}
+        self.assertEqual(listed[self.ident]['writable'], True)
+        self.assertEqual(listed[self.read_only]['writable'], False)
+        self.assertEqual(listed[self.read_only]['write_error'], 'NAS 拒绝写入')
+        self.assertEqual(listed[self.ident]['write_error'], '')
+        self.assertTrue(listed[self.ident]['write_checked'] > 0)
+        # A network failure keeps the previous verdict and never marks the check done.
+        self.store.record_write(self.read_only, False, '无法连接', checked=False)
         reopened = NasStore(Path(self.tmp.name) / 'nas.json')
         self.assertTrue(reopened.get(self.ident)['writable'])
-        self.assertFalse(reopened.get(self.read_only)['writable'])
+        self.assertFalse(reopened.list_public()[1]['writable'])
 
 
 class FtpHelpersTests(unittest.TestCase):

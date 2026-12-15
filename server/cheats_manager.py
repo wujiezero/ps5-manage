@@ -683,10 +683,8 @@ class CheatsManager:
             client.mkdir(current)
 
     def backup_to_nas(self, nas_id, dest_path, title_ids=None, mode='zip'):
-        """Back up console cheat files to a connected writable NAS path."""
+        """Back up console cheat files to a connected NAS path."""
         config = self.nas_store.get(nas_id)
-        if not config.get('writable'):
-            raise NasError('这个 NAS 连接设为只读，不能备份金手指', status=403)
         dest_path = clean_path(dest_path or '/ps5-cheats-backup')
         if mode not in ('zip', 'mirror'):
             raise CheatError('备份方式只能是 zip 或 mirror')

@@ -213,6 +213,14 @@ PKG 安装的游戏和「哪些文件夹注册过图标」来自主机 tom-ps5-u
 usbnet 不可用时返回 `available: false`，页面照常显示文件夹）。迁移（`server/migrate.py`）和卸载（`server/uninstall.py`）
 是 `TransferManager` 的 `migrate` / `uninstall` 任务，和 NAS 任务共用一个队列，细节见 [文件管理](file-manager.md)。
 
+**NAS 游戏库**（`server/nas_library.py`）与 PS5 游戏库并列，页面顶部切换，PS5 未连接时也可使用。
+`GET /api/library/nas?id=&path=&refresh=` 在所选 NAS 连接（默认起始路径 `/`，可填子路径）下做有界遍历
+（最多 3 层、600 个目录、800 个游戏）：以游戏编号命名或含 `sce_sys` + `eboot.bin` 的文件夹、`.ffpkg` / `.exfat` /
+`.ffpfs` / `.ffpfsc` 镜像、`.pkg` / `.fpkg` 和 RAR（含 `.partNN.rar` 分卷组）算游戏，点开头的条目忽略。
+扫描结果按连接 + 路径缓存 60 秒，名称只用离线 / 缓存标题库（不访问 PS5），大小由 `GET /api/library/nas/size`
+按需统计并缓存到 `<data>/library-nas-sizes.json`，封面由 `GET /api/library/nas/icon` 取 `sce_sys/icon0.png`
+并缓存到 `<data>/library-nas-icons/`。
+
 ## 会话与登录
 
 - 登录后写入 `ps5_session` Cookie：`HttpOnly; Secure; SameSite=Lax; Max-Age=30 天`。

@@ -85,7 +85,7 @@ function fixture(extra = {}) {
       renderOverviewServices, renderOverviewTelemetry, hasActiveConsoleTransfer, maybeRefreshOverviewExtras,
       readOverviewRefreshRate, setOverviewRefreshRate, getOverviewRefreshMs: () => overviewRefreshMs,
       setActivityFilter, renderRepo, renderPs5Catalog,
-      files, filesRow, nasRow, filesVisibleEntries, titleIdOf, titleNames, flushTitleNames, normalizeFilesEntries,
+      files, filesRow, renderFiles, nasRow, filesVisibleEntries, titleIdOf, titleNames, flushTitleNames, normalizeFilesEntries,
       filesVolumeLabel, filesVolumeIcon, renderFilesVolumes, NAS_PACKAGE,
       nas, nasArchiveSelection, nasArchiveSelections, nasInstallSelection, nasInstall, openNasInstallDialog,
       moveNasInstallItem, removeNasInstallItem, updateNasControls, mergeNasJobs,
@@ -1454,4 +1454,109 @@ test('PKG install deduplicates console shadow copy/transfer tasks and avoids dou
     transfers: [{ id: 'c2', kind: 'download', name: 'other.bin', size: 100, done: 100, state: 'done', speed: 0 }]
   });
   assert.equal(ui.filesTransferTasks().length, 0, 'cleared terminal console jobs stay hidden');
+});
+
+test('NAS game library: kinds, counts, icon URL, open-folder action and row menu', () => {
+  const ui = fixture();
+  ui.setAuthenticated(true);
+  const data = ui.normalizeLibrary({
+    source: 'nas', nas_id: 'n1', nas_name: '家里 NAS', root: '/games',
+    games: [
+      { title: 'PPSA00001', name: 'Game', folder: 'PPSA00001', path: '/games/PPSA00001', volume_label: '家里 NAS', platform: 'PS5', size: null, kind: 'folder', scan_root: '/games', source: 'nas', nas_id: 'n1' },
+      { name: 'CUSA00002.pkg', title: 'CUSA00002', path: '/games/CUSA00002.pkg', kind: 'package', size: 20, volume_label: '家里 NAS', scan_root: '/games', source: 'nas', nas_id: 'n1' },
+      { name: 'Old', path: '/games/Old.part01.rar', kind: 'archive', parts: 2, size: 5, volume_label: '家里 NAS', scan_root: '/games', source: 'nas', nas_id: 'n1' }
+    ]
+  }, 'nas');
+  assert.equal(data.source, 'nas');
+  assert.equal(data.nasId, 'n1');
+  assert.equal(data.root, '/games');
+  assert.deepEqual(data.games.map((game) => game.kind), ['folder', 'package', 'archive']);
+  Object.assign(ui.library, data, { loaded: true });
+  assert.equal(ui.libraryCounts(), '1 个游戏文件夹、1 个 PKG、1 个压缩包');
+  const labels = (card) => {
+    const out = [];
+    const walk = (node) => { if (node.tagName === 'button') out.push(node.textContent); node.children.forEach(walk); };
+    walk(card);
+    return out;
+  };
+  const [folder, pkg, archive] = data.games.map((game) => ui.libraryCard(game));
+  assert.deepEqual(labels(folder), ['计算大小', '打开文件夹']);
+  assert.match(folder.children[0].src, /\/api\/library\/nas\/icon\?id=n1&path=%2Fgames%2FPPSA00001/);
+  assert.equal(pkg.children[0].tagName, 'span', 'packages have no cover request');
+  assert.match(textOf(pkg), /PKG 安装包/);
+  assert.match(textOf(archive), /RAR 压缩包（2 个分卷）/);
+  ui.node('library-search').value = 'cusa';
+  assert.deepEqual(ui.libraryVisible().map((game) => game.name), ['CUSA00002.pkg']);
+  ui.node('library-search').value = '';
+  assert.equal(ui.libraryVisible().length, 3, 'NAS filter ignores the PS5 path select');
+
+  const row = ui.nasRow({ name: 'movie.mkv', path: '/movies/movie.mkv', dir: false, size: 1, mtime: 0 });
+  let menu = null;
+  const walk = (node) => {
+    if (node.tagName === 'button' && node.dataset && node.dataset.nasMenuButton === '/movies/movie.mkv') menu = node;
+    (node.children || []).forEach(walk);
+  };
+  walk(row);
+  assert.ok(menu, 'every NAS row exposes its own action menu');
+  assert.equal(row.children.length, 5, 'checkbox, name, size, time, actions');
+});
+
+
+test('file manager keeps NAS reachable when the PS5 file service is offline', () => {
+  const ui = fixture();
+  ui.setAuthenticated(true);
+  ui.files.info = { configured: true, reachable: false, host: '192.0.2.5', hosts: [] };
+  ui.files.loaded = true;
+  ui.files.mode = 'ps5';
+  ui.renderFiles();
+  assert.equal(ui.node('files-main').hidden, false, 'the layout stays visible so the NAS rail is reachable');
+  assert.equal(ui.node('files-unreachable').hidden, false);
+  assert.equal(ui.node('files-ps5-content').hidden, true, 'PS5 browsing controls stay hidden while offline');
+  assert.match(textOf(ui.node('files-volumes')), /PS5 存储/);
+
+  ui.nas.loaded = true;
+  ui.nas.connections = [{ id: 'n1', name: '家里 NAS', protocol: 'smb', host: '192.168.1.20', writable: true, write_checked: 1700000000 }];
+  ui.nas.activeId = 'n1';
+  ui.nas.path = '/games';
+  ui.files.mode = 'nas';
+  ui.renderFiles();
+  assert.equal(ui.node('files-nas-pane').hidden, false);
+  assert.equal(ui.node('files-ps5-pane').hidden, true);
+  assert.match(textOf(ui.node('nas-list')), /家里 NAS/);
+  assert.match(textOf(ui.node('nas-list')), /可写/);
+  ui.updateNasControls();
+  assert.equal(ui.node('nas-upload').disabled, false, 'NAS upload stays available without a console');
+  assert.equal(ui.node('nas-send').disabled, true, 'sending to the offline PS5 is disabled');
+});
+
+test('game library page switches between PS5 and NAS sources', () => {
+  const ui = fixture();
+  ui.setAuthenticated(true);
+  ui.nas.loaded = true;
+  ui.nas.connections = [{ id: 'n1', name: '家里 NAS', protocol: 'smb', host: '192.168.1.20', writable: true, write_checked: 1700000000 }];
+  Object.assign(ui.library, ui.normalizeLibrary({
+    source: 'nas', nas_id: 'n1', nas_name: '家里 NAS', root: '/games',
+    games: [{ name: 'Old', path: '/games/Old.part01.rar', kind: 'archive', parts: 2, size: 5, volume_label: '家里 NAS', scan_root: '/games', source: 'nas', nas_id: 'n1' }],
+    scan_paths: [{ path: '/games', volume_label: '家里 NAS', exists: true, games: 1 }],
+    scan_config: { source: 'nas', depth: 3 }
+  }, 'nas'), { loaded: true });
+  ui.renderLibrary();
+  assert.equal(ui.node('library-source-nas').attributes['aria-pressed'], 'true');
+  assert.equal(ui.node('library-source-ps5').attributes['aria-pressed'], 'false');
+  assert.equal(ui.node('library-nas-controls').hidden, false);
+  assert.equal(ui.node('library-volume').hidden, true);
+  assert.equal(ui.node('library-migrate').hidden, true, 'PS5-only migration is hidden for NAS');
+  assert.equal(ui.node('library-uninstall').hidden, true, 'PS5-only uninstall is hidden for NAS');
+  assert.match(textOf(ui.node('library-summary')), /NAS 家里 NAS · \/games · 1 个压缩包/);
+  assert.match(textOf(ui.node('library-scan-note')), /最多向下 3 层/);
+  assert.match(textOf(ui.node('library-grid')), /Old/);
+  assert.equal(ui.node('library-nas-select').children.length, 1);
+  assert.equal(ui.node('library-nas-select').children[0].textContent, '家里 NAS');
+
+  ui.library.source = 'ps5';
+  Object.assign(ui.library, ui.normalizeLibrary({ host: '192.0.2.5', games: [] }), { source: 'ps5', loaded: true });
+  ui.renderLibrary();
+  assert.equal(ui.node('library-source-ps5').attributes['aria-pressed'], 'true');
+  assert.equal(ui.node('library-nas-controls').hidden, true);
+  assert.equal(ui.node('library-migrate').hidden, false);
 });

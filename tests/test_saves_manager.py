@@ -251,11 +251,6 @@ class SavesManagerTests(unittest.TestCase):
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_backup_rolling_retention_and_safe_restore(self):
-        # Read-only NAS is refused
-        with self.assertRaises(NasError) as ctx:
-            self.mgr.start_backup('192.168.1.50', 'nas-ro', '/saves-bak', ['/user/home/10000000/savedata_prospero/PPSA01342'])
-        self.assertEqual(ctx.exception.status, 403)
-
         # Seed two older regular backups + one beforerestore safety backup
         self.nas_fs['/saves-bak'] = None
         self.nas_fs['/saves-bak/PPSA01342'] = None

@@ -292,14 +292,17 @@ function renderFiles() {
   const unreachable = $('files-unreachable');
   const main = $('files-main');
   const loading = $('files-loading');
+  const content = $('files-ps5-content');
   const info = files.info;
   const showSetup = !files.loading && (!info || !info.configured);
   const showUnreachable = !files.loading && Boolean(info && info.configured && !info.reachable);
   const showLoading = files.loading && !info;
-  setup.hidden = !showSetup;
-  unreachable.hidden = !showUnreachable;
-  main.hidden = showSetup || showUnreachable || showLoading;
+  if (setup) setup.hidden = !showSetup;
+  if (unreachable) unreachable.hidden = !showUnreachable;
+  if (content) content.hidden = showSetup || showUnreachable || showLoading;
   if (loading) loading.hidden = !showLoading;
+  // The rail (and the NAS pane) must stay reachable when the console is away.
+  if (main) main.hidden = false;
   const chip = $('files-host-chip');
   if (showLoading) chip.textContent = '连接中…';
   else if (!info || !info.configured) chip.textContent = '未配置';
@@ -308,26 +311,24 @@ function renderFiles() {
   $('files-host-sub').textContent = info && info.configured
     ? (info.reachable
       ? `已连接 ${info.host || '主机'}${info.backend === 'ftp' ? ' · 通过 FTP（zftpd）' : info.backend === 'http' ? ' · 通过 tom-ps5-usbnet' : ''}${info.base ? ` · ${info.base}` : ''}`
-      : `无法连接 ${info.host || '文件服务'}`)
-    : '选择要浏览的 PS5 主机。';
+      : `无法连接 ${info.host || '文件服务'} · 仍可浏览 NAS`)
+    : '选择要浏览的 PS5 主机，或直接使用 NAS 存储。';
   if (showSetup) renderFilesSetup();
   if (showUnreachable) {
     $('files-unreachable-text').textContent = info.error || `无法连接 ${info.host || '文件服务'}，请确认主机已开机，并运行 zftpd（FTP）或 tom-ps5-usbnet。`;
   }
   setFilesError(files.error);
-  if (main.hidden) {
-    updateFilesControls();
-    renderFilesTransfers();
-    return;
-  }
   renderFilesVolumes();
-  renderFilesCrumbs();
-  renderFilesRows();
-  renderFilesStatus();
+  if (files.mode !== 'nas') {
+    renderFilesCrumbs();
+    renderFilesRows();
+    renderFilesStatus();
+  }
   renderFilesTransfers();
   $('files-ps5-pane').hidden = files.mode !== 'ps5';
   $('files-nas-pane').hidden = files.mode !== 'nas';
   updateFilesControls();
+  if (typeof maybeAutoOpenNas === 'function') maybeAutoOpenNas();
 }
 
 function renderFilesSetup() {
@@ -360,7 +361,25 @@ function renderFilesVolumes() {
   const active = filesVolumeOf(files.path);
   const fragment = document.createDocumentFragment();
   if (!files.volumes.length) {
-    fragment.append(makeElement('p', 'files-rail-empty', '没有可用的存储位置。'));
+    const info = files.info;
+    if (!files.loading && (!info || !info.configured || !info.reachable)) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'files-vol';
+      const isActive = files.mode === 'ps5';
+      if (isActive) button.dataset.active = 'true';
+      button.setAttribute('aria-pressed', String(isActive));
+      button.setAttribute('aria-label', 'PS5 存储（未连接）');
+      const top = makeElement('div', 'files-vol-top');
+      top.append(makeIcon('i-off'), makeElement('span', 'files-vol-name', 'PS5 存储'));
+      const sub = makeElement('div', 'files-vol-sub');
+      sub.append(makeElement('span', '', info && info.host ? info.host : '未连接'), makeElement('span', '', '未连接'));
+      button.append(top, sub);
+      button.addEventListener('click', () => { setFilesMode('ps5'); renderFiles(); });
+      fragment.append(button);
+    } else {
+      fragment.append(makeElement('p', 'files-rail-empty', '没有可用的存储位置。'));
+    }
   }
   for (const volume of files.volumes) {
     const used = volume.total && volume.free !== null
@@ -634,7 +653,7 @@ function renderFilesStatus() {
 function updateFilesControls() {
   if (!$('files-upload')) return;
   const locked = !authenticated || files.loading || files.busy || files.configBusy;
-  const mainReady = !$('files-main').hidden && files.loaded;
+  const mainReady = files.loaded && Boolean(files.info && files.info.reachable);
   const setButton = (id, disabled) => {
     const node = $(id);
     if (node) node.disabled = disabled;
@@ -847,15 +866,20 @@ function connectFilesSetup() {
   configureFilesHost(host);
 }
 
-function openFilesNameDialog(mode, entry) {
-  if (!authenticated || files.busy || !files.path) return;
+function openFilesNameDialog(mode, entry, source = 'ps5') {
+  const nasSource = source === 'nas';
+  if (!authenticated || files.busy) return;
+  if (nasSource ? !nasActive() || !nas.path : !files.path) return;
   filesNameMode = mode;
   filesNameTarget = entry || null;
+  filesNameSource = nasSource ? 'nas' : 'ps5';
   const renaming = mode === 'rename' && entry;
+  const item = nasSource ? nasActive() : null;
+  const base = nasSource ? nas.path : files.path;
   $('files-name-title').textContent = renaming ? '重命名' : '新建文件夹';
   $('files-name-desc').textContent = renaming
-    ? `重命名 ${entry.name}；文件路径会随之更新。`
-    : `在 ${files.path} 中创建文件夹。`;
+    ? (nasSource ? `重命名 ${entry.name}；NAS 上的路径会随之更新。` : `重命名 ${entry.name}；文件路径会随之更新。`)
+    : (nasSource ? `在 NAS「${item ? item.name : ''}」的 ${base} 中创建文件夹。` : `在 ${files.path} 中创建文件夹。`);
   $('files-name-hint').textContent = '名称不能包含斜杠或控制字符，且不能是 . 或 ..。';
   const input = $('files-name-input');
   input.value = renaming ? entry.name : '';
@@ -906,7 +930,17 @@ async function submitFilesName(event) {
   const requestEpoch = epoch;
   let saved = false;
   try {
-    if (mode === 'mkdir') {
+    if (filesNameSource === 'nas') {
+      const item = nasActive();
+      if (!item) throw new Error('请先选择 NAS 连接。');
+      if (mode === 'mkdir') {
+        await api('/api/nas/mkdir', { id: item.id, path: filesJoin(nas.path, value) });
+        toast(`已在 NAS 创建文件夹 ${value}。`, 'success');
+      } else {
+        await api('/api/nas/rename', { id: item.id, from: target.path, to: filesJoin(nasParentPath(target.path), value) });
+        toast(`已重命名为 ${value}。`, 'success');
+      }
+    } else if (mode === 'mkdir') {
       await api('/api/files/mkdir', { path: filesJoin(files.path, value) });
       toast(`已创建文件夹 ${value}。`, 'success');
     } else {
@@ -930,14 +964,21 @@ async function submitFilesName(event) {
     $('files-name-cancel').disabled = false;
     updateFilesControls();
   }
-  if (saved) refreshFilesPage({ manual: false });
+  if (saved) {
+    if (filesNameSource === 'nas') loadNasPath(nas.path);
+    else refreshFilesPage({ manual: false });
+  }
 }
 
-function openFilesDelete(entry) {
+function openFilesDelete(entry, source = 'ps5') {
   if (!authenticated || files.busy) return;
   files.deleteTarget = entry;
+  filesDeleteSource = source === 'nas' ? 'nas' : 'ps5';
+  $('files-delete-lead').textContent = filesDeleteSource === 'nas' ? '将从 NAS 删除 ' : '将从主机删除 ';
   $('files-delete-name').textContent = entry.name;
-  $('files-delete-extra').textContent = entry.dir ? '文件夹中的所有内容会被一并删除。' : '';
+  $('files-delete-extra').textContent = entry.dir
+    ? (filesDeleteSource === 'nas' ? 'NAS 文件夹中的所有内容会被一并删除。' : '文件夹中的所有内容会被一并删除。')
+    : '';
   $('files-delete-error').textContent = '';
   $('files-delete-error').hidden = true;
   $('files-delete-cancel').disabled = false;
@@ -958,8 +999,15 @@ async function confirmFilesDelete() {
   $('files-delete-error').hidden = true;
   const requestEpoch = epoch;
   let removed = false;
+  const nasSource = filesDeleteSource === 'nas';
   try {
-    await api('/api/files/delete', { path: target.path });
+    if (nasSource) {
+      const item = nasActive();
+      if (!item) throw new Error('请先选择 NAS 连接。');
+      await api('/api/nas/remove', { id: item.id, path: target.path });
+    } else {
+      await api('/api/files/delete', { path: target.path });
+    }
     removed = true;
     $('files-delete-dialog').close();
     toast(`已删除 ${target.name}。`, 'success');
@@ -980,7 +1028,8 @@ async function confirmFilesDelete() {
   }
   if (removed) {
     files.deleteTarget = null;
-    refreshFilesPage({ manual: false });
+    if (nasSource) loadNasPath(nas.path);
+    else refreshFilesPage({ manual: false });
   }
 }
 
@@ -1458,7 +1507,8 @@ function filesTransferTasks() {
     const elapsed = task.started ? (end - task.started) / 1000 : null;
     tasks.push({
       key: `upload:${task.id}`, kind: 'upload', name: task.name, state: task.state,
-      sub: `本机浏览器 → ${files.path || 'PS5'}`, done: task.done, total: task.size,
+      sub: task.nasId ? `本机浏览器 → NAS ${task.nasDir || '/'}` : `本机浏览器 → ${files.path || 'PS5'}`,
+      done: task.done, total: task.size,
       speed: task.state === 'run' ? task.speed : 0, elapsed,
       eta: task.state === 'run' && task.speed > 0 ? (task.size - task.done) / task.speed : null,
       error: task.state === 'fail' ? task.note : '',
@@ -1806,7 +1856,7 @@ function askFilesOverwriteSingle(name) {
   return new Promise((resolve) => openFilesOverwrite([name], resolve));
 }
 
-function enqueueFilesUploads(items, { overwrite = new Set(), skip = new Set() } = {}) {
+function enqueueFilesUploads(items, { overwrite = new Set(), skip = new Set(), nasId = '', nasDir = '' } = {}) {
   files.uploads = [];
   for (const file of items) {
     const id = ++files.uploadSeq;
@@ -1823,7 +1873,9 @@ function enqueueFilesUploads(items, { overwrite = new Set(), skip = new Set() } 
       finished: 0,
       note: '',
       file,
-      overwrite: overwrite.has(file.name)
+      overwrite: overwrite.has(file.name),
+      nasId,
+      nasDir
     });
   }
   files.drawer = true;
@@ -1871,7 +1923,10 @@ function uploadFilesOne(task) {
     task.started = Date.now();
     let lastAt = started;
     let lastBytes = 0;
-    xhr.open('POST', `/api/files/upload?path=${encodeURIComponent(files.path)}&overwrite=${task.overwrite ? 'true' : 'false'}`);
+    const url = task.nasId
+      ? `/api/nas/upload?id=${encodeURIComponent(task.nasId)}&path=${encodeURIComponent(task.nasDir)}&overwrite=${task.overwrite ? 'true' : 'false'}`
+      : `/api/files/upload?path=${encodeURIComponent(files.path)}&overwrite=${task.overwrite ? 'true' : 'false'}`;
+    xhr.open('POST', url);
     xhr.responseType = 'json';
     xhr.setRequestHeader('X-Filename', encodeURIComponent(task.name));
     xhr.setRequestHeader('X-CSRF-Token', csrf);
@@ -1971,14 +2026,19 @@ async function pumpFilesUploads() {
   const failed = files.uploads.filter((task) => task.state === 'fail').length;
   if (done || failed) {
     toast(failed ? `上传结束：${done} 个成功，${failed} 个失败。` : `已上传 ${done} 个文件。`, failed ? 'info' : 'success');
-    if (files.path) refreshFilesPage({ manual: false });
+    if (files.uploads.some((task) => task.nasId)) {
+      if (nasActive()) loadNasPath(nas.path);
+    } else if (files.path) refreshFilesPage({ manual: false });
   }
 }
 
 function showFilesDrop(show) {
   const drop = $('files-drop');
   drop.hidden = !show;
-  $('files-drop-path').textContent = files.path || '—';
+  const item = files.mode === 'nas' ? nasActive() : null;
+  $('files-drop-path').textContent = files.mode === 'nas'
+    ? (item ? `${item.name} · ${nas.path}` : '—')
+    : (files.path || '—');
 }
 
 const hasFileDrag = (event) => Boolean(event.dataTransfer && Array.from(event.dataTransfer.types || []).includes('Files'));
@@ -2008,7 +2068,10 @@ function bindFilesDrag() {
     filesDragDepth = 0;
     showFilesDrop(false);
     const dropped = Array.from(event.dataTransfer.files || []);
-    if (dropped.length) queueFilesUpload(dropped);
+    if (dropped.length) {
+      if (files.mode === 'nas') queueNasUpload(dropped);
+      else queueFilesUpload(dropped);
+    }
     else toast('只能拖入文件；文件夹请先打包为压缩包。', 'info');
   });
   document.addEventListener('dragover', (event) => {
@@ -2077,6 +2140,9 @@ function resetFilesPanel() {
   filesInfoRequested = '';
   filesNameMode = '';
   filesNameTarget = null;
+  filesNameSource = 'ps5';
+  filesDeleteSource = 'ps5';
+  filesAutoNasChecked = false;
   filesOverwritePending = null;
   filesDragDepth = 0;
   setFilesError('');

@@ -40,12 +40,29 @@ function setFilesMode(mode) {
 }
 
 function resetNasPanel() {
-  Object.assign(nas, { loaded: false, connections: [], activeId: '', path: '/', entries: [], loading: false, error: '', editing: null, busy: false });
+  Object.assign(nas, { loaded: false, connections: [], activeId: '', path: '/', entries: [], loading: false, error: '', editing: null, busy: false, opBusy: false, menuTarget: null, menuTrigger: null, writeRefreshTries: 0 });
   Object.assign(nasInstall, { busy: false, nasId: '', nasName: '', host: '', items: [], ignored: 0, clearSelection: false });
   nas.selected.clear();
+  clearTimeout(nasWriteRefreshTimer);
   files.mode = 'ps5';
   if ($('nas-list')) $('nas-list').replaceChildren();
   if ($('nas-body')) $('nas-body').replaceChildren();
+}
+
+let nasWriteRefreshTimer = null;
+
+function scheduleNasWriteRefresh() {
+  clearTimeout(nasWriteRefreshTimer);
+  const pending = (nas.connections || []).some((item) => !item.write_checked);
+  if (!pending) {
+    nas.writeRefreshTries = 0;
+    return;
+  }
+  if ((nas.writeRefreshTries || 0) >= 5) return;
+  nas.writeRefreshTries = (nas.writeRefreshTries || 0) + 1;
+  nasWriteRefreshTimer = setTimeout(() => {
+    if (authenticated) refreshNas();
+  }, 2000);
 }
 
 async function refreshNas() {
@@ -59,11 +76,17 @@ async function refreshNas() {
     nas.backupRoots = Array.isArray(data.backup_roots) ? data.backup_roots.filter((item) => typeof item === 'string') : [];
     nas.loaded = true;
     if (nas.activeId && !nasActive()) setFilesMode('ps5');
+    scheduleNasWriteRefresh();
   } catch (error) {
     if (error.status === 401) showLogin(error.message);
     nas.loaded = true;
   }
   renderNasRail();
+  if (files.mode === 'nas' && nasActive()) {
+    renderNasStatus();
+    updateNasControls();
+  }
+  maybeAutoOpenNas();
 }
 
 function renderNasRail() {
@@ -71,7 +94,7 @@ function renderNasRail() {
   if (!box) return;
   const fragment = document.createDocumentFragment();
   if (nas.loaded && !nas.connections.length) {
-    fragment.append(makeElement('p', 'files-rail-empty', '还没有 NAS。添加后可把 NAS 上的文件直接传到 PS5。'));
+    fragment.append(makeElement('p', 'files-rail-empty', '还没有 NAS。添加后可在 PS5 未连接时管理 NAS 文件，或把文件传到 PS5。'));
   }
   for (const item of nas.connections) {
     const button = document.createElement('button');
@@ -84,7 +107,10 @@ function renderNasRail() {
     const top = makeElement('div', 'files-vol-top');
     top.append(makeIcon('i-nas'), makeElement('span', 'files-vol-name', item.name));
     const sub = makeElement('div', 'files-vol-sub');
-    sub.append(makeElement('span', 'mono', `${item.host}${item.share ? `/${item.share}` : ''}`), makeElement('span', '', NAS_PROTOCOL[item.protocol] || item.protocol));
+    const write = !item.write_checked ? '检测中' : item.writable ? '可写' : '只读';
+    sub.append(makeElement('span', 'mono', `${item.host}${item.share ? `/${item.share}` : ''}`),
+      makeElement('span', '', `${NAS_PROTOCOL[item.protocol] || item.protocol} · ${write}`));
+    if (item.write_checked && !item.writable && item.write_error) button.title = item.write_error;
     button.append(top, sub);
     if (item.credentials_ok === false) button.append(makeElement('p', 'files-vol-foot nas-warn', '账号无法解密，请编辑后重新填写'));
     button.addEventListener('click', () => openNas(item.id));
@@ -93,15 +119,45 @@ function renderNasRail() {
   box.replaceChildren(fragment);
 }
 
-function openNas(id) {
-  if (nas.activeId !== id) {
+function openNas(id, targetPath = '') {
+  const changed = nas.activeId !== id;
+  if (changed) {
     nas.activeId = id;
     nas.selected.clear();
     nas.entries = [];
     $('nas-filter').value = '';
   }
   setFilesMode('nas');
-  loadNasPath(nas.activeId === id && nas.path && nas.entries.length ? nas.path : '/');
+  const path = targetPath || (!changed && nas.path && nas.entries.length ? nas.path : '/');
+  loadNasPath(path);
+}
+
+// When the PS5 file service cannot be used (never configured or unreachable),
+// land on the first NAS connection instead of the console's empty pane.
+function maybeAutoOpenNas() {
+  if (filesAutoNasChecked || files.mode !== 'ps5' || !files.info || !nas.loaded) return;
+  if (!nas.connections.length) return;
+  const info = files.info;
+  if (info.configured && info.reachable) return;
+  filesAutoNasChecked = true;
+  openNas(nas.connections[0].id);
+}
+
+function openNasInFiles(nasId, path) {
+  const target = str(nasId);
+  let tries = 0;
+  const go = () => {
+    if (target && nas.loaded && nas.connections.some((item) => item.id === target)) {
+      openNas(target, path || '/');
+      return;
+    }
+    if (target && (tries += 1) < 60) setTimeout(go, 200);
+  };
+  if (location.hash === '#/files') go();
+  else {
+    location.hash = '#/files';
+    setTimeout(go, 120);
+  }
 }
 
 async function loadNasPath(path) {
@@ -189,6 +245,12 @@ function renderNasStatus() {
   if (!nas.loading && chosen.length) {
     text += ` · 已选 ${chosen.length} 项`;
     if (chosenBytes) text += `（文件 ${formatBytes(chosenBytes)}${chosen.some((entry) => entry.dir) ? '，另含文件夹' : ''}）`;
+  }
+  const item = nasActive();
+  if (!nas.loading && item) {
+    if (!item.write_checked) text += nas.writeRefreshTries >= 5 ? ' · 写入权限未知' : ' · 正在检测写入权限…';
+    else if (!item.writable) text += ` · NAS 只读${item.write_error ? `（${item.write_error}）` : '（无法上传、新建或删除）'}`;
+    else text += ' · 可写';
   }
   $('nas-status').textContent = text;
 }
@@ -311,9 +373,20 @@ function nasRow(entry) {
     if (action) wrap.append(action);
   }
   nameCell.append(wrap);
+  const actionCell = document.createElement('td');
+  actionCell.className = 'files-actions-col';
+  const menuButton = document.createElement('button');
+  menuButton.type = 'button';
+  menuButton.className = 'files-row-menu';
+  menuButton.dataset.nasMenuButton = entry.path;
+  menuButton.setAttribute('aria-label', `更多操作：${entry.name}`);
+  menuButton.setAttribute('aria-haspopup', 'menu');
+  menuButton.setAttribute('aria-expanded', 'false');
+  menuButton.append(makeIcon('i-menu'));
+  actionCell.append(menuButton);
   row.append(check, nameCell,
     makeElement('td', 'num files-size-col', entry.dir ? '—' : formatBytes(entry.size)),
-    makeElement('td', 'num files-time-col', formatFileTime(entry.mtime)));
+    makeElement('td', 'num files-time-col', formatFileTime(entry.mtime)), actionCell);
   row.addEventListener('dblclick', (event) => {
     if (!event.target.closest('button, input') && entry.dir) loadNasPath(entry.path);
   });
@@ -322,8 +395,19 @@ function nasRow(entry) {
 
 function updateNasControls() {
   if (!$('nas-send')) return;
-  const locked = !authenticated || nas.loading || nas.busy || nasInstall.busy;
+  const locked = !authenticated || nas.loading || nas.busy || nas.opBusy || nasInstall.busy || files.busy;
   const reachable = Boolean(files.info && files.info.reachable);
+  const item = nasActive();
+  const canManage = Boolean(item) && !locked;
+  for (const [id, label] of [['nas-upload', '上传文件到当前 NAS 文件夹'], ['nas-mkdir', '在当前 NAS 文件夹新建文件夹']]) {
+    const button = $(id);
+    if (!button) continue;
+    button.disabled = !canManage;
+    button.title = !item ? '请先在左侧选择 NAS 连接'
+      : item.write_checked && !item.writable ? `NAS 账号为只读${item.write_error ? `：${item.write_error}` : ''}`
+        : !item.write_checked ? '正在检测 NAS 写入权限；检测前仍可尝试写入'
+        : label;
+  }
   $('nas-send').disabled = locked || !nas.selected.size || !reachable;
   $('nas-send').title = reachable ? '' : '需要先连接 PS5 文件服务';
   const install = nasInstallSelection();
@@ -350,8 +434,10 @@ function updateNasControls() {
       : archives.length ? (archives.length > 1 ? `按勾选顺序依次解压安装 ${archives.length} 个压缩包` : '')
         : '勾选一个或多个 .rar / .partNN.rar 分卷后可以解压安装';
   $('nas-refresh').disabled = locked;
-  $('nas-edit').disabled = !authenticated || !nasActive();
+  $('nas-edit').disabled = !authenticated || !item;
   $('nas-add').disabled = !authenticated;
+  for (const button of $$('#nas-body [data-nas-menu-button]')) button.disabled = !canManage;
+  for (const button of $$('#nas-menu [data-nas-menu]')) button.disabled = locked || !nas.menuTarget;
   const all = $('nas-select-all');
   const visible = nasVisibleEntries();
   const chosen = visible.filter((entry) => nas.selected.has(entry.path)).length;
@@ -359,6 +445,192 @@ function updateNasControls() {
   all.checked = visible.length > 0 && chosen === visible.length;
   all.indeterminate = chosen > 0 && chosen < visible.length;
   syncNasOrderBadges();
+}
+
+/* ── NAS 文件管理（浏览 / 上传 / 下载 / 重命名 / 复制 / 移动 / 删除） ── */
+
+async function runNasOp(action) {
+  if (nas.opBusy) return false;
+  nas.opBusy = true;
+  updateNasControls();
+  try {
+    await action();
+    return true;
+  } catch (error) {
+    if (error.status === 401) {
+      showLogin(error.message);
+      return false;
+    }
+    toast(error.message || 'NAS 操作失败。', 'error');
+    return false;
+  } finally {
+    nas.opBusy = false;
+    updateNasControls();
+  }
+}
+
+function nasDownload(entry) {
+  const item = nasActive();
+  if (!item || !entry || entry.dir) return;
+  const link = document.createElement('a');
+  link.href = `/api/nas/download?id=${encodeURIComponent(item.id)}&path=${encodeURIComponent(entry.path)}`;
+  link.setAttribute('download', entry.name);
+  link.rel = 'noopener';
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+function moveNasTo(mode, entry) {
+  const item = nasActive();
+  if (!item || !entry) return;
+  const parent = nasParentPath(entry.path);
+  openNasDirPicker({
+    nasId: item.id,
+    initialPath: parent,
+    title: mode === 'copy' ? `复制 ${entry.name} 到…` : `移动 ${entry.name} 到…`,
+    subtitle: `选择 NAS「${item.name}」上的目标文件夹。`,
+    noteText: '只会显示当前 NAS 连接里的文件夹；同名目标已存在时会拒绝。',
+    onPick: (destination) => {
+      const target = filesJoin(destination || '/', entry.name);
+      if (target === entry.path) return;
+      runNasOp(async () => {
+        await api(mode === 'copy' ? '/api/nas/copy' : '/api/nas/move',
+          { id: item.id, from: entry.path, to: target });
+        toast(mode === 'copy' ? `已复制到 ${target}。` : `已移动到 ${target}。`, 'success');
+        loadNasPath(nas.path);
+      });
+    }
+  });
+}
+
+function openNasMenu(trigger) {
+  const path = trigger.dataset.nasMenuButton;
+  const entry = nas.entries.find((item) => item.path === path);
+  if (!entry) return;
+  closeNasMenu({ restoreFocus: false });
+  nas.menuTarget = entry;
+  nas.menuTrigger = trigger;
+  const menu = $('nas-menu');
+  const labels = {
+    download: entry.dir ? '文件名' : `下载 ${entry.name}`,
+    rename: `重命名 ${entry.name}`,
+    copy: `复制 ${entry.name} 到…`,
+    move: `移动 ${entry.name} 到…`,
+    remove: `删除 ${entry.name}`
+  };
+  for (const item of $$('#nas-menu [data-nas-menu]')) {
+    const action = item.dataset.nasMenu;
+    item.disabled = !authenticated || nas.opBusy;
+    if (action === 'download') item.hidden = entry.dir;
+    item.setAttribute('aria-label', labels[action] || action);
+  }
+  if (isPhone()) {
+    const items = $$('#nas-menu [data-nas-menu]').filter((item) => !item.hidden && !item.disabled).map((item) => {
+      const use = item.querySelector('use');
+      return {
+        label: item.textContent.trim(),
+        icon: use ? str(use.getAttribute('href')).replace('#', '') : '',
+        danger: item.dataset.tone === 'danger',
+        onSelect: () => {
+          trigger.setAttribute('aria-expanded', 'false');
+          onNasMenuAction({ target: item });
+          nas.menuTarget = null;
+          nas.menuTrigger = null;
+        }
+      };
+    });
+    const sub = [entry.dir ? '文件夹' : formatBytes(entry.size), formatFileTime(entry.mtime)].filter(Boolean).join(' · ');
+    trigger.setAttribute('aria-expanded', 'true');
+    openActionSheet({
+      title: entry.name,
+      sub,
+      items,
+      returnFocus: trigger,
+      onDismiss: () => {
+        trigger.setAttribute('aria-expanded', 'false');
+        nas.menuTarget = null;
+        nas.menuTrigger = null;
+      }
+    });
+    return;
+  }
+  menu.hidden = false;
+  const rect = trigger.getBoundingClientRect();
+  const menuRect = menu.getBoundingClientRect();
+  let left = Math.min(rect.right - menuRect.width, window.innerWidth - menuRect.width - 8);
+  left = Math.max(8, left);
+  let top = rect.bottom + 6;
+  if (top + menuRect.height > window.innerHeight - 8) top = Math.max(8, rect.top - menuRect.height - 6);
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  trigger.setAttribute('aria-expanded', 'true');
+  const first = menu.querySelector('button:not(:disabled)');
+  if (first) first.focus({ preventScroll: true });
+}
+
+function closeNasMenu({ restoreFocus = true } = {}) {
+  const menu = $('nas-menu');
+  if (!menu || menu.hidden) return;
+  const trigger = nas.menuTrigger;
+  menu.hidden = true;
+  if (trigger) trigger.setAttribute('aria-expanded', 'false');
+  nas.menuTarget = null;
+  nas.menuTrigger = null;
+  if (restoreFocus && trigger && trigger.isConnected) trigger.focus({ preventScroll: true });
+}
+
+function onNasMenuAction(event) {
+  const item = event.target.closest ? event.target.closest('[data-nas-menu]') : null;
+  if (!item) return;
+  const action = item.dataset.nasMenu;
+  const entry = nas.menuTarget;
+  closeNasMenu({ restoreFocus: false });
+  if (!entry) return;
+  if (action === 'download') nasDownload(entry);
+  else if (action === 'rename') openFilesNameDialog('rename', entry, 'nas');
+  else if (action === 'copy') moveNasTo('copy', entry);
+  else if (action === 'move') moveNasTo('move', entry);
+  else if (action === 'remove') openFilesDelete(entry, 'nas');
+}
+
+function onNasViewClick(event) {
+  const button = event.target.closest ? event.target.closest('[data-nas-menu-button]') : null;
+  if (!button) return;
+  event.preventDefault();
+  openNasMenu(button);
+}
+
+function queueNasUpload(list) {
+  if (!authenticated) return;
+  const item = nasActive();
+  if (!item) {
+    toast('请先在左侧选择 NAS 连接。', 'error');
+    return;
+  }
+  if (files.uploading) {
+    toast('已有上传任务正在进行，请稍后再试。', 'info');
+    return;
+  }
+  const items = Array.from(list || []).filter((file) => file && typeof file.name === 'string' && file.size >= 0);
+  if (!items.length) {
+    toast('没有可上传的文件。', 'info');
+    return;
+  }
+  const existing = new Set(nas.entries.map((entry) => entry.name));
+  const clashes = items.filter((file) => existing.has(file.name));
+  const start = (overwrite = new Set(), skip = new Set()) => {
+    enqueueFilesUploads(items, { overwrite, skip, nasId: item.id, nasDir: nas.path });
+  };
+  if (clashes.length) {
+    const names = clashes.map((file) => file.name);
+    openFilesOverwrite(names, (choice) => {
+      if (choice === 'cancel') return;
+      start(choice === 'overwrite' ? new Set(names) : new Set(), choice === 'skip' ? new Set(names) : new Set());
+    });
+    return;
+  }
+  start();
 }
 
 function openNasSendDialog() {
@@ -651,7 +923,7 @@ function extractTask(job) {
   if (job.cheat_error) line += `${line ? ' · ' : ''}${job.cheat_error}`;
   if (job.state === 'queued' && !line) line = '排队中，等待前一个任务完成后自动解压安装';
   // The hidden staging folder stays behind when the service restarted mid-way.
-  if (job.interrupted && job.staging) line += `${line ? ' · ' : ''}可在 PS5 文件页手动删除临时文件夹 ${job.staging}`;
+  if (job.interrupted && job.staging) line += `${line ? ' · ' : ''}可在文件管理页手动删除临时文件夹 ${job.staging}`;
   return {
     key: `nas:${job.id}`, kind: 'extract', name: job.name, state: job.state,
     sub: done && job.result_path ? `已安装到 ${job.result_path}` : `${job.source} → ${job.dest}${job.mode === 'merge' ? '（合并）' : ''}`,
@@ -1066,8 +1338,7 @@ function nasDialogValues() {
     keep_password: true,
     workgroup: $('nas-workgroup').value.trim(),
     tls: $('nas-tls').checked,
-    verify_tls: $('nas-verify').checked,
-    writable: $('nas-writable').checked
+    verify_tls: $('nas-verify').checked
   };
 }
 
@@ -1087,7 +1358,6 @@ function openNasDialog(item) {
   $('nas-workgroup').value = item ? item.workgroup || '' : '';
   $('nas-tls').checked = Boolean(item && item.tls);
   $('nas-verify').checked = Boolean(item && item.verify_tls);
-  $('nas-writable').checked = Boolean(item && item.writable === true);
   $('nas-delete').hidden = !item;
   $('nas-dialog-status').textContent = '';
   $('nas-dialog-error').hidden = true;
@@ -1109,7 +1379,10 @@ async function testNasDialog() {
   buttonBusy('nas-test', true, '测试中…');
   try {
     const result = await api('/api/nas/test', nasDialogValues());
-    $('nas-dialog-status').textContent = `连接成功，起始路径下有 ${result.entries} 项${result.write === 'ok' ? '，写入测试通过' : ''}。`;
+    $('nas-dialog-status').textContent = result.write === 'ok'
+      ? `连接成功，起始路径下有 ${result.entries} 项，写入测试通过（可写）。`
+      : `连接成功，起始路径下有 ${result.entries} 项，但 NAS 拒绝写入：${result.write_error || '未知原因'}。连接只能浏览和作为来源。`;
+    if (nas.editing && nas.editing.id) refreshNas();
   } catch (error) {
     if (error.status === 401) {
       $('nas-dialog').close();
@@ -1139,7 +1412,7 @@ async function submitNasDialog(event) {
   try {
     const result = await api('/api/nas/save', values);
     $('nas-dialog').close();
-    toast(`已保存 ${result.connection.name}。`, 'success');
+    toast(`已保存 ${result.connection.name}，正在检测写入权限。`, 'success');
     await refreshNas();
     openNas(result.connection.id);
   } catch (error) {
@@ -1180,6 +1453,16 @@ function bindNasEvents() {
   $('nas-add').addEventListener('click', () => openNasDialog(null));
   $('nas-edit').addEventListener('click', () => openNasDialog(nasActive()));
   $('nas-refresh').addEventListener('click', () => loadNasPath(nas.path));
+  $('nas-upload').addEventListener('click', () => $('nas-upload-input').click());
+  $('nas-upload-input').addEventListener('change', (event) => {
+    const list = event.target.files ? Array.from(event.target.files) : [];
+    event.target.value = '';
+    if (list.length) queueNasUpload(list);
+  });
+  $('nas-mkdir').addEventListener('click', () => openFilesNameDialog('mkdir', null, 'nas'));
+  if ($('nas-menu')) $('nas-menu').addEventListener('click', onNasMenuAction);
+  const view = $('view-files');
+  if (view) view.addEventListener('click', onNasViewClick);
   $('nas-send').addEventListener('click', openNasSendDialog);
   if ($('nas-install')) $('nas-install').addEventListener('click', openNasSelectedInstall);
   $('nas-extract').addEventListener('click', openNasExtractDialog);
@@ -1220,6 +1503,17 @@ function bindNasEvents() {
   $('nas-test').addEventListener('click', testNasDialog);
   $('nas-cancel').addEventListener('click', () => $('nas-dialog').close());
   $('nas-delete').addEventListener('click', deleteNasDialog);
+  document.addEventListener('click', (event) => {
+    if (event.target.closest && (event.target.closest('#nas-menu') || event.target.closest('[data-nas-menu-button]'))) return;
+    closeNasMenu();
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    if ($('nas-menu') && !$('nas-menu').hidden) {
+      event.preventDefault();
+      closeNasMenu();
+    }
+  });
 }
 
 /* ── PS5 → NAS 备份 ─────────────────────────────────────────────────── */
@@ -1238,11 +1532,13 @@ function backupSources(entry) {
 async function openBackupDialog(entry) {
   if (!authenticated) return;
   if (!nas.loaded) await refreshNas();
-  const writable = nas.connections.filter((item) => item.writable === true);
-  if (!writable.length) {
-    toast('还没有允许写入的 NAS 连接：在 NAS 存储里编辑连接，勾选「允许写入」并测试。', 'error');
+  const connections = Array.isArray(nas.connections) ? nas.connections : [];
+  if (!connections.length) {
+    toast('还没有 NAS 连接：先在文件管理 → NAS 存储里添加并检测写入权限。', 'error');
     return;
   }
+  const preferred = connections.find((item) => item.writable)
+    || connections.find((item) => !item.write_checked) || connections[0];
   nasBackup.entry = entry;
   $('backup-nas-sources').replaceChildren(...backupSources(entry).map((source) => {
     const wrapper = makeElement('label', 'nas-check');
@@ -1254,11 +1550,13 @@ async function openBackupDialog(entry) {
     return wrapper;
   }));
   const select = $('backup-nas-target');
-  select.replaceChildren(...writable.map((item) => {
-    const option = makeElement('option', '', str(item.name) || str(item.host));
+  select.replaceChildren(...connections.map((item) => {
+    const tag = !item.write_checked ? '（检测中）' : item.writable ? '' : '（只读）';
+    const option = makeElement('option', '', `${str(item.name) || str(item.host)}${tag}`);
     option.value = item.id;
     return option;
   }));
+  select.value = preferred.id;
   showFieldMessage('backup-nas-error', '');
   $('backup-nas-dialog').showModal();
   $('backup-nas-target').focus({ preventScroll: true });

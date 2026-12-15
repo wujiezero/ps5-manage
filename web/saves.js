@@ -412,7 +412,7 @@ async function startSavesBackup(paths) {
   const layout = $('saves-nas-layout') ? $('saves-nas-layout').value : 'by_game';
   const keep = Number($('saves-nas-keep') ? $('saves-nas-keep').value : 5) || 5;
   if (!nasId) {
-    toast('请先在上方选择一个允许写入的 NAS 连接。', 'warning');
+    toast('请先在上方选择一个可写的 NAS 连接（只读连接无法备份，可在连接里点「测试连接」重新检测）。', 'warning');
     return;
   }
   if (!savesState.host) {
