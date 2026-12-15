@@ -472,6 +472,47 @@ class ConsoleAPITests(unittest.TestCase):
         self.assertEqual(h_jobs.payload['jobs'], [])
         self.api.nas.delete(saved_nas['id'])
 
+    def test_saves_auto_backup_config_and_status_routes(self):
+        saved_nas = self.api.nas.save({'protocol': 'ftp', 'host': '192.0.2.9', 'writable': True})
+        try:
+            auto = {'enabled': True, 'on_game_close': True, 'schedule': 'daily',
+                    'time': '04:30', 'interval_hours': 6}
+            body, headers = json_body({
+                'nas_id': saved_nas['id'], 'dest_path': '/my-saves',
+                'layout': 'by_game', 'keep': 4, 'auto': auto,
+            })
+            h_cfg = StubHandler('/api/saves/config', body, headers)
+            self.api.handle_post(h_cfg, '/api/saves/config')
+            self.assertEqual(h_cfg.status, 200)
+            self.assertEqual(h_cfg.payload['config']['auto'], auto)
+            self.assertTrue(h_cfg.payload['auto_status']['enabled'])
+            self.assertIsNotNone(h_cfg.payload['auto_status']['next_run'])
+
+            h_auto = StubHandler('/api/saves/auto')
+            self.api.handle_get(h_auto)
+            self.assertEqual(h_auto.status, 200)
+            self.assertEqual(h_auto.payload['enabled'], True)
+            self.assertTrue(h_auto.payload['host'])
+
+            h_jobs = StubHandler('/api/saves/jobs')
+            self.api.handle_get(h_jobs)
+            self.assertEqual(h_jobs.status, 200)
+            self.assertIn('auto_status', h_jobs.payload)
+            self.assertTrue(h_jobs.payload['auto_status']['enabled'])
+
+            body_bad, headers_bad = json_body({
+                'nas_id': saved_nas['id'], 'dest_path': '/my-saves',
+                'auto': {'enabled': True, 'on_game_close': False, 'schedule': 'off'},
+            })
+            h_bad = StubHandler('/api/saves/config', body_bad, headers_bad)
+            self.api.handle_post(h_bad, '/api/saves/config')
+            self.assertEqual(h_bad.status, 400)
+        finally:
+            self.api.saves.save_config('', '/ps5-saves-backup', 'by_game', 5,
+                                       auto={'enabled': False, 'schedule': 'off'})
+            self.api.saves_auto.config_changed()
+            self.api.nas.delete(saved_nas['id'])
+
 
 if __name__ == '__main__':
     unittest.main()

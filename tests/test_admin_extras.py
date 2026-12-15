@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import server
@@ -278,6 +279,78 @@ class HTTPIntegrationTests(unittest.TestCase):
         cookie, csrf = self.login()
         headers = {'Cookie': cookie, 'X-CSRF-Token': csrf}
         self.assertEqual(self.call('POST', '/api/repo/upload?filename=../evil.elf', b'x', headers, raw=True)[0], 400)
+
+    def test_proxy_settings_endpoints(self):
+        import base64
+        netproxy = server.netproxy
+
+        class Box:
+            def seal(self, ident, username, password):
+                return 'b64:' + base64.b64encode(
+                    json.dumps([ident, username, password]).encode()).decode()
+
+            def open(self, ident, blob):
+                got, username, password = json.loads(base64.b64decode(blob[4:]).decode())
+                if got != ident:
+                    raise ValueError('wrong id')
+                return username, password
+
+        store = netproxy.ProxyStore(self.root / 'proxy.json', Box())
+        self.server.app.proxy_store = store
+        self.addCleanup(netproxy.configure, None)
+        cookie, csrf = self.login()
+        headers = {'Cookie': cookie, 'X-CSRF-Token': csrf}
+
+        self.assertEqual(self.call('GET', '/api/proxy')[0], 401)
+        status, _, state = self.call('GET', '/api/proxy', headers={'Cookie': cookie})
+        self.assertEqual(status, 200)
+        self.assertEqual((state['mode'], state['configured']), ('env', False))
+
+        self.assertEqual(self.call('POST', '/api/proxy',
+                                   {'mode': 'http', 'host': '192.0.2.50', 'port': 3128,
+                                    'username': 'alice', 'password': '{{PASSWORD_px6k2n9d}}'},
+                                   {'Cookie': cookie})[0], 403)
+        self.assertEqual(self.call('POST', '/api/proxy',
+                                   {'mode': 'http', 'host': 'http://192.0.2.50', 'port': 3128},
+                                   headers)[0], 400)
+
+        status, _, state = self.call('POST', '/api/proxy',
+                                     {'mode': 'http', 'host': '192.0.2.50', 'port': 3128,
+                                      'username': 'alice', 'password': '{{PASSWORD_px6k2n9d}}',
+                                      'keep_password': True}, headers)
+        self.assertEqual(status, 200)
+        self.assertEqual((state['configured'], state['source'], state['effective_mode'], state['url']),
+                         (True, 'settings', 'http', 'http://***@192.0.2.50:3128'))
+        self.assertTrue(state['has_password'])
+        raw = (self.root / 'proxy.json').read_text()
+        self.assertNotIn('{{PASSWORD_px6k2n9d}}', raw)
+        self.assertEqual((self.root / 'proxy.json').stat().st_mode & 0o777, 0o600)
+        self.assertEqual(netproxy.status()['effective_mode'], 'http')
+
+        with mock.patch.object(netproxy, 'probe', return_value={
+                'ok': True, 'status': 200, 'elapsed_ms': 12}) as probe:
+            status, _, result = self.call('POST', '/api/proxy/test',
+                                          {'mode': 'socks5', 'host': 'proxy.lan', 'port': 1080,
+                                           'username': 'alice', 'password': '', 'keep_password': True},
+                                          headers)
+        self.assertEqual(status, 200)
+        self.assertEqual((result['ok'], result['elapsed_ms']), (True, 12))
+        self.assertEqual(probe.call_args.args[0]['password'], '{{PASSWORD_px6k2n9d}}',
+                         'testing an edit keeps the stored password')
+        with mock.patch.object(netproxy, 'probe', return_value={
+                'ok': False, 'error': '连接失败', 'elapsed_ms': 5}):
+            status, _, result = self.call('POST', '/api/proxy/test',
+                                          {'mode': 'socks5', 'host': 'proxy.lan', 'port': 1080},
+                                          headers)
+        self.assertEqual((status, result['error']), (502, '连接失败'))
+
+        status, _, state = self.call('POST', '/api/proxy',
+                                     {'mode': 'socks5', 'host': 'proxy.lan', 'port': 1080,
+                                      'username': 'alice', 'password': '', 'keep_password': True}, headers)
+        self.assertEqual((status, state['effective_mode'], state['source']), (200, 'socks5', 'settings'))
+        status, _, state = self.call('POST', '/api/proxy', {'mode': 'direct'}, headers)
+        self.assertEqual((status, state['configured'], state['mode']), (200, False, 'direct'))
+        self.assertEqual(store.get()['password'], '')
         self.assertEqual(self.call('POST', '/api/repo/upload',
                                    b'\x7fELF', {**headers, 'Content-Length': '99999999'}, raw=True)[0] in (400, 413), True)
 

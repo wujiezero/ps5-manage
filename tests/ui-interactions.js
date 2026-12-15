@@ -94,10 +94,11 @@ function fixture(extra = {}) {
       setNasJobs(value) { nasJobs = value; }, getNasJobs() { return nasJobs; },
       renderRestoreResult, backupFilename, renderSelfcheck, renderNotify, notifyState, normalizeNotify,
       renderQueryLogs, renderLogs, logs,
-      library, normalizeLibrary, libraryCard, libraryVisible, renderLibrary, backupSources, backupTask,
+      library, normalizeLibrary, libraryCard, libraryVisible, renderLibrary, proxySummary, proxyModeLabel, proxyState, populateProxyForm, syncProxyFields, renderProxy, proxyValues, backupSources, backupTask,
       migrateTask, uninstallTask, libraryPackages, volumeKind, libraryScanNote, libraryCounts,
       cheatsState, renderCheatsConsole, renderCheatsRepos, renderCheatsNasBackups, renderCheatsNasControls,
       savesState, renderSavesConsole, renderSavesNasBackups, renderSavesJobs, savesVisibleList, savesFormatStamp,
+      renderSavesAutoStatus, syncSavesAutoFields,
       ps5ProfileState, renderPs5AccountBody, ps5ProfileReadinessText,
       populateNasSelect, nasParentPath,
       actHistory, renderStats, renderHistory, clearHistory, setActivityMode,
@@ -525,7 +526,7 @@ test('settings shows whether internet fetches use a proxy', () => {
     [undefined, '未知'],
     [{ configured: false, url: '', variable: '', error: '' }, '直连（未设置代理环境变量）'],
     [{ configured: true, url: 'http://192.0.2.50:6152', variable: 'https_proxy', error: '' },
-      'http://192.0.2.50:6152 · 来自 https_proxy'],
+      'HTTP 代理 http://192.0.2.50:6152 · 来自环境变量 https_proxy'],
     [{ configured: false, url: '', variable: 'https_proxy',
        error: 'https_proxy 不是可用的 HTTP 代理（只支持 http:// 或 https://，不支持 SOCKS）' }, /不支持 SOCKS/]
   ]) {
@@ -1279,6 +1280,47 @@ test('saves manager filters by user and platform, flags safety backups, and rend
   assert.match(textOf(ui.node('saves-jobs-list')), /备份存档 · PPSA01342/);
 });
 
+test('saves auto backup settings toggle detail fields and render schedule and last job status', () => {
+  const ui = fixture();
+  ui.node('saves-auto-enabled').checked = true;
+  ui.node('saves-auto-schedule').value = 'daily';
+  ui.syncSavesAutoFields();
+  assert.equal(ui.node('saves-auto-time-group').hidden, false);
+  assert.equal(ui.node('saves-auto-interval-group').hidden, true);
+  assert.equal(ui.node('saves-auto-schedule').disabled, false);
+
+  ui.node('saves-auto-schedule').value = 'interval';
+  ui.syncSavesAutoFields();
+  assert.equal(ui.node('saves-auto-time-group').hidden, true);
+  assert.equal(ui.node('saves-auto-interval-group').hidden, false);
+
+  ui.node('saves-auto-enabled').checked = false;
+  ui.syncSavesAutoFields();
+  assert.equal(ui.node('saves-auto-close').disabled, true);
+  assert.equal(ui.node('saves-auto-schedule').disabled, true);
+  assert.equal(ui.node('saves-auto-interval').disabled, true);
+
+  ui.savesState.autoStatus = { enabled: false };
+  ui.renderSavesAutoStatus();
+  assert.match(textOf(ui.node('saves-auto-status')), /自动备份未启用/);
+
+  ui.savesState.autoStatus = {
+    enabled: true, host: '192.168.1.50', probe_ok: true, host_state: 'on',
+    game_running: 'PPSA01342', pending: 1, next_run: 1893456000, next_run_due: false,
+    last: {
+      at: 1700000000, reason: 'game_close', title_id: 'PPSA01342', state: 'queued',
+      error: '', job_id: 'j1', job_state: 'done', job_total: 2, job_error: ''
+    }
+  };
+  ui.renderSavesAutoStatus();
+  const text = textOf(ui.node('saves-auto-status'));
+  assert.match(text, /正在游玩 PPSA01342（退出后自动备份）/);
+  assert.match(text, /下次定时备份/);
+  assert.match(text, /1 个游戏退出备份等待中/);
+  assert.match(text, /上次自动备份/);
+  assert.match(text, /游戏退出 · PPSA01342 · 已加入队列（任务已完成） · 2 个存档/);
+});
+
 test('ps5 profile account panel renders activation slots, np-fake-signin readiness, and undo state', () => {
   const ui = fixture();
   const host = { ip: '192.168.1.50', online: true };
@@ -1559,4 +1601,56 @@ test('game library page switches between PS5 and NAS sources', () => {
   assert.equal(ui.node('library-source-ps5').attributes['aria-pressed'], 'true');
   assert.equal(ui.node('library-nas-controls').hidden, true);
   assert.equal(ui.node('library-migrate').hidden, false);
+});
+
+
+test('proxy settings summary distinguishes page, environment, direct and error states', () => {
+  const ui = fixture();
+  assert.equal(ui.proxyModeLabel({ configured: true, effective_mode: 'socks5' }), 'SOCKS5');
+  assert.equal(ui.proxyModeLabel({ configured: true, effective_mode: 'http' }), 'HTTP');
+  assert.equal(ui.proxyModeLabel({ mode: 'direct' }), '直连');
+  assert.match(ui.proxySummary({ configured: true, effective_mode: 'http', url: 'http://***@192.168.1.2:3128', source: 'settings' }),
+    /HTTP 代理 http:\/\/\*\*\*@192\.168\.1\.2:3128 · 来自页面配置/);
+  assert.match(ui.proxySummary({ configured: true, effective_mode: 'socks5', url: 'socks5://192.168.1.2:1080', source: 'environment', variable: 'HTTPS_PROXY' }),
+    /SOCKS5 代理 socks5:\/\/192\.168\.1\.2:1080 · 来自环境变量 HTTPS_PROXY/);
+  assert.match(ui.proxySummary({ configured: false, mode: 'direct' }), /直连（页面设置为不使用代理）/);
+  assert.match(ui.proxySummary({ configured: false, mode: 'env' }), /直连（未设置代理环境变量）/);
+  assert.match(ui.proxySummary({ configured: false, error: '坏配置' }), /代理配置不可用：坏配置/);
+});
+
+
+test('proxy settings form populates saved values and toggles fields by mode', () => {
+  const ui = fixture();
+  ui.setAuthenticated(true);
+  const data = {
+    configured: true, url: 'http://***@192.168.1.10:3128', source: 'settings', mode: 'http',
+    effective_mode: 'http', host: '192.168.1.10', port: 3128, username: 'alice',
+    has_password: true, credentials_ok: true, variable: 'proxy.json', error: ''
+  };
+  ui.proxyState.data = data;
+  ui.populateProxyForm(data);
+  assert.equal(ui.node('proxy-mode').value, 'http');
+  assert.equal(ui.node('proxy-host').value, '192.168.1.10');
+  assert.equal(ui.node('proxy-port').value, '3128');
+  assert.equal(ui.node('proxy-username').value, 'alice');
+  assert.equal(ui.node('proxy-password').value, '', 'password is never sent back to the page');
+  assert.match(ui.node('proxy-password').placeholder, /留空/);
+  assert.equal(ui.node('proxy-host').disabled, false);
+  const values = ui.proxyValues();
+  assert.equal(values.mode, 'http');
+  assert.equal(values.keep_password, true);
+  ui.renderProxy();
+  assert.equal(ui.node('proxy-state').textContent, 'HTTP');
+  assert.match(ui.node('proxy-current').textContent, /当前生效：HTTP 代理 http:\/\/\*\*\*@192\.168\.1\.10:3128 · 来自页面配置/);
+  assert.match(ui.node('proxy-hint').textContent, /已保存密码/);
+
+  ui.node('proxy-mode').value = 'env';
+  ui.syncProxyFields();
+  assert.equal(ui.node('proxy-host').disabled, true);
+  assert.equal(ui.node('proxy-password').disabled, true);
+  assert.match(ui.node('proxy-hint').textContent, /环境变量/);
+  ui.node('proxy-mode').value = 'socks5';
+  ui.syncProxyFields();
+  assert.equal(ui.node('proxy-host').disabled, false);
+  assert.match(ui.node('proxy-port').placeholder, /1080/);
 });

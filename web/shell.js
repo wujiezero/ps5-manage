@@ -96,6 +96,7 @@ function showSection(section, options = {}) {
     if (!notifyState.loaded) loadNotify();
     if (!updates.current) loadVersion();
     refreshUpdates();
+    if (!proxyState.loaded) loadProxyConfig();
     loadHostUpdate();
     startLogs();
   } else stopLogs();

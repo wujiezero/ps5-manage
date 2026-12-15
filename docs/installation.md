@@ -64,8 +64,9 @@
 ## 代理（无法直连 GitHub 时）
 
 服务更新要访问 `github.com`、`api.github.com` 和 `objects.githubusercontent.com`，插件上游索引在
-`itsplk.github.io`。这些地址在本机只能经代理访问时，不用改代码——给服务设置环境变量即可，
-**一个都不设就直连**：
+`itsplk.github.io`。这些地址在本机只能经代理访问时，可以直接在管理页「设置 → 网络代理」配置
+**HTTP 代理**或 **SOCKS5 代理**（支持用户名/密码认证），保存后立即生效，不需要重启服务；也可以继续用
+服务环境变量配置，**一个都不设就直连**：
 
 | 变量 | 说明 |
 | --- | --- |
@@ -73,10 +74,11 @@
 | `HTTPS_PROXY` / `https_proxy` | 通用写法，GitHub 走 HTTPS |
 | `HTTP_PROXY` / `http_proxy`、`ALL_PROXY` / `all_proxy` | 依次兜底 |
 
-按上面的顺序取第一个非空值。只接受 `http://` 或 `https://` 的 HTTP 代理（`urllib` 不支持 SOCKS），
-同一个地址同时用于 HTTP 与 HTTPS；只写 `192.168.1.2:6152` 会自动补成 `http://`。
+环境变量按上面的顺序取第一个非空值，支持 `http://`、`https://` 与 `socks5://`（`socks5h://` 同义，目标域名交由代理解析）；
+同一个地址同时用于 HTTP 与 HTTPS；只写 `192.168.1.2:6152` 会自动补成 `http://`。管理页保存的配置优先于环境变量，
+也可以选择「直连」忽略环境变量。安装脚本的 `--proxy` 只接受 `http://` / `https://`（安装阶段的下载工具不一定支持 SOCKS）。
 
-三种配法，任选其一：
+除了管理页直接配置，也可以用环境变量或 systemd drop-in：
 
 ```sh
 # 1) 安装时指定：写进 /etc/systemd/system/ps5-manage.service.d/proxy.conf
@@ -95,8 +97,8 @@ sudo systemctl set-environment https_proxy=http://192.168.1.2:6152
 sudo systemctl restart ps5-manage
 ```
 
-「设置 → 服务更新」新增的「网络代理」一行会显示当前生效的地址与来源变量名，或「直连」；配错
-（例如填了 SOCKS）会直接显示原因。更新失败时页面提示里也会给出这句建议。
+「设置 → 网络代理」卡片和「服务更新」里的「网络代理」一行都会显示当前生效的地址与来源（页面配置 / 环境变量），
+或「直连」；配错会直接显示原因，「测试连接」会通过当前表单配置访问 GitHub 验证连通性。更新失败时页面提示里也会给出建议。
 
 代理只用于外网下载：PS5 控制与文件、NAS（WebDAV/SMB）、本机插件仓库和健康检查仍然直连，不会被
 代理打断，所以不需要为局域网维护 `NO_PROXY`。drop-in 位于 `/etc/systemd/system` 下，容器重启、

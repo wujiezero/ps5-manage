@@ -1009,6 +1009,10 @@ class AdminHandler(BaseHTTPRequestHandler):
         else:
             self.send_body(200, updater.status())
 
+    def get_proxy(self):
+        if self._proxy_store() is not None:
+            self.send_body(200, netproxy.status())
+
     def get_host_updates(self):
         updater = getattr(self.server.app, 'host_updates', None)
         if updater is None:
@@ -1280,6 +1284,42 @@ class AdminHandler(BaseHTTPRequestHandler):
                 raise UpdateError('请指定检查结果中的目标版本')
             self.send_body(200, updater.apply(body['version']))
 
+    def _proxy_store(self):
+        store = getattr(self.server.app, 'proxy_store', None)
+        if store is None:
+            self.send_body(503, {'error': '代理配置未启用'})
+        return store
+
+    def post_proxy(self, body):
+        store = self._proxy_store()
+        if store is None:
+            return
+        try:
+            store.save(body)
+        except netproxy.ProxyError as exc:
+            self.send_body(400, {'error': str(exc)})
+            return
+        netproxy.configure(store.get())
+        state = netproxy.status()
+        logging.info('proxy settings saved: %s', state.get('effective_mode') or 'direct')
+        self.send_body(200, state)
+
+    def post_proxy_test(self, body):
+        store = self._proxy_store()
+        if store is None:
+            return
+        try:
+            config = store.validate(body, store.get())
+        except netproxy.ProxyError as exc:
+            self.send_body(400, {'error': str(exc)})
+            return
+        result = netproxy.probe(config)
+        if result.get('ok'):
+            self.send_body(200, result)
+        else:
+            self.send_body(502, {'error': result.get('error') or '代理测试失败',
+                                 'elapsed_ms': result.get('elapsed_ms', 0)})
+
     def post_host_updates(self, body):
         updater = getattr(self.server.app, 'host_updates', None)
         if updater is None:
@@ -1549,6 +1589,7 @@ CONSOLE_PREFIXES = ('/api/ps5', '/api/files', '/api/nas', '/api/transfers', '/ap
 GET_ROUTES = {
     '/api/version': Route('get_version', auth=None, exact=True),
     '/api/updates': Route('get_updates', exact=True),
+    '/api/proxy': Route('get_proxy', exact=True),
     '/api/host/updates': Route('get_host_updates', exact=True),
     '/api/state': Route('get_state', exact=True),
     '/api/repo': Route('get_repo', exact=True),
@@ -1584,6 +1625,8 @@ POST_ROUTES = {
     '/api/allow': _json_route('post_allow'),
     '/api/updates/check': _json_route('post_updates'),
     '/api/updates/apply': _json_route('post_updates'),
+    '/api/proxy': _json_route('post_proxy'),
+    '/api/proxy/test': _json_route('post_proxy_test'),
     '/api/host/updates/check': _json_route('post_host_updates'),
     '/api/host/updates/apply': _json_route('post_host_updates'),
     '/api/repo/upstream/check': _json_route('post_upstream_check'),
@@ -1810,6 +1853,10 @@ def main():
     admin.app.console.telemetry.titles = admin.app.titles
     admin.app.console.cheats.titles = admin.app.titles
     admin.app.console.saves.titles = admin.app.titles
+    # Page-configured outbound proxy; environment variables remain the fallback.
+    admin.app.proxy_store = netproxy.ProxyStore(data / 'proxy.json',
+                                                admin.app.console.nas.box)
+    netproxy.configure(admin.app.proxy_store.get())
     admin.repo = RepoManager(repo_dir,
                              base_url=f'http://{host_ip}:{settings.repo_port}/payloads/',
                              max_upload=settings.max_upload)
@@ -1835,6 +1882,8 @@ def main():
     dns_servers = start_dns(engine, '0.0.0.0', dns_port)
     admin.app.console.notifier.watch(update_status=admin.app.updates.status,
                                      gateway_error=lambda: engine.gateway_error)
+    # Automatic save backups run on a timer in the service, independent of the page.
+    admin.app.console.saves_auto.start()
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
@@ -1847,6 +1896,7 @@ def main():
         server.server_close()
     for cleanup in (admin.app.console.pkg_host.stop,
                     admin.app.console.notifier.stop,
+                    admin.app.console.saves_auto.stop,
                     admin.app.history.close):
         try:
             cleanup()

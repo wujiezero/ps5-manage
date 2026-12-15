@@ -106,6 +106,27 @@ payload 在 JSON 里带 `load_checked` / `checked`，表示已经尝试过对应
 `server/engine_telemetry.py` 是可选的旧 payload（0.4.0 及更早）兼容兜底：只有这些标志不存在且字段为空时才访问
 本机 ps5upload 引擎；0.4.1 的响应不会发起任何引擎请求，后续可删除这个兜底。
 
+## 存档自动备份
+
+`server/save_auto.py` 负责自动备份的调度，`server/saves_manager.py` 继续负责打包、上传与滚动清理。
+配置保存在 `<data>/saves-config.json` 的 `auto` 字段：`enabled`、`on_game_close`、`schedule`
+（`off` / `daily` / `interval`）、`time`（每天本地时间 `HH:MM`）、`interval_hours`（1–168）。
+接口 `GET /api/saves`、`GET /api/saves/jobs`、`GET /api/saves/auto` 与 `POST /api/saves/config`
+的响应都带 `auto_status`（当前游戏、待办、上次触发及任务结果、下次定时时间）。
+
+- 后台线程每 15 秒通过 DDP 与 tom-ps5-usbnet `/mgmt/hw` 探测主机状态与正在运行的游戏；只有探测成功且
+  主机开机（`on`）时才更新运行状态，离线、请求失败或待机不会被误判为游戏退出。
+- 检测到运行中的游戏退出或切换时，把退出的游戏编号加入待办（延迟 5 秒）；控制台开机、没有排队/进行中的
+  存档任务且该编号游戏未在运行时，调用 `SavesManager.start_backup(..., trigger='auto', reason='game_close')`，
+  只备份该编号在所有用户下的存档。
+- 定时模式支持每天固定时间与每隔 N 小时：每天模式同一天只执行一次，服务或主机离线错过后在恢复在线时补做；
+  定时备份主机全部存档，但游戏运行中会推迟到空闲。游戏退出时若定时任务同时到期，由定时任务覆盖全部存档
+  并清掉重复的游戏退出待办。
+- 自动任务与其他备份共用 `keep` 参数，每个游戏/用户只保留 NAS 上最新 N 个普通版本
+  （`_beforerestore` 保护副本不清理）。
+- 调度状态（上次运行的游戏、待办、定时锚点、最近一次结果）保存在 `<data>/saves-auto.json`，
+  服务重启后仍能发现重启期间退出的游戏并补做。
+
 ## PS5 控制通道
 
 | 组件 | 端口 | 协议 |
@@ -259,6 +280,20 @@ usbnet 不可用时返回 `available: false`，页面照常显示文件夹）。
 
 结果里只有状态、说明和建议，代理地址按 `netproxy.masked()` 隐去账号。`install.sh doctor` 复用其中不依赖服务运行的四项
 （conntrack、IPv6、可选组件、资源），在原有输出后追加几行。
+
+## 网络代理
+
+`server/netproxy.py` 负责所有外网请求的出口（服务更新、WebKit 加载器更新、插件上游、金手指社区库、通知等）。
+`<data>/proxy.json`（0600）保存管理页配置，密码用 NAS 的 `SecretBox` 加密（标识 `proxy`），接口只返回
+`has_password`；支持 `env`（跟随环境变量）、`direct`（强制直连）、`http`、`socks5` 四种模式，保存后通过
+`netproxy.configure()` 立即生效，重启时由 `server.py` 重新加载。环境变量仍按
+`PS5_MANAGE_PROXY`、`PS5JB_PROXY`、`HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`（大小写）顺序兜底，接受
+`http://`、`https://`、`socks5://` 与 `socks5h://`。
+
+HTTP 代理使用 `urllib` 的 `ProxyHandler`；SOCKS5 由本模块实现最小 CONNECT 握手（无认证或 RFC 1929
+用户名密码认证，目标可为 IPv4/IPv6/域名），通过自定义 `_SocksHTTPConnection` / `_SocksHTTPSConnection`
+接入 `opener()`。`seal_direct()` 仍把进程默认 opener 固定为直连，保证 PS5、NAS 与本机仓库不受代理影响。
+接口：`GET /api/proxy`、`POST /api/proxy`、`POST /api/proxy/test`（通过当前表单配置访问 GitHub 测试连通性）。
 
 ## 通知
 

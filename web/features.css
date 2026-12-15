@@ -861,6 +861,20 @@
 .cs-path-row input { flex: 1 1 auto; min-width: 0; }
 .cs-nas-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding-bottom: 1px; }
 .cs-nas-card > .field-help { margin: 8px 0 0; }
+.cs-auto-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 14px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.cs-auto-bar .cs-inline-check { padding-bottom: 8px; }
+.cs-auto-field { margin: 0; }
+.cs-auto-field select { min-width: 150px; }
+.cs-auto-field input[type="number"] { width: 88px; }
+.cs-auto-status { flex: 1 1 100%; margin: 0; }
 
 .cs-tabs { margin-bottom: 12px; }
 .cs-pane { display: flex; flex-direction: column; gap: 10px; }

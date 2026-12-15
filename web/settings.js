@@ -20,16 +20,7 @@ function renderUpdates() {
       : latest ? `${latest} · 已是最新` : data?.checked_at ? '暂无发布' : '未检查';
   $('update-latest').textContent = latestText;
   $('update-checked').textContent = data?.checked_at ? formatTime(data.checked_at, true) : '尚未检查';
-  const proxy = data?.proxy;
-  const proxyCell = $('update-proxy');
-  proxyCell.textContent = !proxy ? '未知'
-    : proxy.error ? str(proxy.error)
-      : proxy.configured ? `${str(proxy.url)} · 来自 ${str(proxy.variable)}`
-        : '直连（未设置代理环境变量）';
-  proxyCell.dataset.tone = proxy?.error ? 'error' : proxy?.configured ? 'good' : '';
-  proxyCell.title = proxy?.configured
-    ? 'GitHub 更新与插件上游经由该代理；PS5、NAS 与本机插件仓库始终直连。'
-    : '未设置代理时直连外网。可通过 systemd drop-in 设置 PS5JB_PROXY 或 HTTPS_PROXY，或安装时用 install.sh --proxy。';
+  renderProxyStatus(data?.proxy);
   const chip = $('update-state');
   chip.textContent = active ? (updates.timedOut ? '等待确认' : '更新中') : latestText;
   chip.dataset.tone = data?.check_error || job?.state === 'failed' || job?.state === 'rolled_back' ? 'error'
@@ -165,6 +156,186 @@ function retryUpdateConnection() {
   updates.deadline = 0;
   if (!updates.current) loadVersion();
   refreshUpdates();
+}
+
+/* ── 网络代理（HTTP / SOCKS5，立即生效） ───────────────────────────── */
+
+const proxyState = { loaded: false, loading: false, saving: false, testing: false, data: null, error: '' };
+
+function proxyModeLabel(proxy) {
+  if (!proxy) return '读取中';
+  if (proxy.error) return '配置错误';
+  if (proxy.configured) return proxy.effective_mode === 'socks5' ? 'SOCKS5' : 'HTTP';
+  if (proxy.mode === 'direct') return '直连';
+  if (proxy.mode === 'env') return '直连';
+  return '未配置';
+}
+
+function proxySummary(proxy) {
+  if (!proxy) return '读取中…';
+  if (proxy.error) return `代理配置不可用：${str(proxy.error)}`;
+  if (proxy.configured) {
+    const kind = proxy.effective_mode === 'socks5' ? 'SOCKS5' : 'HTTP';
+    const origin = proxy.source === 'settings' ? '页面配置'
+      : proxy.source === 'environment' ? `环境变量 ${str(proxy.variable)}`
+        : str(proxy.variable) ? `环境变量 ${str(proxy.variable)}` : '';
+    return `${kind} 代理 ${str(proxy.url)}${origin ? ` · 来自${origin}` : ''}`;
+  }
+  if (proxy.mode === 'direct') return '直连（页面设置为不使用代理）';
+  if (!proxy.mode || proxy.mode === 'env') return '直连（未设置代理环境变量）';
+  return '直连（未配置代理）';
+}
+
+function renderProxyStatus(proxy) {
+  const cell = $('update-proxy');
+  if (!cell) return;
+  cell.textContent = proxy ? proxySummary(proxy) : '未知';
+  cell.dataset.tone = proxy?.error ? 'error' : proxy?.configured ? 'good' : '';
+  cell.title = proxy?.configured
+    ? 'GitHub 更新与插件上游经由该代理；PS5、NAS 与本机插件仓库始终直连。'
+    : '未设置代理时直连外网。可在下方「网络代理」配置 HTTP / SOCKS5 代理，也可用环境变量。';
+}
+
+function syncProxyFields() {
+  if (!$('proxy-mode')) return;
+  const mode = $('proxy-mode').value;
+  const active = mode === 'http' || mode === 'socks5';
+  const busy = proxyState.loading || proxyState.saving || proxyState.testing;
+  for (const id of ['proxy-host', 'proxy-port', 'proxy-username', 'proxy-password']) $(id).disabled = !active || busy;
+  $('proxy-port').placeholder = mode === 'socks5' ? `默认 ${1080}` : `默认 ${8080}`;
+  const envName = proxyState.data?.source === 'environment' ? str(proxyState.data.variable) : '';
+  const hints = {
+    env: envName ? `使用环境变量 ${envName} 中的代理。` : '当前没有设置代理环境变量（PS5_MANAGE_PROXY / PS5JB_PROXY / HTTPS_PROXY 等）。',
+    direct: '不使用任何代理，包括环境变量里的代理设置。',
+    http: `HTTP 代理：通过 HTTP CONNECT 访问 HTTPS 目标；默认端口 8080。${proxyState.data?.has_password ? '已保存密码，留空保持不变。' : ''}`,
+    socks5: `SOCKS5 代理（支持用户名/密码认证）；默认端口 1080。${proxyState.data?.has_password ? '已保存密码，留空保持不变。' : ''}`
+  };
+  $('proxy-hint').textContent = hints[mode] || '';
+  $('proxy-test').disabled = !authenticated || busy;
+  $('proxy-save').disabled = !authenticated || busy;
+}
+
+function populateProxyForm(proxy, { keepPassword = false } = {}) {
+  const mode = ['env', 'direct', 'http', 'socks5'].includes(proxy?.mode) ? proxy.mode : 'env';
+  $('proxy-mode').value = mode;
+  $('proxy-host').value = str(proxy?.host);
+  $('proxy-port').value = proxy?.port ? String(proxy.port) : '';
+  $('proxy-username').value = str(proxy?.username);
+  if (!keepPassword) $('proxy-password').value = '';
+  $('proxy-password').placeholder = proxy?.has_password ? '已加密保存，留空则保持不变' : '无需认证可留空';
+  $('proxy-status').textContent = '';
+  showFieldMessage('proxy-error', '');
+  syncProxyFields();
+}
+
+function proxyValues() {
+  return {
+    mode: $('proxy-mode').value,
+    host: $('proxy-host').value.trim(),
+    port: $('proxy-port').value.trim(),
+    username: $('proxy-username').value,
+    password: $('proxy-password').value,
+    keep_password: true
+  };
+}
+
+function renderProxy() {
+  const data = proxyState.data;
+  const chip = $('proxy-state');
+  if (!chip) return;
+  chip.textContent = data ? proxyModeLabel(data) : '读取中';
+  chip.dataset.tone = data?.error ? 'error' : data?.configured ? 'good' : 'neutral';
+  $('proxy-current').textContent = data
+    ? `当前生效：${proxySummary(data)}`
+    : (proxyState.error ? `读取代理配置失败：${proxyState.error}` : '读取代理配置…');
+  if (data) renderProxyStatus(data);
+  syncProxyFields();
+}
+
+async function loadProxyConfig() {
+  if (!authenticated || proxyState.loading) return;
+  proxyState.loading = true;
+  proxyState.error = '';
+  syncProxyFields();
+  try {
+    const data = await api('/api/proxy');
+    proxyState.data = data;
+    proxyState.loaded = true;
+    populateProxyForm(data);
+  } catch (error) {
+    if (error.status === 401) { showLogin(error.message); return; }
+    proxyState.error = error.message || '读取代理配置失败';
+  } finally {
+    proxyState.loading = false;
+    renderProxy();
+  }
+}
+
+async function testProxy() {
+  if (!authenticated || proxyState.testing || proxyState.saving) return;
+  proxyState.testing = true;
+  showFieldMessage('proxy-error', '');
+  $('proxy-status').textContent = '正在通过代理访问 GitHub…';
+  buttonBusy('proxy-test', true, '测试中…');
+  syncProxyFields();
+  try {
+    const result = await api('/api/proxy/test', proxyValues(), 25000);
+    $('proxy-status').textContent = `连接成功：网络可达 GitHub（${Number(result.elapsed_ms) || 0} ms）。`;
+  } catch (error) {
+    if (error.status === 401) { showLogin(error.message); return; }
+    $('proxy-status').textContent = '';
+    showFieldMessage('proxy-error', error.message);
+  } finally {
+    proxyState.testing = false;
+    buttonBusy('proxy-test', false, '测试连接');
+    syncProxyFields();
+  }
+}
+
+async function saveProxy(event) {
+  event.preventDefault();
+  if (!authenticated || proxyState.saving || proxyState.testing) return;
+  proxyState.saving = true;
+  showFieldMessage('proxy-error', '');
+  $('proxy-status').textContent = '';
+  buttonBusy('proxy-save', true, '保存中…');
+  syncProxyFields();
+  try {
+    const data = await api('/api/proxy', proxyValues());
+    proxyState.data = data;
+    proxyState.loaded = true;
+    populateProxyForm(data);
+    if (updates.data) updates.data = { ...updates.data, proxy: data };
+    renderUpdates();
+    renderProxy();
+    toast('代理设置已保存并立即生效。', 'success');
+  } catch (error) {
+    if (error.status === 401) { showLogin(error.message); return; }
+    showFieldMessage('proxy-error', error.message);
+  } finally {
+    proxyState.saving = false;
+    buttonBusy('proxy-save', false, '保存代理');
+    syncProxyFields();
+  }
+}
+
+function bindProxyEvents() {
+  $('proxy-form').addEventListener('submit', saveProxy);
+  $('proxy-test').addEventListener('click', testProxy);
+  $('proxy-mode').addEventListener('change', () => {
+    const mode = $('proxy-mode').value;
+    if ((mode === 'http' || mode === 'socks5') && !$('proxy-port').value) {
+      $('proxy-port').value = mode === 'socks5' ? '1080' : '8080';
+    }
+    showFieldMessage('proxy-error', '');
+    $('proxy-status').textContent = '';
+    syncProxyFields();
+  });
+  for (const id of ['proxy-host', 'proxy-port', 'proxy-username', 'proxy-password']) {
+    $(id).addEventListener('input', () => {
+      if (!$('proxy-error').hidden) showFieldMessage('proxy-error', '');
+    });
+  }
 }
 
 /* ── 用户手册宿主（WebKit 加载器）上游更新 ─────────────────────────── */
@@ -943,6 +1114,7 @@ function bindBackupEvents() {
   $('library-volume').addEventListener('change', renderLibrary);
   $('library-sort').addEventListener('change', renderLibrary);
   bindLibraryDialogs();
+  bindProxyEvents();
   $('notify-add').addEventListener('click', () => openNotifyDialog(null));
   $('notify-type').addEventListener('change', () => showNotifyType($('notify-type').value));
   $('notify-form').addEventListener('submit', saveNotify);

@@ -29,6 +29,7 @@ from pathlib import Path
 
 from ftp_files import listing as ftp_listing
 from nas import NasError, atomic_json, clean_path, client_for, put_file
+from save_auto import DEFAULT_AUTO, normalize_auto_config
 from usbnet import UsbnetError
 
 CHUNK = 64 * 1024
@@ -342,14 +343,20 @@ class SavesManager:
             keep = max(1, min(MAX_KEEP, int(keep)))
         except (TypeError, ValueError):
             keep = DEFAULT_KEEP
+        try:
+            auto = normalize_auto_config(doc.get('auto'))
+        except ValueError:
+            auto = dict(DEFAULT_AUTO)
         return {
             'nas_id': str(doc.get('nas_id') or ''),
             'dest_path': str(doc.get('dest_path') or '/ps5-saves-backup'),
             'layout': doc.get('layout') if doc.get('layout') in ('by_game', 'by_user') else 'by_game',
             'keep': keep,
+            'auto': auto,
         }
 
-    def save_config(self, nas_id='', dest_path='/ps5-saves-backup', layout='by_game', keep=DEFAULT_KEEP):
+    def save_config(self, nas_id='', dest_path='/ps5-saves-backup', layout='by_game', keep=DEFAULT_KEEP,
+                    auto=None):
         nas_id = str(nas_id or '').strip()
         if nas_id:
             self.nas_store.get(nas_id)
@@ -362,7 +369,18 @@ class SavesManager:
             raise SaveError('保留版本数必须是整数') from exc
         if not 1 <= keep <= MAX_KEEP:
             raise SaveError(f'保留版本数必须在 1–{MAX_KEEP} 之间')
-        config = {'nas_id': nas_id, 'dest_path': dest_path, 'layout': layout, 'keep': keep}
+        current = self.get_config()
+        try:
+            auto_cfg = normalize_auto_config(auto, current['auto']) if auto is not None else current['auto']
+        except ValueError as exc:
+            raise SaveError(str(exc)) from exc
+        if auto_cfg['enabled']:
+            if not nas_id:
+                raise SaveError('启用自动备份前请先选择 NAS 连接')
+            if not auto_cfg['on_game_close'] and auto_cfg['schedule'] == 'off':
+                raise SaveError('启用自动备份时请至少选择「游戏退出后自动备份」或一种定时方式')
+        config = {'nas_id': nas_id, 'dest_path': dest_path, 'layout': layout, 'keep': keep,
+                  'auto': auto_cfg}
         with self.lock:
             atomic_json(self.config_path, config)
         return config
@@ -753,7 +771,16 @@ class SavesManager:
                     pass
         return {'ok': True}
 
-    def start_backup(self, host, nas_id, dest_path, paths, keep=None, layout=None):
+    def busy_for_host(self, host):
+        """True while this console has a queued or running save job."""
+        with self.lock:
+            return any(
+                job.get('host') == host and job.get('state') in ('queued', 'running')
+                for job in self.jobs.values()
+            )
+
+    def start_backup(self, host, nas_id, dest_path, paths, keep=None, layout=None,
+                     trigger='manual', reason=''):
         """Queue a backup of one or more PS5 save folders to a connected NAS."""
         config = self.nas_store.get(nas_id)
         dest_path = clean_path(dest_path or self.get_config()['dest_path'])
@@ -767,11 +794,16 @@ class SavesManager:
         items = [parse_save_path(p) for p in paths]
         ident = uuid.uuid4().hex[:10]
         label = items[0]['title_id'] if len(items) == 1 else f'{items[0]["title_id"]} 等 {len(items)} 个存档'
+        if trigger == 'auto':
+            reason_label = {'game_close': '游戏退出', 'schedule': '定时'}.get(reason, '自动')
+            name = f'自动备份存档 · {reason_label} · {label}'
+        else:
+            name = f'备份存档 · {label}'
         job = {
             'id': ident, 'kind': 'backup', 'host': host,
             'nas_id': nas_id, 'nas_name': config['name'], 'dest_path': dest_path,
             'layout': layout, 'keep': keep, 'items': items,
-            'name': f'备份存档 · {label}',
+            'name': name, 'trigger': trigger, 'reason': reason,
             'state': 'queued', 'total': len(items), 'done': 0, 'failed': 0,
             'bytes_done': 0, 'current': '', 'error': '', 'errors': [], 'results': [],
             'created': self.clock(), 'started': None, 'finished': None,

@@ -1389,6 +1389,31 @@
                   <button id="saves-nas-save-cfg" class="button button-secondary button-small" type="button">保存设置</button>
                 </div>
               </div>
+              <div class="cs-auto-bar" aria-label="存档自动备份设置">
+                <label class="nas-check cs-inline-check" for="saves-auto-enabled">
+                  <input id="saves-auto-enabled" type="checkbox"> <span>启用自动备份</span>
+                </label>
+                <label class="nas-check cs-inline-check" for="saves-auto-close">
+                  <input id="saves-auto-close" type="checkbox" checked> <span>游戏退出后自动备份</span>
+                </label>
+                <div class="field-group cs-auto-field">
+                  <label for="saves-auto-schedule">定时备份</label>
+                  <select id="saves-auto-schedule">
+                    <option value="off">关闭</option>
+                    <option value="daily">每天固定时间</option>
+                    <option value="interval">每隔若干小时</option>
+                  </select>
+                </div>
+                <div id="saves-auto-time-group" class="field-group cs-auto-field" hidden>
+                  <label for="saves-auto-time">每天时间</label>
+                  <input id="saves-auto-time" class="mono" type="time" value="04:00">
+                </div>
+                <div id="saves-auto-interval-group" class="field-group cs-auto-field" hidden>
+                  <label for="saves-auto-interval">间隔小时</label>
+                  <input id="saves-auto-interval" class="mono" type="number" min="1" max="168" value="6" inputmode="numeric">
+                </div>
+                <p id="saves-auto-status" class="field-help cs-auto-status" role="status">自动备份未启用。</p>
+              </div>
             </div>
 
             <div id="saves-jobs-panel" class="cs-jobs-panel" hidden aria-live="polite">
@@ -1566,6 +1591,60 @@
               <button id="update-check" class="button button-secondary" type="button">检查更新</button>
               <button id="update-apply" class="button button-primary" type="button" disabled hidden>更新服务</button>
             </div>
+          </section>
+
+          <section id="proxy-card" class="card" aria-labelledby="proxy-title">
+            <header class="card-head">
+              <div>
+                <h2 id="proxy-title">网络代理 <button class="help-tip" type="button" data-help="proxy"></button></h2>
+                <p class="card-sub">检查/更新服务版本、插件上游等外网请求使用的代理；支持 HTTP 与 SOCKS5。PS5、NAS 与本机插件仓库始终直连。</p>
+              </div>
+              <span id="proxy-state" class="state-chip" data-tone="neutral">未配置</span>
+            </header>
+            <p id="proxy-current" class="secondary-note">读取代理配置…</p>
+            <form id="proxy-form" novalidate>
+              <div class="field-grid two">
+                <div class="field-group">
+                  <label for="proxy-mode">代理类型</label>
+                  <select id="proxy-mode">
+                    <option value="env">跟随环境变量（默认）</option>
+                    <option value="direct">直连（不使用代理）</option>
+                    <option value="http">HTTP 代理</option>
+                    <option value="socks5">SOCKS5 代理</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="proxy-host">服务器地址</label>
+                  <input id="proxy-host" class="mono" type="text" autocomplete="off" spellcheck="false" placeholder="例如 192.168.1.10 或 proxy.lan">
+                </div>
+                <div class="field-group">
+                  <label for="proxy-port">端口</label>
+                  <input id="proxy-port" class="mono" type="number" min="1" max="65535" inputmode="numeric" placeholder="HTTP 8080 / SOCKS5 1080">
+                </div>
+                <div class="field-group">
+                  <label for="proxy-username">用户名（可选）</label>
+                  <input id="proxy-username" type="text" autocomplete="off" spellcheck="false" placeholder="无需认证可留空">
+                </div>
+                <div class="field-group">
+                  <label for="proxy-password">密码（可选）</label>
+                  <input id="proxy-password" type="password" autocomplete="new-password" placeholder="">
+                </div>
+              </div>
+              <p id="proxy-hint" class="field-help"></p>
+              <p id="proxy-status" class="field-help" role="status"></p>
+              <p id="proxy-error" class="field-error" role="alert" hidden></p>
+              <div class="form-actions">
+                <button id="proxy-test" class="button button-secondary" type="button">
+                  <span class="spinner" aria-hidden="true" hidden></span>
+                  <span class="button-label">测试连接</span>
+                </button>
+                <button id="proxy-save" class="button button-primary" type="submit">
+                  <span class="spinner" aria-hidden="true" hidden></span>
+                  <span class="button-label">保存代理</span>
+                </button>
+              </div>
+            </form>
+            <p class="footnote">保存后立即生效，无需重启服务；只影响访问 GitHub 等外网请求。密码使用服务密钥加密保存，不会回传到页面。</p>
           </section>
 
           <section id="host-update-card" class="card" aria-labelledby="host-update-title">

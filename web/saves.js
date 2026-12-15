@@ -3,6 +3,7 @@
 /* ── 存档管理（PS5 / PS4 存档查看、跨用户复制、NAS 备份与安全恢复） ── */
 
 const SAVES_POLL_MS = 1500;
+const SAVES_AUTO_POLL_MS = 15000;
 const SAVES_ACTIVE_STATES = new Set(['queued', 'running']);
 
 const savesState = {
@@ -21,7 +22,11 @@ const savesState = {
   truncated: false,
   selected: new Set(),
   tab: 'console',
-  config: { nas_id: '', dest_path: '/ps5-saves-backup', layout: 'by_game', keep: 5 },
+  config: {
+    nas_id: '', dest_path: '/ps5-saves-backup', layout: 'by_game', keep: 5,
+    auto: { enabled: false, on_game_close: true, schedule: 'off', time: '04:00', interval_hours: 6 }
+  },
+  autoStatus: null,
   nasBackups: { loaded: false, loading: false, nas_id: '', nas_name: '', path: '', backups: [] },
   jobs: [],
   hadActiveJob: false,
@@ -49,6 +54,7 @@ function resetSavesPanel() {
   savesState.selected.clear();
   savesState.jobs = [];
   savesState.hadActiveJob = false;
+  savesState.autoStatus = null;
   savesState.nasBackups = { loaded: false, loading: false, nas_id: '', nas_name: '', path: '', backups: [] };
   savesState.filesTarget = null;
   savesState.restoreTarget = null;
@@ -72,6 +78,68 @@ function renderSavesNasControls() {
   if ($('saves-nas-keep') && savesState.config.keep) {
     $('saves-nas-keep').value = String(savesState.config.keep);
   }
+  const auto = (savesState.config && savesState.config.auto) || {};
+  if ($('saves-auto-enabled')) $('saves-auto-enabled').checked = Boolean(auto.enabled);
+  if ($('saves-auto-close')) $('saves-auto-close').checked = auto.on_game_close !== false;
+  if ($('saves-auto-schedule')) {
+    $('saves-auto-schedule').value = auto.schedule === 'daily' || auto.schedule === 'interval'
+      ? auto.schedule : 'off';
+  }
+  if ($('saves-auto-time')) $('saves-auto-time').value = auto.time || '04:00';
+  if ($('saves-auto-interval')) $('saves-auto-interval').value = String(auto.interval_hours || 6);
+  syncSavesAutoFields();
+  renderSavesAutoStatus();
+}
+
+function syncSavesAutoFields() {
+  const enabled = Boolean($('saves-auto-enabled') && $('saves-auto-enabled').checked);
+  const schedule = $('saves-auto-schedule') ? $('saves-auto-schedule').value : 'off';
+  if ($('saves-auto-close')) $('saves-auto-close').disabled = !enabled;
+  if ($('saves-auto-schedule')) $('saves-auto-schedule').disabled = !enabled;
+  if ($('saves-auto-time-group')) $('saves-auto-time-group').hidden = schedule !== 'daily';
+  if ($('saves-auto-interval-group')) $('saves-auto-interval-group').hidden = schedule !== 'interval';
+  if ($('saves-auto-time')) $('saves-auto-time').disabled = !enabled || schedule !== 'daily';
+  if ($('saves-auto-interval')) $('saves-auto-interval').disabled = !enabled || schedule !== 'interval';
+}
+
+function renderSavesAutoStatus() {
+  const node = $('saves-auto-status');
+  if (!node) return;
+  const status = savesState.autoStatus;
+  if (!status || !status.enabled) {
+    node.textContent = '自动备份未启用：启用后管家会在游戏退出或到达设定时间时自动备份到 NAS，并按「保留版本数」清理旧版本。';
+    return;
+  }
+  const parts = [];
+  if (status.host) parts.push(`主机 ${status.host}`);
+  if (status.host_state === 'standby') parts.push('主机待机中');
+  else if (status.probe_ok === false && status.host) parts.push('暂时连不上主机');
+  else if (status.game_running) parts.push(`正在游玩 ${status.game_running}（退出后自动备份）`);
+  else if (status.host) parts.push('当前未在游玩游戏');
+  if (status.next_run) {
+    parts.push(status.next_run_due
+      ? '定时备份已到时间，等待主机空闲'
+      : `下次定时备份 ${formatTime(status.next_run, true)}`);
+  }
+  if (status.pending) parts.push(`${status.pending} 个游戏退出备份等待中`);
+  const last = status.last;
+  if (last && last.at) {
+    const reason = last.reason === 'game_close'
+      ? `游戏退出${last.title_id ? ` · ${last.title_id}` : ''}` : '定时备份';
+    const stateLabels = { queued: '已加入队列', skipped: '已跳过', error: '失败' };
+    let line = `上次自动备份：${formatTime(last.at, true)} · ${reason} · ${stateLabels[last.state] || asText(last.state)}`;
+    if (last.job_state) {
+      const jobLabels = { queued: '排队中', running: '备份中', done: '已完成', failed: '失败', canceled: '已取消' };
+      line += `（任务${jobLabels[last.job_state] || last.job_state}）`;
+      if (last.job_state === 'done' && last.job_total) line += ` · ${last.job_total} 个存档`;
+    }
+    const error = last.error || last.job_error || '';
+    if (error) line += ` · ${error}`;
+    parts.push(line);
+  } else {
+    parts.push('尚无自动备份记录');
+  }
+  node.textContent = parts.join(' · ');
 }
 
 function setSavesTab(tab) {
@@ -296,6 +364,7 @@ async function loadSaves({ host = '', quiet = false } = {}) {
       if ($('saves-nas-layout')) $('saves-nas-layout').value = data.config.layout || 'by_game';
       if ($('saves-nas-keep')) $('saves-nas-keep').value = String(data.config.keep || 5);
     }
+    savesState.autoStatus = data.auto_status || null;
     renderSavesNasControls();
     renderSavesConsole();
   } catch (error) {
@@ -394,12 +463,21 @@ async function saveSavesNasConfig() {
   const destPath = ($('saves-nas-path') ? $('saves-nas-path').value : '').trim() || '/ps5-saves-backup';
   const layout = $('saves-nas-layout') ? $('saves-nas-layout').value : 'by_game';
   const keep = Number($('saves-nas-keep') ? $('saves-nas-keep').value : 5) || 5;
+  const auto = {
+    enabled: Boolean($('saves-auto-enabled') && $('saves-auto-enabled').checked),
+    on_game_close: Boolean($('saves-auto-close') ? $('saves-auto-close').checked : true),
+    schedule: $('saves-auto-schedule') ? $('saves-auto-schedule').value : 'off',
+    time: ($('saves-auto-time') ? $('saves-auto-time').value : '').trim() || '04:00',
+    interval_hours: Number($('saves-auto-interval') ? $('saves-auto-interval').value : 6) || 6
+  };
   try {
-    const res = await api('/api/saves/config', { nas_id: nasId, dest_path: destPath, layout, keep });
+    const res = await api('/api/saves/config', { nas_id: nasId, dest_path: destPath, layout, keep, auto });
     if (res.config) savesState.config = res.config;
+    if (res.auto_status) savesState.autoStatus = res.auto_status;
     renderSavesNasControls();
     toast('存档 NAS 备份策略已保存。', 'success');
     if (savesState.tab === 'nas') loadSavesNasBackups();
+    refreshSavesJobs();
   } catch (error) {
     if (error.status === 401) { showLogin(error.message); return; }
     toast(error.message || '保存配置失败。', 'error');
@@ -499,6 +577,10 @@ async function refreshSavesJobs() {
   try {
     const data = await api('/api/saves/jobs', undefined, 15000);
     savesState.jobs = Array.isArray(data.jobs) ? data.jobs : [];
+    if (data.auto_status) {
+      savesState.autoStatus = data.auto_status;
+      renderSavesAutoStatus();
+    }
     renderSavesJobs();
     const hasActive = savesState.jobs.some((j) => SAVES_ACTIVE_STATES.has(j.state));
     if (savesState.hadActiveJob && !hasActive) {
@@ -507,8 +589,8 @@ async function refreshSavesJobs() {
       if (savesState.tab === 'nas') loadSavesNasBackups();
     }
     savesState.hadActiveJob = hasActive;
-    if (hasActive && currentSection === 'saves' && authenticated) {
-      savesState.pollTimer = setTimeout(refreshSavesJobs, SAVES_POLL_MS);
+    if ((hasActive || savesState.autoStatus?.enabled) && currentSection === 'saves' && authenticated) {
+      savesState.pollTimer = setTimeout(refreshSavesJobs, hasActive ? SAVES_POLL_MS : SAVES_AUTO_POLL_MS);
     }
   } catch (error) {
     if (error.status === 401) { showLogin(error.message); return; }
@@ -699,6 +781,8 @@ function bindSavesEvents() {
   $('saves-nas-save-cfg').addEventListener('click', saveSavesNasConfig);
   $('saves-nas-select').addEventListener('change', () => { if (savesState.tab === 'nas') loadSavesNasBackups(); });
   $('saves-nas-refresh').addEventListener('click', loadSavesNasBackups);
+  $('saves-auto-enabled').addEventListener('change', syncSavesAutoFields);
+  $('saves-auto-schedule').addEventListener('change', syncSavesAutoFields);
 
   $('saves-console-search').addEventListener('input', renderSavesConsole);
   $('saves-user-filter').addEventListener('change', renderSavesConsole);

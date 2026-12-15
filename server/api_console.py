@@ -30,6 +30,7 @@ from pkg_host import PkgHost
 from profile import NP_PAYLOAD_MAX, ProfileManager
 from ps5 import ConsoleError, HostManager
 from ps5_services import PortScanner
+from save_auto import SaveAutoBackup, probe_running_game
 from saves_manager import SavesManager
 from telemetry import ConsoleTelemetry
 from engine_telemetry import EngineTelemetry
@@ -81,6 +82,11 @@ class ConsoleAPI:
         self.cheats = CheatsManager(self.files, self.nas, settings.data_dir)
         self.saves = SavesManager(self.usbnet, self.nas, settings.data_dir,
                                   ftp_port=getattr(settings, 'ftp_port', 2120))
+        self.saves_auto = SaveAutoBackup(
+            self.saves,
+            host_provider=lambda: self._save_host('', required=False),
+            probe=self._probe_save_game,
+        )
         self.profile = ProfileManager(self.usbnet, settings.data_dir, self.ps5.validate_ip,
                                       repo_dir=getattr(settings, 'repo_dir', None),
                                       elf_port=getattr(settings, 'elf_port', 9021))
@@ -253,6 +259,7 @@ class ConsoleAPI:
         '/api/saves/nas-backups': '_get_saves_nas_backups',
         '/api/saves/jobs': '_get_saves_jobs',
         '/api/saves/config': '_get_saves_config',
+        '/api/saves/auto': '_get_saves_auto',
     }
 
     def handle_get(self, handler):
@@ -610,6 +617,19 @@ class ConsoleAPI:
             return ''
         return self.ps5.validate_ip(host)
 
+    def _probe_save_game(self, host):
+        return probe_running_game(self.usbnet, host)
+
+    def _auto_status(self):
+        scheduler = getattr(self, 'saves_auto', None)
+        if scheduler is None:
+            return {
+                'enabled': False, 'host': '', 'probe_ok': False, 'host_state': '',
+                'game_running': '', 'pending': 0, 'last': None, 'next_run': None,
+                'next_run_due': False,
+            }
+        return scheduler.status()
+
     def _installed_title_ids(self):
         """Best-effort set of installed title IDs on the console for filtering online cheats."""
         titles = set()
@@ -730,9 +750,11 @@ class ConsoleAPI:
                 'source': '', 'ftp_available': False, 'ftp_port': None,
                 'users': [], 'saves': [], 'total_bytes': 0, 'truncated': False,
                 'config': self.saves.get_config(),
+                'auto_status': self._auto_status(),
             })
             return
         handler.send_body(200, {'configured': True, 'hosts': self._known_hosts(),
+                                'auto_status': self._auto_status(),
                                 **self.saves.list_console(host)})
 
     def _get_saves_files(self, handler):
@@ -757,10 +779,13 @@ class ConsoleAPI:
         handler.send_body(200, self.saves.list_nas_backups(nas_id, path, title_id=self._arg(handler, 'title_id')))
 
     def _get_saves_jobs(self, handler):
-        handler.send_body(200, {'jobs': self.saves.snapshot()})
+        handler.send_body(200, {'jobs': self.saves.snapshot(), 'auto_status': self._auto_status()})
 
     def _get_saves_config(self, handler):
         handler.send_body(200, self.saves.get_config())
+
+    def _get_saves_auto(self, handler):
+        handler.send_body(200, self._auto_status())
 
     def _stream(self, handler, opener, filename, ctype):
         try:
@@ -1361,12 +1386,20 @@ class ConsoleAPI:
         handler.send_body(200, self.saves.cancel(body.get('id')))
 
     def _post_saves_config(self, handler, body, path):
-        handler.send_body(200, {'ok': True, 'config': self.saves.save_config(
+        auto = body.get('auto')
+        if not isinstance(auto, dict):
+            auto = body.get('auto_backup') if isinstance(body.get('auto_backup'), dict) else None
+        config = self.saves.save_config(
             nas_id=body.get('nas_id') or '',
             dest_path=body.get('dest_path') or '/ps5-saves-backup',
             layout=body.get('layout') or 'by_game',
             keep=body.get('keep', 5),
-        )})
+            auto=auto,
+        )
+        scheduler = getattr(self, 'saves_auto', None)
+        if scheduler is not None:
+            scheduler.config_changed()
+        handler.send_body(200, {'ok': True, 'config': config, 'auto_status': self._auto_status()})
 
     def _with_power(self, overview):
         """Add pairing / wake progress to each host; cheap local calls only."""
