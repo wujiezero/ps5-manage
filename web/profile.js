@@ -8,16 +8,20 @@ const ps5ProfileState = {
   busy: false,
   data: null,
   error: '',
-  notice: ''
+  notice: '',
+  seq: 0,
+  renderKey: ''
 };
 
 function resetPs5ProfilePanel() {
+  ps5ProfileState.seq += 1;
   ps5ProfileState.host = '';
   ps5ProfileState.loading = false;
   ps5ProfileState.busy = false;
   ps5ProfileState.data = null;
   ps5ProfileState.error = '';
   ps5ProfileState.notice = '';
+  ps5ProfileState.renderKey = '';
   const regionSelect = $('ps5-np-region');
   if (regionSelect) {
     delete regionSelect.dataset.userPicked;
@@ -70,6 +74,19 @@ function renderPs5AccountBody(host) {
   const signinBtn = $('ps5-np-signin');
   const undoBtn = $('ps5-np-undo');
   if (!slotsBody) return;
+
+  const nextKey = JSON.stringify([
+    host ? host.ip : '',
+    Boolean(host && host.online),
+    host && Array.isArray(host.installed) ? host.installed.some(name => /syslang/i.test(String(name || ''))) : false,
+    ps5ProfileState.loading,
+    ps5ProfileState.busy,
+    ps5ProfileState.error,
+    ps5ProfileState.notice,
+    data
+  ]);
+  if (nextKey === ps5ProfileState.renderKey) return;
+  ps5ProfileState.renderKey = nextKey;
 
   if (errNode) {
     errNode.textContent = ps5ProfileState.error || '';
@@ -203,11 +220,7 @@ function renderPs5AccountBody(host) {
     if (slot.id_b64) {
       const copyBtn = makeElement('button', 'button button-secondary button-small', '复制 Base64');
       copyBtn.type = 'button';
-      copyBtn.addEventListener('click', () => {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(slot.id_b64).then(() => toast('已复制 Base64 Account ID。', 'success')).catch(() => {});
-        }
-      });
+      copyBtn.addEventListener('click', () => copyText(slot.id_b64, '已复制 Base64 Account ID。'));
       rowActs.append(copyBtn);
     }
     if (slot.activated) {
@@ -228,6 +241,8 @@ function renderPs5AccountBody(host) {
 async function loadPs5Profile(ip, { quiet = false } = {}) {
   const targetIp = ip || ps5SelectedIp;
   if (!targetIp || ps5ProfileState.loading) return;
+  const reqEpoch = epoch;
+  const seq = ++ps5ProfileState.seq;
   ps5ProfileState.host = targetIp;
   ps5ProfileState.loading = true;
   ps5ProfileState.error = '';
@@ -235,16 +250,19 @@ async function loadPs5Profile(ip, { quiet = false } = {}) {
   renderPs5AccountBody(ps5SelectedHost());
   try {
     const data = await api(`/api/ps5/profile?ip=${encodeURIComponent(targetIp)}`, undefined, 20000);
-    if (ps5SelectedIp && ps5SelectedIp !== targetIp) return;
+    if (reqEpoch !== epoch || seq !== ps5ProfileState.seq || (ps5SelectedIp && ps5SelectedIp !== targetIp)) return;
     ps5ProfileState.data = data;
     ps5ProfileState.error = data.ok === false && data.error ? data.error : '';
   } catch (error) {
+    if (reqEpoch !== epoch || seq !== ps5ProfileState.seq) return;
     if (error.status === 401) { showLogin(error.message); return; }
     ps5ProfileState.error = error.message || '读取主机账号信息失败。';
   } finally {
-    ps5ProfileState.loading = false;
-    buttonBusy('ps5-account-refresh', false, '刷新账号');
-    renderPs5AccountBody(ps5SelectedHost());
+    if (reqEpoch === epoch && seq === ps5ProfileState.seq) {
+      ps5ProfileState.loading = false;
+      buttonBusy('ps5-account-refresh', false, '刷新账号');
+      renderPs5AccountBody(ps5SelectedHost());
+    }
   }
 }
 
@@ -254,84 +272,108 @@ async function activatePs5Slot(ip, slot) {
   if (slot.activated && !window.confirm(`槽位 #${slot.slot}（${slot.name}）已有 Account ID（${slot.id}）。改写已有账号 ID 可能导致该账号旧存档无法读取，确认继续？`)) {
     return;
   }
+  const reqEpoch = epoch;
+  const seq = ++ps5ProfileState.seq;
   ps5ProfileState.busy = true;
   ps5ProfileState.error = '';
   ps5ProfileState.notice = '';
   renderPs5AccountBody(ps5SelectedHost());
   try {
     const res = await api('/api/ps5/profile/activate', { ip, slot: slot.slot, id: customInput }, 25000);
+    if (reqEpoch !== epoch || seq !== ps5ProfileState.seq || ps5SelectedIp !== ip) return;
     if (res.profile) ps5ProfileState.data = res.profile;
     ps5ProfileState.notice = `槽位 #${slot.slot}（${slot.name}）离线激活成功！Account ID：${res.id}（Base64: ${res.id_b64}）。现在可点击下方「备份并假登录 PSN」。`;
     toast('离线激活成功。', 'success');
   } catch (error) {
+    if (reqEpoch !== epoch || seq !== ps5ProfileState.seq) return;
     if (error.status === 401) { showLogin(error.message); return; }
     ps5ProfileState.error = error.message || '离线激活失败。';
     toast(ps5ProfileState.error, 'error');
   } finally {
-    ps5ProfileState.busy = false;
-    renderPs5AccountBody(ps5SelectedHost());
+    if (reqEpoch === epoch && seq === ps5ProfileState.seq) {
+      ps5ProfileState.busy = false;
+      renderPs5AccountBody(ps5SelectedHost());
+    }
   }
 }
 
 async function clearPs5Slot(ip, slot) {
   if (ps5ProfileState.busy) return;
   if (!window.confirm(`确认清除槽位 #${slot.slot}（${slot.name}）的离线激活（Account ID 归零）？`)) return;
+  const reqEpoch = epoch;
+  const seq = ++ps5ProfileState.seq;
   ps5ProfileState.busy = true;
   ps5ProfileState.error = '';
   ps5ProfileState.notice = '';
   renderPs5AccountBody(ps5SelectedHost());
   try {
     const res = await api('/api/ps5/profile/clear', { ip, slot: slot.slot }, 25000);
+    if (reqEpoch !== epoch || seq !== ps5ProfileState.seq || ps5SelectedIp !== ip) return;
     if (res.profile) ps5ProfileState.data = res.profile;
     toast(`已清除槽位 #${slot.slot} 激活。`, 'success');
   } catch (error) {
+    if (reqEpoch !== epoch || seq !== ps5ProfileState.seq) return;
     if (error.status === 401) { showLogin(error.message); return; }
     ps5ProfileState.error = error.message || '清除激活失败。';
     toast(ps5ProfileState.error, 'error');
   } finally {
-    ps5ProfileState.busy = false;
-    renderPs5AccountBody(ps5SelectedHost());
+    if (reqEpoch === epoch && seq === ps5ProfileState.seq) {
+      ps5ProfileState.busy = false;
+      renderPs5AccountBody(ps5SelectedHost());
+    }
   }
 }
 
 async function fetchNpSigninPayload() {
   if (ps5ProfileState.busy) return;
+  const reqEpoch = epoch;
+  const seq = ++ps5ProfileState.seq;
   ps5ProfileState.busy = true;
   ps5ProfileState.error = '';
   buttonBusy('ps5-np-fetch', true, '下载中…');
   try {
     const res = await api('/api/ps5/profile/np/fetch', {}, 45000);
+    if (reqEpoch !== epoch || seq !== ps5ProfileState.seq) return;
     if (ps5ProfileState.data && res.payload) ps5ProfileState.data.payload = res.payload;
     toast('已下载并保存 np-fake-signin-ps5.elf。', 'success');
   } catch (error) {
+    if (reqEpoch !== epoch || seq !== ps5ProfileState.seq) return;
     if (error.status === 401) { showLogin(error.message); return; }
     ps5ProfileState.error = error.message || '下载载荷失败。';
     toast(ps5ProfileState.error, 'error');
   } finally {
-    ps5ProfileState.busy = false;
-    buttonBusy('ps5-np-fetch', false, '从 GitHub 下载');
-    renderPs5AccountBody(ps5SelectedHost());
+    if (reqEpoch === epoch && seq === ps5ProfileState.seq) {
+      ps5ProfileState.busy = false;
+      buttonBusy('ps5-np-fetch', false, '从 GitHub 下载');
+      renderPs5AccountBody(ps5SelectedHost());
+    }
   }
 }
 
 async function uploadNpSigninPayload(file) {
   if (!file || ps5ProfileState.busy) return;
+  const reqEpoch = epoch;
+  const seq = ++ps5ProfileState.seq;
   ps5ProfileState.busy = true;
   ps5ProfileState.error = '';
   buttonBusy('ps5-np-upload-btn', true, '上传中…');
   try {
     const res = await apiRaw(`/api/ps5/profile/np/upload?filename=${encodeURIComponent(file.name)}`, file);
+    if (reqEpoch !== epoch || seq !== ps5ProfileState.seq) return;
     if (ps5ProfileState.data && res.payload) ps5ProfileState.data.payload = res.payload;
     toast(`已上传 ${file.name}。`, 'success');
   } catch (error) {
+    if (reqEpoch !== epoch || seq !== ps5ProfileState.seq) return;
     if (error.status === 401) { showLogin(error.message); return; }
     ps5ProfileState.error = error.message || '上传载荷失败。';
     toast(ps5ProfileState.error, 'error');
   } finally {
-    ps5ProfileState.busy = false;
-    buttonBusy('ps5-np-upload-btn', false, '上传本地 .elf');
-    if ($('ps5-np-upload-input')) $('ps5-np-upload-input').value = '';
-    renderPs5AccountBody(ps5SelectedHost());
+    if (reqEpoch === epoch && seq === ps5ProfileState.seq) {
+      ps5ProfileState.busy = false;
+      buttonBusy('ps5-np-upload-btn', false, '上传本地 .elf');
+      if ($('ps5-np-upload-input')) $('ps5-np-upload-input').value = '';
+      renderPs5AccountBody(ps5SelectedHost());
+    }
   }
 }
 
@@ -343,6 +385,9 @@ async function runPs5FakeSignIn() {
   if (!window.confirm(`确认对 ${data.target.username}（槽位 #${data.target.slot}）执行假登录 PSN？\n系统会先在主机上备份原始注册表与 auth.dat / config.dat，再发送 np-fake-signin-ps5.elf。完成后需要重启 PS5 使假登录生效。${warn}`)) {
     return;
   }
+  const reqEpoch = epoch;
+  const seq = ++ps5ProfileState.seq;
+  const targetIp = host.ip;
   ps5ProfileState.busy = true;
   ps5ProfileState.error = '';
   ps5ProfileState.notice = '';
@@ -350,22 +395,26 @@ async function runPs5FakeSignIn() {
   try {
     const region = $('ps5-np-region') ? $('ps5-np-region').value.trim() : '';
     const res = await api('/api/ps5/profile/np/signin', {
-      ip: host.ip,
+      ip: targetIp,
       slot: data.target.slot,
       uid: data.target.uid,
       region
     }, 45000);
+    if (reqEpoch !== epoch || seq !== ps5ProfileState.seq || ps5SelectedIp !== targetIp) return;
     if (res.profile) ps5ProfileState.data = res.profile;
     ps5ProfileState.notice = res.note || '已发送假登录载荷，请重启 PS5。';
     toast(res.verified ? '假登录写入并验证成功！请重启 PS5。' : '已发送假登录载荷，请查看主机提示。', res.verified ? 'success' : 'warning');
   } catch (error) {
+    if (reqEpoch !== epoch || seq !== ps5ProfileState.seq) return;
     if (error.status === 401) { showLogin(error.message); return; }
     ps5ProfileState.error = error.message || '假登录执行失败。';
     toast(ps5ProfileState.error, 'error');
   } finally {
-    ps5ProfileState.busy = false;
-    buttonBusy('ps5-np-signin', false, '备份并执行假登录 PSN');
-    renderPs5AccountBody(ps5SelectedHost());
+    if (reqEpoch === epoch && seq === ps5ProfileState.seq) {
+      ps5ProfileState.busy = false;
+      buttonBusy('ps5-np-signin', false, '备份并执行假登录 PSN');
+      renderPs5AccountBody(ps5SelectedHost());
+    }
   }
 }
 
@@ -376,23 +425,30 @@ async function undoPs5FakeSignIn() {
   if (!window.confirm(`确认撤销 ${data.target.username} 的假登录，恢复假登录前的注册表设置与 auth.dat / config.dat？恢复后需要重启 PS5。`)) {
     return;
   }
+  const reqEpoch = epoch;
+  const seq = ++ps5ProfileState.seq;
+  const targetIp = host.ip;
   ps5ProfileState.busy = true;
   ps5ProfileState.error = '';
   ps5ProfileState.notice = '';
   buttonBusy('ps5-np-undo', true, '恢复中…');
   try {
-    const res = await api('/api/ps5/profile/np/restore', { ip: host.ip, uid: data.target.uid }, 30000);
+    const res = await api('/api/ps5/profile/np/restore', { ip: targetIp, uid: data.target.uid }, 30000);
+    if (reqEpoch !== epoch || seq !== ps5ProfileState.seq || ps5SelectedIp !== targetIp) return;
     if (res.profile) ps5ProfileState.data = res.profile;
     ps5ProfileState.notice = res.note || '已恢复原始设置，请重启 PS5。';
     toast('已撤销假登录，请重启 PS5。', 'success');
   } catch (error) {
+    if (reqEpoch !== epoch || seq !== ps5ProfileState.seq) return;
     if (error.status === 401) { showLogin(error.message); return; }
     ps5ProfileState.error = error.message || '撤销假登录失败。';
     toast(ps5ProfileState.error, 'error');
   } finally {
-    ps5ProfileState.busy = false;
-    buttonBusy('ps5-np-undo', false, '撤销假登录');
-    renderPs5AccountBody(ps5SelectedHost());
+    if (reqEpoch === epoch && seq === ps5ProfileState.seq) {
+      ps5ProfileState.busy = false;
+      buttonBusy('ps5-np-undo', false, '撤销假登录');
+      renderPs5AccountBody(ps5SelectedHost());
+    }
   }
 }
 

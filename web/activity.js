@@ -265,9 +265,10 @@ function activityRow(event) {
   return row;
 }
 
-function renderActivityRows() {
-  const visible = activityVisibleEvents();
-  pruneActivitySelection();
+function renderActivityRows(visibleList) {
+  const visible = Array.isArray(visibleList) ? visibleList : activityVisibleEvents();
+  const allowedTargets = new Set(visible.filter((event) => event.selectable).map((event) => event.target));
+  for (const target of activitySelected) if (!allowedTargets.has(target)) activitySelected.delete(target);
   $('activity-search-summary').textContent = activity.loaded ? `显示 ${visible.length} / ${activity.events.length} 条活动`
     : activityReadError ? '网络活动读取失败，请刷新重试。' : '正在读取网络活动…';
   const fragment = document.createDocumentFragment();
@@ -326,9 +327,16 @@ function renderActivity() {
     warning.hidden = true;
   }
   renderActivityCategories();
-  renderActivityRows();
+  renderActivityRows(activityVisibleEvents());
   updateActivityControls();
   renderQuickLinks();
+}
+
+function syncActivityBulkState() {
+  const show = currentSection === 'activity' && activitySelected.size > 0;
+  document.body.dataset.bulk = show ? 'on' : 'off';
+  const bulkBar = $('activity-bulk-bar');
+  if (bulkBar) bulkBar.dataset.visible = String(activitySelected.size > 0);
 }
 
 function updateActivityControls() {
@@ -361,9 +369,7 @@ function updateActivityControls() {
   $('activity-search').disabled = !authenticated || activityBusy;
   for (const segment of $$('.segment[data-filter]')) segment.disabled = !authenticated || activityBusy;
   $('activity-selection').textContent = hasSelection ? `已选 ${activitySelected.size} 项` : '未选择';
-  const bulkBar = $('activity-bulk-bar');
-  bulkBar.dataset.visible = String(hasSelection);
-  document.body.dataset.bulk = hasSelection ? 'on' : 'off';
+  syncActivityBulkState();
 }
 
 function toggleActivityTarget(target, checked) {
@@ -378,7 +384,7 @@ function setActivityFilter(value) {
   activityFilterValue = value === 'blocked' || value === 'allowed' ? value : 'all';
   if ($('activity-filter').value !== activityFilterValue) $('activity-filter').value = activityFilterValue;
   for (const segment of $$('.segment[data-filter]')) segment.setAttribute('aria-pressed', String(segment.dataset.filter === activityFilterValue));
-  renderActivityRows();
+  renderActivityRows(activityVisibleEvents());
   updateActivityControls();
   flushActivityPending();
 }
@@ -387,7 +393,7 @@ function setActivityKind(value) {
   activityKindValue = ['flow', 'dns', 'service', 'external'].includes(value) ? value : 'all';
   if ($('activity-kind').value !== activityKindValue) $('activity-kind').value = activityKindValue;
   try { localStorage.setItem('ps5jb.activityKind', activityKindValue); } catch { /* private mode */ }
-  renderActivityRows();
+  renderActivityRows(activityVisibleEvents());
   updateActivityControls();
   flushActivityPending();
 }
@@ -539,6 +545,7 @@ async function allowOneActivity(target, button, event) {
   button.textContent = '放行中…';
   const requestEpoch = epoch;
   const label = (event && (event.domain || event.dst)) || target.split(':').slice(1).join(':');
+  let succeeded = false;
   try {
     const result = await api('/api/allow', { targets: [target] });
     if (requestEpoch !== epoch) return;
@@ -546,9 +553,7 @@ async function allowOneActivity(target, button, event) {
     activitySelected.delete(target);
     if (event && event.target) activitySelected.delete(event.target);
     toast(formatAllowToast(label, result), 'success');
-    refreshState({ forceConfig: !dirty });
-    if (actHistory.mode === 'history') loadHistory(true);
-    else refreshActivity();
+    succeeded = true;
   } catch (error) {
     if (requestEpoch !== epoch) return;
     if (error.status === 401) { showLogin(error.message); return; }
@@ -558,6 +563,11 @@ async function allowOneActivity(target, button, event) {
   } finally {
     activityBusy = false;
     updateActivityControls();
+  }
+  if (succeeded && requestEpoch === epoch && authenticated) {
+    refreshState({ forceConfig: !dirty });
+    if (actHistory.mode === 'history') loadHistory(true);
+    else refreshActivity();
   }
 }
 
@@ -641,7 +651,27 @@ async function submitActivityLabels(event) {
 
 /* ── 网络活动：历史与统计 ───────────────────────────────────────────── */
 
-const actHistory = { mode: 'live', loaded: false, events: [], next: null, busy: false, stats: null, days: 7, searchTimer: null };
+const actHistory = { mode: 'live', loaded: false, events: [], next: null, busy: false, stats: null, days: 7, searchTimer: null,
+  historySeq: 0, historyAbort: null, statsSeq: 0, statsAbort: null };
+
+function resetHistoryPanel() {
+  clearTimeout(actHistory.searchTimer);
+  actHistory.searchTimer = null;
+  if (actHistory.historyAbort) { try { actHistory.historyAbort.abort(); } catch { /* ignore */ } actHistory.historyAbort = null; }
+  if (actHistory.statsAbort) { try { actHistory.statsAbort.abort(); } catch { /* ignore */ } actHistory.statsAbort = null; }
+  actHistory.historySeq += 1;
+  actHistory.statsSeq += 1;
+  actHistory.mode = 'live';
+  actHistory.loaded = false;
+  actHistory.events = [];
+  actHistory.next = null;
+  actHistory.busy = false;
+  actHistory.stats = null;
+  if ($('history-search')) $('history-search').value = '';
+  if ($('history-body')) $('history-body').replaceChildren();
+  if ($('history-summary')) $('history-summary').textContent = '';
+  if ($('stats-summary')) $('stats-summary').textContent = '';
+}
 
 function setActivityMode(mode) {
   actHistory.mode = ['live', 'history', 'stats'].includes(mode) ? mode : 'live';
@@ -665,10 +695,18 @@ function historyQuery() {
   return params;
 }
 
-function renderHistory() {
+function renderHistory(appended = null) {
   const body = $('history-body');
-  const rows = normalizeActivity({ events: actHistory.events }).events.map((event) => activityRow({ ...event, selectable: false }));
-  body.replaceChildren(...(rows.length ? rows : [emptyHistoryRow(actHistory.loaded ? '这个时间范围内没有符合条件的记录。' : '正在读取…')]));
+  if (Array.isArray(appended) && appended.length && actHistory.events.length > appended.length) {
+    const fragment = document.createDocumentFragment();
+    for (const event of normalizeActivity({ events: appended }).events) {
+      fragment.append(activityRow({ ...event, selectable: false }));
+    }
+    body.append(fragment);
+  } else {
+    const rows = normalizeActivity({ events: actHistory.events }).events.map((event) => activityRow({ ...event, selectable: false }));
+    body.replaceChildren(...(rows.length ? rows : [emptyHistoryRow(actHistory.loaded ? '这个时间范围内没有符合条件的记录。' : '正在读取…')]));
+  }
   $('history-more').hidden = !actHistory.next;
   $('history-summary').textContent = actHistory.loaded
     ? `已显示 ${actHistory.events.length} 条${actHistory.next ? '，还有更早的记录' : ''}。`
@@ -684,26 +722,39 @@ function emptyHistoryRow(text) {
 }
 
 async function loadHistory(reset) {
-  if (!authenticated || actHistory.busy) return;
+  if (!authenticated) return;
+  if (!reset && actHistory.busy) return;
+  if (actHistory.historyAbort) { try { actHistory.historyAbort.abort(); } catch { /* ignore */ } }
+  const controller = new AbortController();
+  actHistory.historyAbort = controller;
+  const seq = ++actHistory.historySeq;
+  const requestEpoch = epoch;
   actHistory.busy = true;
-  if (!reset) buttonBusy('history-more', true);
+  if (reset) $('history-summary').textContent = '正在读取历史…';
+  else buttonBusy('history-more', true, '加载中…');
   try {
     const params = historyQuery();
     params.set('limit', '200');
     if (!reset && actHistory.next) params.set('before_id', String(actHistory.next));
-    const data = await api(`/api/activity/history?${params}`);
+    const data = await api(`/api/activity/history?${params}`, undefined, 15000, { signal: controller.signal });
+    if (requestEpoch !== epoch || seq !== actHistory.historySeq) return;
     const events = Array.isArray(data.events) ? data.events : [];
     actHistory.events = reset ? events : actHistory.events.concat(events);
     actHistory.next = Number.isInteger(data.next_before) ? data.next_before : null;
     actHistory.loaded = true;
-    renderHistory();
+    renderHistory(reset ? null : events);
     if (data.error) toast(str(data.error), 'warning');
   } catch (error) {
+    if (error && error.aborted) return;
+    if (requestEpoch !== epoch || seq !== actHistory.historySeq) return;
     if (error.status === 401) { showLogin(error.message); return; }
     $('history-summary').textContent = `读取历史失败：${error.message}`;
   } finally {
-    actHistory.busy = false;
-    buttonBusy('history-more', false);
+    if (seq === actHistory.historySeq) {
+      actHistory.historyAbort = null;
+      actHistory.busy = false;
+      buttonBusy('history-more', false, '加载更多');
+    }
   }
 }
 
@@ -733,9 +784,13 @@ function renderStatsChart(days) {
     const base = height - bottom;
     const allowed = svgNode('rect', { class: 'bar-allowed', x: x.toFixed(1), y: (base - allowedHeight).toFixed(1), width: barWidth.toFixed(1), height: allowedHeight.toFixed(1) });
     const blocked = svgNode('rect', { class: 'bar-blocked', x: x.toFixed(1), y: (base - allowedHeight - blockedHeight).toFixed(1), width: barWidth.toFixed(1), height: blockedHeight.toFixed(1) });
-    const title = svgNode('title');
-    title.textContent = `${day.day}：允许 ${day.allowed}，未放行 ${day.blocked}`;
-    allowed.append(title);
+    const tipText = `${day.day}：允许 ${day.allowed}，未放行 ${day.blocked}`;
+    const allowedTitle = svgNode('title');
+    allowedTitle.textContent = tipText;
+    const blockedTitle = svgNode('title');
+    blockedTitle.textContent = tipText;
+    allowed.append(allowedTitle);
+    blocked.append(blockedTitle);
     nodes.push(allowed, blocked);
     if (days.length <= 7 || index % 5 === 0) {
       const label = svgNode('text', { class: 'axis-label', x: (index * slot + slot / 2).toFixed(1), y: height - 6, 'text-anchor': 'middle' });
@@ -797,12 +852,24 @@ function renderStats() {
 
 async function loadStats() {
   if (!authenticated) return;
+  if (actHistory.statsAbort) { try { actHistory.statsAbort.abort(); } catch { /* ignore */ } }
+  const controller = new AbortController();
+  actHistory.statsAbort = controller;
+  const seq = ++actHistory.statsSeq;
+  const requestEpoch = epoch;
+  $('stats-summary').textContent = '正在读取统计…';
   try {
-    actHistory.stats = await api(`/api/activity/stats?days=${actHistory.days}`);
+    const data = await api(`/api/activity/stats?days=${actHistory.days}`, undefined, 15000, { signal: controller.signal });
+    if (requestEpoch !== epoch || seq !== actHistory.statsSeq) return;
+    actHistory.stats = data;
     renderStats();
   } catch (error) {
+    if (error && error.aborted) return;
+    if (requestEpoch !== epoch || seq !== actHistory.statsSeq) return;
     if (error.status === 401) { showLogin(error.message); return; }
     $('stats-summary').textContent = `读取统计失败：${error.message}`;
+  } finally {
+    if (seq === actHistory.statsSeq) actHistory.statsAbort = null;
   }
 }
 

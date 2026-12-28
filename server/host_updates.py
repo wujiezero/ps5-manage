@@ -40,7 +40,7 @@ RELEASES = f'https://github.com/{REPOSITORY}/releases'
 LATEST = f'https://api.github.com/repos/{REPOSITORY}/releases/latest'
 MAX_RELEASE = 2 << 20
 MAX_DOWNLOAD = 32 << 20
-ACTIVE = frozenset(('queued', 'downloading', 'installing', 'restarting', 'verifying'))
+ACTIVE = frozenset(('queued', 'downloading', 'backing_up', 'installing', 'restarting', 'verifying'))
 STALE_JOB = 180
 _LOCAL_VERSION = re.compile(r'^VERSION\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
 _VERSION = re.compile(r'^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\Z')

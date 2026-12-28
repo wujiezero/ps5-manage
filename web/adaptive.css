@@ -67,11 +67,11 @@
    文件表在平板上仍放得下，只在手机上转列表。 */
 @media (max-width: 1023px) {
   /* 表格 → 分隔列表；沿页面纵向滚动，不为每行创建浮动卡片。 */
-  .table-wrap:not(.files-table-wrap) { overflow: visible; max-height: none; border: 0; border-radius: 0; margin-top: 12px; }
-  .table-wrap:not(.files-table-wrap) table { min-width: 0; display: block; }
-  .table-wrap:not(.files-table-wrap) thead { display: none; }
-  .table-wrap:not(.files-table-wrap) tbody { display: block; }
-  .table-wrap:not(.files-table-wrap) tbody tr {
+  .table-wrap:not(.files-table-wrap):not(.cs-dialog-table) { overflow: visible; max-height: none; border: 0; border-radius: 0; margin-top: 12px; }
+  .table-wrap:not(.files-table-wrap):not(.cs-dialog-table) table { min-width: 0; display: block; }
+  .table-wrap:not(.files-table-wrap):not(.cs-dialog-table) thead { display: none; }
+  .table-wrap:not(.files-table-wrap):not(.cs-dialog-table) tbody { display: block; }
+  .table-wrap:not(.files-table-wrap):not(.cs-dialog-table) tbody tr {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -83,10 +83,10 @@
     border-radius: 0;
     background: transparent;
   }
-  .table-wrap:not(.files-table-wrap) tbody tr:last-child { border-bottom: 0; }
-  .table-wrap:not(.files-table-wrap) td { display: block; padding: 0; border: 0; white-space: normal; }
-  .table-wrap:not(.files-table-wrap) td.empty-state { flex: 1 1 100%; padding: 26px 10px !important; }
-  .table-wrap:not(.files-table-wrap) td.empty-state .empty-cta { margin-top: 10px; }
+  .table-wrap:not(.files-table-wrap):not(.cs-dialog-table) tbody tr:last-child { border-bottom: 0; }
+  .table-wrap:not(.files-table-wrap):not(.cs-dialog-table) td { display: block; padding: 0; border: 0; white-space: normal; }
+  .table-wrap:not(.files-table-wrap):not(.cs-dialog-table) td.empty-state { flex: 1 1 100%; padding: 26px 10px !important; }
+  .table-wrap:not(.files-table-wrap):not(.cs-dialog-table) td.empty-state .empty-cta { margin-top: 10px; }
 
   /* 活动卡片 */
   .activity-table td:nth-child(1) { order: 0; flex: 0 0 auto; }
@@ -212,6 +212,23 @@
   .ps5-running-table td:nth-child(2) { order: 1; flex: 1 1 50%; font-weight: 600; overflow-wrap: anywhere; }
   .ps5-running-table td:nth-child(3) { order: 2; flex: 0 0 auto; margin-left: auto; }
   .ps5-running-table .button { min-height: 44px; }
+
+  /* 金手指与存档表格 → 窄屏分隔卡片 */
+  .table-wrap:not(.cs-dialog-table) .cs-table td { font-size: 0.8125rem; }
+  .table-wrap:not(.cs-dialog-table) .cs-table td.check-cell { flex: 0 0 auto; width: auto; }
+  .table-wrap:not(.cs-dialog-table) .cs-table td:first-child:not(.check-cell) { flex: 1 1 100%; }
+  .table-wrap:not(.cs-dialog-table) .cs-table tr:has(td.check-cell) td:nth-child(2) { flex: 1 1 calc(100% - 48px); min-width: 0; }
+  .table-wrap:not(.cs-dialog-table) .cs-table td:last-child { flex: 1 1 100%; margin-top: 4px; }
+  .table-wrap:not(.cs-dialog-table) .cs-row-actions .button { min-height: 40px; }
+
+  /* 按客户端统计 → 窄屏卡片 */
+  .stats-clients td:first-child { flex: 1 1 100%; font-weight: 600; }
+  .stats-clients td:nth-child(2)::before { content: "允许 "; color: var(--mut); }
+  .stats-clients td:nth-child(3)::before { content: "未放行 "; color: var(--mut); }
+  .stats-clients td:nth-child(4)::before { content: "最近 "; color: var(--mut); }
+  .stats-clients td:nth-child(2),
+  .stats-clients td:nth-child(3),
+  .stats-clients td:nth-child(4) { font-size: 0.75rem; flex: 0 1 auto; }
 
   .files-layout { display: block; margin: 4px -16px -16px; border-top: 1px solid var(--line); min-height: 0; }
   .files-rail { flex-direction: row; gap: 8px; padding: 12px 16px; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); border-bottom-left-radius: 0; }
@@ -478,6 +495,9 @@
     right: 12px;
     width: auto;
     bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom) + 10px);
+  }
+  body[data-bulk="on"] .xfer-dock {
+    bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom) + var(--bulk-h) + 18px);
   }
   .xfer-panel { max-height: 62vh; transform-origin: bottom center; }
   .xfer-dock[data-open="false"] .xfer-panel { left: 0; bottom: 62px; }

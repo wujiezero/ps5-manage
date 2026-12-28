@@ -342,7 +342,7 @@ def status(environ=None):
         'host': str(form.get('host') or ''),
         'port': int(form.get('port') or 0),
         'username': str(form.get('username') or ''),
-        'has_password': bool(form.get('password')),
+        'has_password': bool(form.get('password')) or not form.get('credentials_ok', True),
         'credentials_ok': bool(form.get('credentials_ok', True)),
         'error': effective['error'],
     }
@@ -364,9 +364,14 @@ def hint(environ=None):
 
 # ------------------------------------------------------------------ SOCKS5 --
 
-def _recv_exact(sock, size):
+def _recv_exact(sock, size, deadline=None):
     data = b''
     while len(data) < size:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _Socks5Error('SOCKS5 代理握手超时')
+            sock.settimeout(remaining)
         chunk = sock.recv(size - len(data))
         if not chunk:
             raise _Socks5Error('SOCKS5 代理提前关闭了连接')
@@ -379,21 +384,23 @@ def _socks5_connect(proxy_host, proxy_port, target_host, target_port, username='
     """Open a TCP tunnel to target_host:target_port through a SOCKS5 proxy."""
     if timeout is socket._GLOBAL_DEFAULT_TIMEOUT:
         timeout = None
+    deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
     sock = socket.create_connection((proxy_host, int(proxy_port)), timeout=timeout)
     try:
-        methods = [0x00, 0x02] if username or password else [0x00]
+        has_auth = bool(username or password)
+        methods = [0x00, 0x02] if has_auth else [0x00]
         sock.sendall(bytes([0x05, len(methods), *methods]))
-        version, method = _recv_exact(sock, 2)
+        version, method = _recv_exact(sock, 2, deadline)
         if version != 5:
             raise _Socks5Error('SOCKS5 代理返回了不识别的版本')
-        if method == 0x02:
+        if method == 0x02 and has_auth:
             user = username.encode('utf-8')
             secret = password.encode('utf-8')
             if len(user) > 255 or len(secret) > 255:
                 raise _Socks5Error('SOCKS5 用户名或密码过长')
             sock.sendall(bytes([0x01, len(user)]) + user + bytes([len(secret)]) + secret)
-            reply = _recv_exact(sock, 2)
-            if reply[1] != 0:
+            reply = _recv_exact(sock, 2, deadline)
+            if reply[0] != 0x01 or reply[1] != 0:
                 raise _Socks5Error('SOCKS5 用户名或密码不正确')
         elif method != 0x00:
             raise _Socks5Error('SOCKS5 代理要求认证，但未填写用户名和密码'
@@ -413,22 +420,24 @@ def _socks5_connect(proxy_host, proxy_port, target_host, target_port, username='
                 raise _Socks5Error('目标主机名过长')
             encoded = b'\x03' + bytes([len(host)]) + host
         sock.sendall(b'\x05\x01\x00' + encoded + struct.pack('!H', int(target_port)))
-        version, reply, _, family = _recv_exact(sock, 4)
+        version, reply, _, family = _recv_exact(sock, 4, deadline)
         if version != 5:
             raise _Socks5Error('SOCKS5 代理返回了不识别的版本')
         if reply != 0:
             raise _Socks5Error(f'SOCKS5 代理无法连接 {target_host}:{target_port}'
                                f'（{_SOCKS_ERRORS.get(reply, f"错误 {reply}")}）')
         if family == 1:
-            _recv_exact(sock, 4)
+            _recv_exact(sock, 4, deadline)
         elif family == 4:
-            _recv_exact(sock, 16)
+            _recv_exact(sock, 16, deadline)
         elif family == 3:
-            length = _recv_exact(sock, 1)[0]
-            _recv_exact(sock, length)
+            length = _recv_exact(sock, 1, deadline)[0]
+            _recv_exact(sock, length, deadline)
         else:
             raise _Socks5Error('SOCKS5 代理返回了不支持的地址类型')
-        _recv_exact(sock, 2)
+        _recv_exact(sock, 2, deadline)
+        if timeout is not None:
+            sock.settimeout(timeout)
         return sock
     except Exception:
         try:
@@ -497,7 +506,9 @@ class _SocksHTTPSHandler(urllib.request.HTTPSHandler):
 def opener(redirect=None, environ=None, config=None):
     """Opener for internet fetches: the configured proxy, or a direct link."""
     effective = _resolve(environ=environ, config=config)
-    if effective['error'] or not effective['url'] or effective['mode'] in ('direct', ''):
+    if effective['error']:
+        raise ProxyError(f'代理配置不可用：{effective["error"]}')
+    if not effective['url'] or effective['mode'] in ('direct', ''):
         handlers = [urllib.request.ProxyHandler({})]
     elif effective['mode'] == 'http':
         handlers = [urllib.request.ProxyHandler({'http': effective['url'], 'https': effective['url']})]
@@ -520,6 +531,9 @@ def probe(config=None, environ=None, timeout=15, url=None):
             response.read(4096)
             code = getattr(response, 'status', None) or response.getcode()
         return {'ok': True, 'status': int(code or 200), 'url': target,
+                'elapsed_ms': int((time.monotonic() - started) * 1000)}
+    except ProxyError as exc:
+        return {'ok': False, 'error': str(exc),
                 'elapsed_ms': int((time.monotonic() - started) * 1000)}
     except urllib.error.HTTPError as exc:
         code = exc.code

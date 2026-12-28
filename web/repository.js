@@ -556,7 +556,7 @@ async function runUpstream(items) {
     renderUpstreamProgress();
     upstreamProgress = '';
     repoBusy = false;
-    buttonBusy('repo-upstream-all', false);
+    buttonBusy('repo-upstream-all', false, '全部更新');
     updateRepoControls();
     schedulePoll();
   }
@@ -782,16 +782,15 @@ function openUploadDialog(replaceItem) {
 async function copyRepoUrl() {
   const url = $('repo-endpoint').textContent;
   if (!url) return;
-  try {
-    await navigator.clipboard.writeText(url);
-    toast('已复制仓库源地址。', 'success');
-  } catch {
-    const range = document.createRange();
-    range.selectNodeContents($('repo-endpoint'));
-    const selection = window.getSelection();
-    selection.removeAllRanges();
-    selection.addRange(range);
-    toast('浏览器不允许直接复制，已选中地址，请手动复制。', 'info');
+  const ok = await copyText(url, '已复制仓库源地址。', '浏览器不允许直接复制，已选中地址，请手动复制。');
+  if (!ok && typeof window !== 'undefined' && typeof document.createRange === 'function') {
+    try {
+      const range = document.createRange();
+      range.selectNodeContents($('repo-endpoint'));
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    } catch { /* ignore */ }
   }
 }
 
@@ -908,9 +907,12 @@ function initCategoryCombo(prefix) {
   const list = $(`${prefix}-category-list`);
   const toggle = $(`${prefix}-category-toggle`);
   let active = -1;
+  let blurTimer = null;
 
   const items = () => [...list.children].filter((node) => node.dataset && node.dataset.value !== undefined);
   const close = () => {
+    clearTimeout(blurTimer);
+    blurTimer = null;
     list.hidden = true;
     active = -1;
     input.setAttribute('aria-expanded', 'false');
@@ -925,6 +927,8 @@ function initCategoryCombo(prefix) {
     options[active].scrollIntoView?.({ block: 'nearest' });
   };
   const open = (showAll) => {
+    clearTimeout(blurTimer);
+    blurTimer = null;
     const { options, create } = categoryChoices(showAll ? '' : input.value);
     const nodes = options.map((name) => {
       const node = makeElement('li', 'combo-option', name);
@@ -971,7 +975,8 @@ function initCategoryCombo(prefix) {
     const typed = input.value.trim().toLowerCase();
     const same = typed && categoryChoices('').options.find((name) => name.toLowerCase() === typed);
     if (same && same !== input.value.trim()) input.value = same;
-    setTimeout(close, 120);
+    clearTimeout(blurTimer);
+    blurTimer = setTimeout(() => { blurTimer = null; close(); }, 120);
   });
   input.addEventListener('keydown', (event) => {
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {

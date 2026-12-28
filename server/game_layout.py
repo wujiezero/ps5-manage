@@ -92,13 +92,15 @@ def resolve_game(paths, metadata, hint=''):
     `hint` must agree with the metadata. Missing versions/names remain ''.
     """
     paths = {_relative(path) for path in paths}
+    lower_paths = {path.lower() for path in paths}
     roots = {}
     for path in sorted(paths):
+        lower = path.lower()
         for suffix in _PARAMS:
-            if path == suffix or path.endswith('/' + suffix):
+            if lower == suffix or lower.endswith('/' + suffix):
                 root = path[:-len(suffix)].rstrip('/')
-                eboot = posixpath.join(root, 'eboot.bin')
-                if eboot in paths:
+                eboot = posixpath.join(root, 'eboot.bin').lower()
+                if eboot in lower_paths:
                     roots.setdefault(root, []).append(path)
     if not roots:
         raise NoGameError('没有找到同一游戏根目录下的 eboot.bin 和 sce_sys/param.json 或 param.sfo')
@@ -110,7 +112,7 @@ def resolve_game(paths, metadata, hint=''):
     for path in params:
         try:
             data = normalized_metadata[path]
-            record = _json(data) if path.endswith('.json') else _sfo(data)
+            record = _json(data) if path.lower().endswith('.json') else _sfo(data)
         except (KeyError, ValueError, UnicodeError, struct.error, AttributeError, TypeError, RecursionError):
             raise GameLayoutError(f'游戏元数据缺失或损坏：{path}') from None
         expected_prefixes = _PS5_PREFIXES if record['platform'] == 'ps5' else _PS4_PREFIXES

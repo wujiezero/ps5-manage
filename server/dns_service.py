@@ -245,11 +245,19 @@ class DNSPolicy:
             # Someone is already asking upstream for this name: reuse their answer.
             waiting.wait(self.INFLIGHT_WAIT)
             with self.store.lock:
-                if self._from_cache(answer, client, name, qtype):
-                    return answer
                 cfg = self.store.snapshot()
                 generation = self.generation
-            leader = None
+                if name not in LOCAL_DOMAINS and not domain_allowed(name, cfg['domains']):
+                    answer.set_rcode(dns.rcode.NXDOMAIN)
+                    self.log(client, name, qtype, 'blocked', '查询期间已移出域名白名单')
+                    return answer
+                if self._from_cache(answer, client, name, qtype):
+                    return answer
+                waiting_again = self.inflight.get(name)
+                if waiting_again is None:
+                    leader = self.inflight[name] = threading.Event()
+                else:
+                    leader = None
         try:
             return self._resolve(answer, client, name, qtype, question, cfg, generation)
         finally:
@@ -268,7 +276,7 @@ class DNSPolicy:
         expiry, records = cached
         answer.answer = copy.deepcopy(records)
         for rr in answer.answer:
-            rr.ttl = max(0, math.floor(expiry - now))
+            rr.ttl = max(1, math.floor(expiry - now))
         self.log(client, name, qtype, 'allowed', 'DNS 缓存')
         return True
 
@@ -327,11 +335,15 @@ class DNSPolicy:
         logging.warning('DNS %s failed: %s', name, exc)
         return answer
 
+    def recent_logs(self):
+        with self.store.lock:
+            return list(self.logs)
+
     def _grant(self, cfg, ips, expiry):
         """Caller holds the store lock. Authorize ips until expiry before answering."""
         now = self.clock()
         pending = {ip: until for ip, until in self.leases.items() if until > now}
-        if len(pending) + len(ips) > 2048:
+        if len(pending.keys() | set(ips)) > 2048:
             raise ValueError('动态地址授权数量超过限制')
         changed = {ip: expiry for ip in ips if expiry > pending.get(ip, 0)}
         if not changed:
@@ -380,6 +392,7 @@ class LimitedThreads(socketserver.ThreadingMixIn):
             super().process_request(request, address)
         except Exception:
             self.slots.release()
+            self.shutdown_request(request)
             raise
     def process_request_thread(self, request, address):
         try:

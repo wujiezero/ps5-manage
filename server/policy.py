@@ -97,6 +97,62 @@ def domain_allowed(name, domains) -> bool:
     return any(name.endswith("." + rule[2:]) if rule.startswith("*.") else name == rule for rule in rules)
 
 
+class PolicyMatcher:
+    """Immutable compiled snapshot of active whitelist rules for hot-path lookups."""
+
+    __slots__ = ("exact_domains", "wildcard_domains", "networks")
+
+    def __init__(self, exact_domains, wildcard_domains, networks):
+        self.exact_domains = exact_domains
+        self.wildcard_domains = wildcard_domains
+        self.networks = networks
+
+    @classmethod
+    def from_config(cls, config: dict) -> "PolicyMatcher":
+        exact = set()
+        wildcards = set()
+        for rule in config.get("domains", ()):
+            try:
+                canon = _domain(rule)
+            except (ValueError, TypeError):
+                continue
+            if canon.startswith("*."):
+                wildcards.add(canon[2:])
+            else:
+                exact.add(canon)
+        nets = []
+        for raw in config.get("networks", ()):
+            try:
+                nets.append(ipaddress.IPv4Network(raw, strict=False))
+            except ValueError:
+                continue
+        return cls(frozenset(exact), frozenset(wildcards), tuple(nets))
+
+    def domain_allowed(self, name) -> bool:
+        try:
+            canon = _domain(name, wildcard=False)
+        except (ValueError, TypeError):
+            return False
+        if canon in self.exact_domains:
+            return True
+        if not self.wildcard_domains:
+            return False
+        idx = canon.find(".")
+        while idx != -1:
+            if canon[idx + 1:] in self.wildcard_domains:
+                return True
+            idx = canon.find(".", idx + 1)
+        return False
+
+    def ip_allowed(self, ip_str) -> bool:
+        try:
+            addr = ipaddress.IPv4Address(ip_str)
+        except (ValueError, TypeError):
+            return False
+        return any(addr in net for net in self.networks)
+
+
+
 _MULTI_LABEL_PUBLIC_SUFFIXES = frozenset({
     "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
     "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
@@ -401,10 +457,15 @@ class ConfigStore:
             self._active = validate_config(document["active"])
             self._previous = (None if document["previous"] is None else
                               validate_config(document["previous"]))
+        self._matcher = PolicyMatcher.from_config(self._active)
 
     def snapshot(self) -> dict:
         with self.lock:
             return copy.deepcopy(self._active)
+
+    def matcher(self) -> PolicyMatcher:
+        with self.lock:
+            return self._matcher
 
     @property
     def previous(self):
@@ -460,6 +521,7 @@ class ConfigStore:
                 raise
             self._previous = old_config
             self._active = new_config
+            self._matcher = PolicyMatcher.from_config(self._active)
             return copy.deepcopy(self._active)
 
     def rollback(self, apply_callback):

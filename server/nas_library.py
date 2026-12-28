@@ -15,13 +15,13 @@ from ``sce_sys/icon0.png`` and are cached in the data directory.
 import hashlib
 import json
 import logging
-import os
 import posixpath
 import re
 import threading
 import time
 from pathlib import Path
 
+import storage
 from library import JPEG, MAX_ICON, PNG, LibraryError, image_type, platform
 from nas import NasError, clean_path, folder_size
 from titles import extract_id
@@ -32,6 +32,7 @@ MAX_DIRS = 600
 MAX_GAMES = 800
 MAX_FOLDER_ENTRIES = 20000
 MAX_ICONS = 500
+ICON_EVICT_EVERY = 16
 PART = re.compile(r'^(?P<base>.+)\.part(?P<num>\d{1,3})\.rar$', re.I)
 RAR = re.compile(r'^(?P<base>.+)\.rar$', re.I)
 OLD_RAR = re.compile(r'^.+\.(?:r\d{2}|s\d{2})$', re.I)
@@ -75,6 +76,16 @@ class NasLibrary:
         self.size_lock = threading.Lock()
         self.last = {}          # 'nas_id:root' -> (time, result)
         self.sizes = self._load_sizes()
+        self._icon_sems = {}
+        self._icon_writes = 0
+
+    def _icon_sem(self, nas_id):
+        with self.lock:
+            sem = self._icon_sems.get(nas_id)
+            if sem is None:
+                sem = threading.Semaphore(3)
+                self._icon_sems[nas_id] = sem
+            return sem
 
     # ---- caches ----
     def _load_sizes(self):
@@ -84,14 +95,14 @@ class NasLibrary:
         except (OSError, ValueError):
             return {}
 
-    def _save_sizes(self):
+    def _save_sizes(self, snapshot=None):
+        if snapshot is None:
+            with self.lock:
+                snapshot = dict(self.sizes)
         try:
             self.data_dir.mkdir(parents=True, exist_ok=True)
-            temporary = self.size_path.with_name(self.size_path.name + '.tmp')
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
-                json.dump(self.sizes, stream, ensure_ascii=False)
-            os.replace(temporary, self.size_path)
+            storage.atomic_write_json(self.size_path, snapshot, mode=0o600,
+                                      ensure_ascii=False, fsync=False)
         except OSError as exc:
             logging.warning('nas library: cannot write %s: %s', self.size_path, exc)
 
@@ -301,7 +312,8 @@ class NasLibrary:
             return {'path': game['path'], 'size': int(size or 0),
                     'files': int(game.get('parts') or 1), 'cached': size is not None}
         key = f'{nas_id}:{game["path"]}'
-        cached = self.sizes.get(key)
+        with self.lock:
+            cached = self.sizes.get(key)
         if cached and cached.get('mtime') == game.get('mtime'):
             return {'path': game['path'], 'size': int(cached.get('size') or 0),
                     'files': cached.get('files'), 'cached': True}
@@ -320,7 +332,8 @@ class NasLibrary:
         with self.lock:
             self.sizes[key] = {'mtime': game.get('mtime') or 0, 'size': size,
                                'files': result.get('files')}
-            self._save_sizes()
+            snapshot = dict(self.sizes)
+        self._save_sizes(snapshot)
         return {'path': game['path'], 'size': size, 'files': result.get('files'), 'cached': False}
 
     def _read_cover(self, config, path):
@@ -364,25 +377,31 @@ class NasLibrary:
                 pass
         config = self._config(nas_id)
         cover = posixpath.join(game['path'], 'sce_sys', 'icon0.png')
-        try:
-            data = self._read_cover(config, cover)
-        except NasError:
-            data = None
+        with self._icon_sem(nas_id):
+            for suffix, ctype in (('.png', 'image/png'), ('.jpg', 'image/jpeg')):
+                try:
+                    return (self.icon_dir / f'{key}{suffix}').read_bytes(), f'"{key}"', ctype
+                except OSError:
+                    pass
+            try:
+                data = self._read_cover(config, cover)
+            except NasError:
+                data = None
         if data is None:
             raise LibraryError('这个游戏没有封面')
         suffix, ctype = ('.png', 'image/png') if data.startswith(PNG) else ('.jpg', 'image/jpeg')
         try:
             self.icon_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             cached = self.icon_dir / f'{key}{suffix}'
-            temporary = cached.with_name(cached.name + '.tmp')
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(descriptor, 'wb') as stream:
-                stream.write(data)
-            os.replace(temporary, cached)
-            icons = sorted([*self.icon_dir.glob('*.png'), *self.icon_dir.glob('*.jpg')],
-                           key=lambda item: item.stat().st_mtime)
-            for old in icons[:max(0, len(icons) - MAX_ICONS)]:
-                old.unlink(missing_ok=True)
+            storage.atomic_write_bytes(cached, data, mode=0o600, fsync=False)
+            with self.lock:
+                self._icon_writes += 1
+                should_evict = self._icon_writes % ICON_EVICT_EVERY == 0
+            if should_evict:
+                icons = sorted([*self.icon_dir.glob('*.png'), *self.icon_dir.glob('*.jpg')],
+                               key=lambda item: item.stat().st_mtime)
+                for old in icons[:max(0, len(icons) - MAX_ICONS)]:
+                    old.unlink(missing_ok=True)
         except OSError as exc:
             logging.warning('nas library: cannot cache icon: %s', exc)
         return data, f'"{key}"', ctype

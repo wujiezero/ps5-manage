@@ -63,7 +63,10 @@ function onActionSheetClosed() {
 function bindSheetSwipe(dialog) {
   if (!dialog.querySelector('.sheet-handle')) return;
   let drag = null;
+  let resetTimer = null;
   const reset = () => {
+    clearTimeout(resetTimer);
+    resetTimer = null;
     dialog.style.transform = '';
     dialog.style.transition = '';
   };
@@ -72,6 +75,8 @@ function bindSheetSwipe(dialog) {
     if (event.target.closest('button, a, input, select, textarea, label')) return;
     const top = dialog.getBoundingClientRect().top;
     if (event.clientY - top > 64 || dialog.scrollTop > 0) return;
+    clearTimeout(resetTimer);
+    resetTimer = null;
     drag = { id: event.pointerId, y: event.clientY, t: event.timeStamp, dy: 0 };
   });
   dialog.addEventListener('pointermove', (event) => {
@@ -89,14 +94,15 @@ function bindSheetSwipe(dialog) {
     if (dy > 110 || fast) {
       const cancel = new Event('cancel', { cancelable: true });
       if (dialog.dispatchEvent(cancel)) {
-        dialog.style.transition = '';
+        reset();
         dialog.close();
         return;
       }
     }
+    clearTimeout(resetTimer);
     dialog.style.transition = 'transform 220ms var(--ease-drawer)';
     dialog.style.transform = '';
-    setTimeout(reset, 240);
+    resetTimer = setTimeout(reset, 240);
   };
   dialog.addEventListener('pointerup', end);
   dialog.addEventListener('pointercancel', end);
@@ -119,6 +125,8 @@ function playEnter(node, duration = 520) {
 // dialog.open right after close() still works: open flips once it is done.
 function animateDialogClose(dialog) {
   const close = dialog.close.bind(dialog);
+  dialog._nativeClose = close;
+  dialog._cancelCloseAnim = null;
   dialog.close = (value) => {
     if (!dialog.open || dialog.dataset.closing === 'true') return;
     if (reducedMotion() && !window.matchMedia('(max-width: 767px)').matches) {
@@ -126,16 +134,35 @@ function animateDialogClose(dialog) {
       return;
     }
     dialog.dataset.closing = 'true';
-    const done = () => {
+    let timer = null;
+    const cleanup = () => {
       dialog.removeEventListener('animationend', done);
       clearTimeout(timer);
+      timer = null;
+      dialog._cancelCloseAnim = null;
       delete dialog.dataset.closing;
+    };
+    const done = () => {
+      cleanup();
       close(value);
     };
-    const timer = setTimeout(done, 260);
+    dialog._cancelCloseAnim = cleanup;
+    timer = setTimeout(done, 260);
     dialog.addEventListener('animationend', done);
   };
-  dialog.addEventListener('close', () => { delete dialog.dataset.closing; });
+  dialog.addEventListener('close', () => {
+    if (dialog._cancelCloseAnim) dialog._cancelCloseAnim();
+    else delete dialog.dataset.closing;
+  });
+}
+
+function closeDialogNow(dialog, value) {
+  if (!dialog) return;
+  if (typeof dialog._cancelCloseAnim === 'function') dialog._cancelCloseAnim();
+  if (dialog.dataset) delete dialog.dataset.closing;
+  if (!dialog.open) return;
+  if (typeof dialog._nativeClose === 'function') dialog._nativeClose(value);
+  else dialog.close(value);
 }
 
 const makeElement = (tag, className, text) => {
@@ -337,8 +364,8 @@ const HELP = {
     steps: ['扫不到时手动输入 PS5 的 IP 添加。', '越狱后先在 PS5 上运行 Payload Manager，管理功能才完整。'] },
   hosts: { title: '发现的主机', body: '每张卡片是一台 PS5：在线状态、pldmgr / elfldr 是否可用、是否已接入本服务仓库，以及可安装、运行中、可更新的插件数。',
     steps: ['「接入本服务仓库」把本机插件源加到这台 PS5 的 pldmgr。', '「待机 / 唤醒」需要先「配对遥控游玩」，唤醒通过遥控游玩协议完成。', '「退出 pldmgr」只让 Payload Manager 退出，不会关闭主机。'] },
-  'ps5-detail': { title: '主机详情', body: '选中主机的插件管理，分三个标签：',
-    steps: ['插件库：把本服务仓库里的插件安装到主机，或安装后立即运行；主机上的版本比仓库旧时显示「可更新」，可一键「更新并应用」。', '运行中：查看并停止主机上正在运行的插件进程。', '自动加载：设置 pldmgr 启动后按什么顺序、间隔多久自动加载哪些插件。'] },
+  'ps5-detail': { title: '主机详情', body: '选中主机的插件与账号管理，分四个标签：',
+    steps: ['插件库：把本服务仓库里的插件安装到主机，或安装后立即运行；主机上的版本比仓库旧时显示「可更新」，可一键「更新并应用」。', '运行中：查看并停止主机上正在运行的插件进程。', '自动加载：设置 pldmgr 启动后按什么顺序、间隔多久自动加载哪些插件。', '账号与假登录：查看本机用户槽位、离线激活状态与 np-fake-signin 假登录配置。'] },
   'ps5-upgrade': { title: '更新并应用', body: '把主机上旧版本的插件替换为插件仓库里的版本。',
     steps: ['旧版本正在运行：先停止旧进程，上传新版本，再启动新版本。', '没有运行：只替换文件，下次手动运行或自动加载时生效。', '版本按 pldmgr 的插件槽位与文件名里的版本号比较；读不出版本号时显示「可能有更新」，请自行确认。', '通过本服务安装过的插件会记住当时的文件，比对更准确。'] },
   autoload: { title: '自动加载', body: 'pldmgr 启动后先倒计时，再按列表顺序加载插件；每个插件后面可以设等待时间再加载下一个。设置保存在 PS5 上，下次越狱启动 pldmgr 时生效。',
@@ -388,7 +415,36 @@ const HELP = {
   disable: { title: '停用与回滚', body: '需要停用本服务时，先把 PS5 的网关和 DNS 改回路由器，再按步骤停止服务。停止后网关规则保持默认拒绝，不会意外放开 PS5 的外网访问。' }
 };
 
-const help = { pop: null, anchor: null, showTimer: null, hideTimer: null, pinned: false };
+async function copyText(text, okMessage = '已复制', failMessage = '复制失败，请手动复制') {
+  const value = String(text ?? '');
+  if (!value) return false;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(value);
+      toast(okMessage, 'ok');
+      return true;
+    }
+  } catch { /* fall back to textarea */ }
+  try {
+    const area = document.createElement('textarea');
+    area.value = value;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.append(area);
+    if (typeof area.select === 'function') area.select();
+    const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+    area.remove();
+    if (ok) {
+      toast(okMessage, 'ok');
+      return true;
+    }
+  } catch { /* ignore */ }
+  toast(failMessage, 'error');
+  return false;
+}
+
+const help = { pop: null, anchor: null, showTimer: null, hideTimer: null, pinned: false, raf: 0 };
 
 function initHelpTips() {
   const pop = makeElement('div', 'help-pop');
@@ -448,15 +504,19 @@ function initHelpTips() {
     }
     if (help.anchor && !(event.target instanceof Element && event.target.closest('#help-pop'))) hideHelp();
   }, true);
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && help.anchor) {
-      const anchor = help.anchor;
-      hideHelp();
-      if (anchor.isConnected) anchor.focus({ preventScroll: true });
+  const schedulePlace = () => {
+    if (!help.anchor || help.raf) return;
+    if (typeof requestAnimationFrame === 'function') {
+      help.raf = requestAnimationFrame(() => {
+        help.raf = 0;
+        if (help.anchor) placeHelp();
+      });
+    } else {
+      placeHelp();
     }
-  });
-  window.addEventListener('resize', () => { if (help.anchor) placeHelp(); });
-  window.addEventListener('scroll', () => { if (help.anchor) placeHelp(); }, true);
+  };
+  window.addEventListener('resize', schedulePlace);
+  window.addEventListener('scroll', schedulePlace, true);
 }
 
 function showHelp(tip, pinned) {
@@ -466,6 +526,9 @@ function showHelp(tip, pinned) {
   if (help.anchor && help.anchor !== tip) help.anchor.setAttribute('aria-expanded', 'false');
   help.anchor = tip;
   help.pinned = pinned;
+  // Mount inside an open <dialog> so the browser top-layer doesn't paint over the tooltip.
+  const host = (tip.closest && tip.closest('dialog[open]')) || document.body;
+  if (help.pop.parentNode !== host) host.append(help.pop);
   const nodes = [makeElement('strong', 'help-pop-title', entry.title), makeElement('p', 'help-pop-body', entry.body)];
   if (entry.steps && entry.steps.length) {
     const list = makeElement('ul', 'help-pop-steps');
@@ -500,11 +563,18 @@ function placeHelp() {
 function hideHelp() {
   clearTimeout(help.showTimer);
   clearTimeout(help.hideTimer);
+  if (help.raf && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(help.raf);
+    help.raf = 0;
+  }
   if (help.anchor) {
     help.anchor.setAttribute('aria-expanded', 'false');
     help.anchor.removeAttribute('aria-describedby');
   }
   help.anchor = null;
   help.pinned = false;
-  if (help.pop) help.pop.hidden = true;
+  if (help.pop) {
+    help.pop.hidden = true;
+    if (help.pop.parentNode && help.pop.parentNode !== document.body) document.body.append(help.pop);
+  }
 }

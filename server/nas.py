@@ -439,16 +439,17 @@ class _ChunkStream:
 
     def __init__(self, chunks):
         self.chunks = iter(chunks)
-        self.buffer = b''
+        self.buffer = bytearray()
 
     def read(self, size=-1):
         size = CHUNK if size is None or size < 0 else size
         while len(self.buffer) < size:
             try:
-                self.buffer += next(self.chunks)
+                self.buffer.extend(next(self.chunks))
             except StopIteration:
                 break
-        data, self.buffer = self.buffer[:size], self.buffer[size:]
+        data = bytes(self.buffer[:size])
+        del self.buffer[:size]
         return data
 
 
@@ -474,7 +475,11 @@ def put_file(client, path, chunks, size):
         exists = False
     if exists:
         client.delete(path)
-    client.rename(part, path)
+    try:
+        client.rename(part, path)
+    except Exception:
+        _quiet(client.delete, part)
+        raise
 
 
 def _quiet(action, *args):
@@ -796,9 +801,10 @@ class WebDavClient:
         response = self._request('GET', path)
         return response
 
-    def open_at(self, path, offset):
-        """Stream from offset, or None when the server ignores Range (no 206)."""
-        response = self._request('GET', path, headers={'Range': f'bytes={int(offset)}-'})
+    def open_at(self, path, offset, end=None):
+        """Stream from offset (up to inclusive end), or None when the server ignores Range (no 206)."""
+        byte_range = f'bytes={int(offset)}-{int(end)}' if end is not None else f'bytes={int(offset)}-'
+        response = self._request('GET', path, headers={'Range': byte_range})
         if response.status != 206:
             response.close()
             return None
@@ -917,7 +923,13 @@ class SmbClient:
         path = clean_path(path)
         url = self._url(path)
         try:
-            entries = self.context.opendir(url).getdents()
+            directory = self.context.opendir(url)
+            try:
+                entries = directory.getdents()
+            finally:
+                close_fn = getattr(directory, 'close', None)
+                if callable(close_fn):
+                    close_fn()
         except Exception as exc:  # smbc raises its own errno-style exceptions
             raise self._wrap(exc, '读取目录') from exc
         result = []
@@ -959,12 +971,18 @@ class SmbClient:
         except Exception as exc:
             raise self._wrap(exc, '打开文件') from exc
 
-    def open_at(self, path, offset):
+    def open_at(self, path, offset, end=None):
+        handle = None
         try:
             handle = self.context.open(self._url(path), os.O_RDONLY)
             handle.seek(int(offset))
             return _SmbReader(handle)
         except Exception as exc:
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
             raise self._wrap(exc, '打开文件') from exc
 
     def read_at(self, path, offset, size):
@@ -1100,9 +1118,12 @@ class FtpClient:
                            _ftp_time(facts.get('modify')))
                     for name, facts in listing(conn, full)
                     if facts.get('type') in ('dir', 'file')]
-        except ftplib.Error as exc:
+        except ftplib.error_perm as exc:
             raise NasError(f'FTP 读取目录失败：{str(exc)[:160]}',
                            status=404 if str(exc).startswith('550') else None) from exc
+        except (OSError, EOFError, ftplib.Error) as exc:
+            self.close()
+            raise NasError(f'FTP 读取目录失败：{str(exc)[:160]}') from exc
         return rows[:LIST_LIMIT]
 
     def stat(self, path):
@@ -1135,7 +1156,7 @@ class FtpClient:
                 return b''.join(chunks)
             finally:
                 data.close()
-        except ftplib.Error as exc:
+        except (OSError, EOFError, ftplib.Error) as exc:
             raise NasError(f'FTP 读取文件失败：{str(exc)[:160]}') from exc
         finally:
             reader.close()
@@ -1148,9 +1169,14 @@ class FtpClient:
         conn = self._connect()
         try:
             return action(conn, *args)
-        except ftplib.Error as exc:
+        except ftplib.error_perm as exc:
             raise NasError(f'FTP {what}失败：{str(exc)[:160]}',
                            status=404 if str(exc).startswith('550') else None) from exc
+        except (OSError, EOFError, ftplib.Error, _Canceled) as exc:
+            self.close()
+            if isinstance(exc, _Canceled):
+                raise
+            raise NasError(f'FTP {what}失败：{str(exc)[:160]}') from exc
 
     def mkdir(self, path):
         try:
@@ -1173,13 +1199,13 @@ class FtpClient:
     def rmdir(self, path):
         self._command('删除文件夹', lambda conn, full: conn.rmd(full), self._full(path))
 
-    def open_at(self, path, offset):
+    def open_at(self, path, offset, end=None):
         # A dedicated connection: the listing connection stays usable.
         reader = FtpClient(self.config, self.timeout)
         conn = reader._connect()
         try:
             data = conn.transfercmd('RETR ' + self._full(path), rest=int(offset) or None)
-        except ftplib.Error as exc:
+        except (OSError, EOFError, ftplib.Error) as exc:
             reader.close()
             raise NasError(f'FTP 打开文件失败：{str(exc)[:160]}') from exc
         return _FtpReader(reader, data)
@@ -1189,7 +1215,10 @@ class FtpClient:
             try:
                 self.conn.quit()
             except (OSError, EOFError, ftplib.Error):
-                self.conn.close()
+                try:
+                    self.conn.close()
+                except OSError:
+                    pass
             self.conn = None
 
 
@@ -1204,17 +1233,33 @@ def _ftp_time(value):
 class _FtpReader:
     def __init__(self, client, data):
         self.client, self.data = client, data
+        self._eof = False
 
     def read(self, size=CHUNK):
-        return self.data.recv(size)
+        chunk = self.data.recv(size)
+        if not chunk:
+            self._eof = True
+        return chunk
 
     def close(self):
         try:
             self.data.close()
-            self.client.conn.voidresp()
-        except (OSError, EOFError, ftplib.Error, AttributeError):
+        except OSError:
             pass
-        self.client.close()
+        if self._eof:
+            try:
+                if self.client.conn is not None:
+                    self.client.conn.voidresp()
+            except (OSError, EOFError, ftplib.Error, AttributeError):
+                pass
+            self.client.close()
+        else:
+            if self.client.conn is not None:
+                try:
+                    self.client.conn.close()
+                except OSError:
+                    pass
+                self.client.conn = None
 
 
 def walk(client, root):
@@ -1667,11 +1712,15 @@ class TransferManager(MigrationJobs, UninstallJobs):
             for top, folders, files in plan:
                 base = posixpath.join(job['target'], top)
                 existing = {}
+                is_snapshot = job.get('mode') == 'snapshot'
                 for folder in folders:
                     if cancel.is_set():
                         raise _Canceled()
                     folder_path = posixpath.join(base, folder) if folder else base
                     client.mkdir(folder_path)
+                    if is_snapshot:
+                        existing[folder_path] = {}
+                        continue
                     try:
                         existing[folder_path] = {entry['name']: entry for entry in client.list(folder_path)}
                     except NasError:
@@ -1766,24 +1815,21 @@ class TransferManager(MigrationJobs, UninstallJobs):
                 'unrar': self.work_dir is not None and unrar_engine_available(),
                 'memory': _worker_memory()}
 
-    def inspect_archive(self, nas_id, path):
-        """Volume set, header checks and engine choice for one NAS archive, for the page."""
-        engines = self.engines()
-        config = self.store.get(nas_id)
+    def _inspect_with_client(self, client, config, path, engines, folder_cache=None):
         path = clean_path(path)
         folder, name = posixpath.split(path)
-        client = self.client_factory(config)
+        folder_key = folder or '/'
+        if folder_cache is not None and folder_key in folder_cache:
+            entries = folder_cache[folder_key]
+        else:
+            entries = client.list(folder_key)
+            if folder_cache is not None:
+                folder_cache[folder_key] = entries
         try:
-            try:
-                base, volumes = archive.volume_set(client.list(folder or '/'), name)
-                info = archive.inspect(client, volumes, engines)
-            except archive.ArchiveError as exc:
-                raise ValueError(str(exc)) from None
-        finally:
-            try:
-                client.close()
-            except Exception:
-                pass
+            base, volumes = archive.volume_set(entries, name)
+            info = archive.inspect(client, volumes, engines)
+        except archive.ArchiveError as exc:
+            raise ValueError(str(exc)) from None
         top = info['first_entry'].split('/')[0] if '/' in info['first_entry'] else ''
         return {'base': base, 'format': info['format'], 'parts': len(volumes),
                 'volumes': [{'name': item['name'], 'path': item['path'], 'size': item['size']}
@@ -1793,8 +1839,21 @@ class TransferManager(MigrationJobs, UninstallJobs):
                 'top': top, 'dictionary': info['dictionary'], 'source': config['name'],
                 # Known only when every header could be read up front (Range / seek / REST).
                 'files': info['files'], 'unpacked': info['unpacked'], 'checked': info['complete'],
-                'solid': info['solid'], 'engine': info['engine'], 'folder': folder or '/',
+                'solid': info['solid'], 'engine': info['engine'], 'folder': folder_key,
                 'memory': archive.unrar_memory(info['dictionary']) if info['engine'] == 'unrar' else 0}
+
+    def inspect_archive(self, nas_id, path):
+        """Volume set, header checks and engine choice for one NAS archive, for the page."""
+        engines = self.engines()
+        config = self.store.get(nas_id)
+        client = self.client_factory(config)
+        try:
+            return self._inspect_with_client(client, config, path, engines)
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
 
     def start_extracts(self, nas_id, items, dest, mode='install', auto_register=False, host=None):
         """Validate and queue one or more archive extractions in exact order."""
@@ -1825,28 +1884,38 @@ class TransferManager(MigrationJobs, UninstallJobs):
             raise ValueError('合并时请选中已有的游戏文件夹，而不是存储卷根目录')
         names = {entry['name'] for entry in listed.get('entries', [])}
         inspected, seen_archives, planned_titles = [], set(), set()
-        for raw_path, title, cheats in planned_items:
-            info = self.inspect_archive(nas_id, raw_path)
-            key = (info['folder'], info['base'])
-            if key in seen_archives:
-                raise ValueError(f'不能重复选择同一个压缩包：{info["base"]}')
-            seen_archives.add(key)
-            if mode == 'install' and info['title'] and info['title'] in names:
-                raise ValueError(f'{dest} 下已经有 {info["title"]}。如果这是补丁或 DLC，'
-                                 f'请选择“合并到已有游戏文件夹”，目标选 {info["title"]} 文件夹')
-            if mode == 'install' and info['title']:
-                if info['title'] in planned_titles:
-                    raise ValueError(f'所选压缩包都对应 {info["title"]}，新建文件夹会冲突；'
-                                     f'如果其中有补丁或 DLC，请单独选“合并到已有游戏文件夹”')
-                planned_titles.add(info['title'])
-            inspected.append((info, title, cheats))
+        config = self.store.get(nas_id)
+        engines = self.engines()
+        folder_cache = {}
+        client = self.client_factory(config)
+        try:
+            for raw_path, title, cheats in planned_items:
+                info = self._inspect_with_client(client, config, raw_path, engines, folder_cache)
+                key = (info['folder'], info['base'])
+                if key in seen_archives:
+                    raise ValueError(f'不能重复选择同一个压缩包：{info["base"]}')
+                seen_archives.add(key)
+                if mode == 'install' and info['title'] and info['title'] in names:
+                    raise ValueError(f'{dest} 下已经有 {info["title"]}。如果这是补丁或 DLC，'
+                                     f'请选择“合并到已有游戏文件夹”，目标选 {info["title"]} 文件夹')
+                if mode == 'install' and info['title']:
+                    if info['title'] in planned_titles:
+                        raise ValueError(f'所选压缩包都对应 {info["title"]}，新建文件夹会冲突；'
+                                         f'如果其中有补丁或 DLC，请单独选“合并到已有游戏文件夹”')
+                    planned_titles.add(info['title'])
+                inspected.append((info, title, cheats))
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
         free = self._free_space(dest)
         need = sum(info['unpacked'] or info['bytes'] for info, _, _ in inspected)
         if free is not None and free < need:
             what = '解压后' if any(info['unpacked'] for info, _, _ in inspected) else '压缩包'
             raise ValueError(f'目标存储剩余 {free / 2 ** 30:.1f} GB，放不下{what} '
                              f'{need / 2 ** 30:.1f} GB 的内容')
-        protocol = self.store.get(nas_id)['protocol']
+        protocol = config['protocol']
         resolved_host = host or self.host or getattr(self.files, 'host', '')
         staging_parent = dest if mode == 'install' else posixpath.dirname(dest.rstrip('/'))
         now = time.time()
@@ -1972,26 +2041,31 @@ class TransferManager(MigrationJobs, UninstallJobs):
                 ident = self.queue.popleft()
                 job = self.jobs.get(ident)
                 adopted = self.adopted.pop(ident, None)
-            if job is None or (job['state'] != 'queued' and adopted is None):
-                continue
+                if job is None or (job['state'] != 'queued' and adopted is None):
+                    continue
+                cancel = self.cancels.get(ident)
+                if cancel is None:
+                    cancel = self.cancels[ident] = threading.Event()
+                if adopted is None:
+                    job['state'] = 'starting'
             try:
                 if adopted is not None:
-                    self._follow_unrar(job, self.cancels[ident], adopted,
+                    self._follow_unrar(job, cancel, adopted,
                                        self.work_dir / f'{ident}.json', self.work_dir / f'{ident}.status.json')
                 elif job['kind'] == 'extract' and job.get('engine') == 'unrar':
-                    self._execute_unrar(job, self.cancels[ident])
+                    self._execute_unrar(job, cancel)
                 elif job['kind'] == 'extract':
-                    self._execute_extract(job, self.cancels[ident])
+                    self._execute_extract(job, cancel)
                 elif job['kind'] == 'package':
-                    self._execute_package(job, self.cancels[ident])
+                    self._execute_package(job, cancel)
                 elif job['kind'] == 'backup':
-                    self._execute_backup(job, self.cancels[ident])
+                    self._execute_backup(job, cancel)
                 elif job['kind'] == 'migrate':
-                    self._execute_migrate(job, self.cancels[ident])
+                    self._execute_migrate(job, cancel)
                 elif job['kind'] == 'uninstall':
-                    self._execute_uninstall(job, self.cancels[ident])
+                    self._execute_uninstall(job, cancel)
                 else:
-                    self._execute(job, self.cancels[ident])
+                    self._execute(job, cancel)
             except _Canceled:
                 self._set(job, state='canceled')
             except (NasError, FileServiceError, ValueError, OSError, archive.ArchiveError) as exc:
@@ -2069,6 +2143,8 @@ class TransferManager(MigrationJobs, UninstallJobs):
                     continue
                 self._copy_file(job, client, source, directory, name, size, cancel, samples)
                 existing[directory].add(name)
+            if job.get('files_failed'):
+                raise NasError(f'有 {job["files_failed"]} 个文件没有传输成功')
             if job.get('auto_register') and self.game_services and job.get('title'):
                 result = {'path': posixpath.join(job['dest'], job['paths'][0].rstrip('/').rsplit('/', 1)[-1]),
                           'title': job['title'], 'name': job['title']}
@@ -2201,12 +2277,15 @@ class TransferManager(MigrationJobs, UninstallJobs):
         spec_path = self.work_dir / f'{ident}.json'
         status_path = self.work_dir / f'{ident}.status.json'
         files = self.files
+        detected_host = getattr(files, '_detected_host', None) if getattr(files, '_backend_host', None) == files.host else None
+        detected_port = getattr(files, '_detected_port', None) if getattr(files, '_backend_host', None) == files.host else None
         spec = {'id': ident, 'nas_id': job['nas_id'], 'nas_store': str(self.store.path),
                 'nas_key': str(self.store.box.key_path) if self.store.box.key_path else None,
                 'folder': job['folder'], 'volumes': job['volumes'], 'base': job['base'],
                 'dest': job['dest'], 'mode': job['mode'], 'status': str(status_path),
                 'mount': f'/run/ps5-extract/{ident}',
-                'ps5': {'subnet': str(files.subnet), 'host': files.host, 'port': files.port,
+                'ps5': {'subnet': str(files.subnet), 'host': detected_host or files.host,
+                        'port': detected_port or files.port,
                         'ftp_port': files.ftp_port, 'space_port': files.space_port}}
         descriptor = os.open(spec_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
@@ -2265,14 +2344,17 @@ class TransferManager(MigrationJobs, UninstallJobs):
                   'packages': status.get('packages') or [], 'sidecars': status.get('sidecars') or []}
         self._finish_registration(job, result)
         if job.get('cheats'):
-            client = self.client_factory(self.store.get(job['nas_id']))
             try:
-                self._import_cheats(job, client, result['title'])
-            finally:
+                client = self.client_factory(self.store.get(job['nas_id']))
                 try:
-                    client.close()
-                except Exception:
-                    pass
+                    self._import_cheats(job, client, result['title'])
+                finally:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+            except Exception as exc:
+                self._set(job, cheat_error=f'金手指导入失败：{exc}'[:240])
         self._set(job, state=self._final_state(job), percent=100, current='', current_done=0, current_size=0,
                   result_path=result['path'], title=result['title'], note=result['note'],
                   game=result['game'], packages=result['packages'], sidecars=result['sidecars'],

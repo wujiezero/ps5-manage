@@ -111,16 +111,48 @@ class UsbnetClient:
             max_mbps = int(info.get('max_mbps') or 0)
         except (TypeError, ValueError):
             max_mbps = 0
-        return {'base': base, 'mode': str(info.get('mode') or ''), 'usb_ip': _valid_ipv4(info.get('usb_ip')),
+        parsed = urllib.parse.urlsplit(base)
+        host = _valid_ipv4(parsed.hostname) or ip
+        port = parsed.port or (self.ports[0] if self.ports else 80)
+        return {'base': base, 'host': host, 'port': int(port),
+                'mode': str(info.get('mode') or ''), 'usb_ip': _valid_ipv4(info.get('usb_ip')),
                 'native_ip': _valid_ipv4(info.get('native_ip')), 'version': str(info.get('version') or ''),
                 'adapter': str(info.get('adapter') or ''), 'link_mbps': link_mbps, 'max_mbps': max_mbps,
                 'api': api, 'features': list(features) if isinstance(features, list) else []}
 
+    def _probe_batch(self, targets, match_fn):
+        """Probe (host, port, is_candidate) concurrently, honoring target priority order."""
+        if not targets:
+            return None
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(targets)))
+        futures = {pool.submit(self._probe, tip, tport): (idx, tip, tport, is_cand)
+                   for idx, (tip, tport, is_cand) in enumerate(targets)}
+        matches = {}
+        done = set()
+        try:
+            for future in concurrent.futures.as_completed(futures):
+                idx, tip, tport, is_cand = futures[future]
+                done.add(idx)
+                info = future.result()
+                if info is not None and match_fn(info, is_cand):
+                    matches[idx] = (tip, tport, info)
+                if matches:
+                    best = min(matches)
+                    if all(i in done for i in range(best)):
+                        tip, tport, info = matches[best]
+                        return self._check(tip, info, f'http://{tip}:{tport}')
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return None
+
     def _locate(self, ip):
-        # Every target is probed concurrently: an offline remembered console
-        # must not cost a sequential timeout per address. Each probe is
-        # bounded to 2 s, so the whole locate finishes in about that time.
-        targets = [(ip, port, False) for port in self.ports]
+        # Fast path: probe the direct IP first so healthy hosts never wait on offline peers.
+        direct = [(ip, port, False) for port in self.ports]
+        found = self._probe_batch(direct, lambda info, is_cand: True)
+        if found is not None:
+            return found
+        # Fallback: fan out to remembered peer candidates for USB-adapter IP discovery.
+        targets = []
         seen = set()
         for candidate in list(self.candidates() or ())[:16]:
             candidate = _valid_ipv4(candidate)
@@ -129,38 +161,49 @@ class UsbnetClient:
             seen.add(candidate)
             for port in self.ports:
                 targets.append((candidate, port, True))
-        results = {}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, max(1, len(targets)))) as pool:
-            futures = {pool.submit(self._probe, tip, tport): (tip, tport) for tip, tport, _ in targets}
-            for future in concurrent.futures.as_completed(futures):
-                results[futures[future]] = future.result()
-        for tip, tport, is_candidate in targets:
-            info = results.get((tip, tport))
-            if info is None:
-                continue
-            if not is_candidate:
-                return self._check(ip, info, f'http://{tip}:{tport}')
-            if ip in (_valid_ipv4(info.get('native_ip')), _valid_ipv4(info.get('usb_ip'))):
-                return self._check(ip, info, f'http://{tip}:{tport}')
-        return None
+        return self._probe_batch(
+            targets,
+            lambda info, is_cand: ip in (_valid_ipv4(info.get('native_ip')), _valid_ipv4(info.get('usb_ip'))),
+        )
 
     def locate(self, ip):
         ip = _valid_ipv4(ip)
         if not ip:
             raise UsbnetError('主机地址无效', code='bad_request')
         now = self.clock()
+        inflight = getattr(self, '_inflight', None)
+        if inflight is None:
+            inflight = self._inflight = {}
+        waiter = None
+        leader = None
         with self.lock:
             entry = self.cache.get(ip)
             if entry and entry[0] > now:
                 if entry[1] is not None:
                     return dict(entry[1])
                 raise UsbnetError(unreachable_message(ip), code='unreachable')
+            waiter = inflight.get(ip)
+            if waiter is None:
+                leader = inflight[ip] = threading.Event()
+        if waiter is not None:
+            waiter.wait(timeout=5.0)
+            with self.lock:
+                entry = self.cache.get(ip)
+                if entry and entry[0] > self.clock() and entry[1] is not None:
+                    return dict(entry[1])
+            raise UsbnetError(unreachable_message(ip), code='unreachable')
         try:
             found = self._locate(ip)
         except UsbnetError:
             with self.lock:
                 self.cache.pop(ip, None)
             raise
+        finally:
+            with self.lock:
+                if inflight.get(ip) is leader:
+                    del inflight[ip]
+            leader.set()
+        now = self.clock()
         with self.lock:
             if found is not None:
                 expires = now + self.ttl
@@ -173,6 +216,19 @@ class UsbnetClient:
         if found is None:
             raise UsbnetError(unreachable_message(ip), code='unreachable')
         return dict(found)
+
+    def native_host(self, ip, locate=False):
+        """Return the console's native IP when known, else the given IP."""
+        clean = _valid_ipv4(ip)
+        if not clean:
+            return ip
+        try:
+            ep = self.locate(clean) if locate else self.cached(clean)
+        except UsbnetError:
+            ep = None
+        if isinstance(ep, dict) and ep.get('native_ip'):
+            return ep['native_ip']
+        return clean
 
     def cached(self, ip):
         """The cached location without any network traffic, else None."""

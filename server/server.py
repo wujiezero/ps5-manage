@@ -40,6 +40,7 @@ from plugin_updates import PluginUpdates, PluginUpdateError
 from host_updates import HostUpdates, HostUpdateError
 from version import VERSION, WEB_FILE_PATTERN, version_info
 from updates import UpdateManager, UpdateError, ACTIVE as UPDATE_ACTIVE
+from storage import atomic_write_json
 
 
 class AuthManager:
@@ -54,6 +55,7 @@ class AuthManager:
         self.sessions = OrderedDict()
         self.attempts = OrderedDict()
         self.lock = threading.RLock()
+        self._pw_attempts = []
         self.session_path = Path(session_path) if session_path else None
         self._load()
 
@@ -62,6 +64,10 @@ class AuthManager:
     def _token_key(token):
         return hashlib.sha256(token.encode()).hexdigest()
 
+    @staticmethod
+    def _is_number(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+
     def _load(self):
         if not self.session_path:
             return
@@ -69,37 +75,43 @@ class AuthManager:
             saved = json.loads(self.session_path.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             return
+        items = saved.get('sessions', []) if isinstance(saved, dict) else []
+        if not isinstance(items, list):
+            return
         now = time.time()
-        for item in saved.get('sessions', []):
+        for item in items:
             if not isinstance(item, dict):
                 continue
             key, csrf = item.get('key'), item.get('csrf')
-            expires, created = item.get('expires'), item.get('created') or now
+            expires, created = item.get('expires'), item.get('created')
             if not (isinstance(key, str) and isinstance(csrf, str)):
                 continue
-            if not isinstance(expires, (int, float)) or expires <= now:
+            if not self._is_number(expires) or expires <= now:
                 continue
-            self.sessions[key] = {'csrf': csrf, 'expires': expires, 'saved': expires,
-                                  'created': float(created), 'hashed': True}
+            try:
+                created_val = float(created) if self._is_number(created) else now
+            except (TypeError, ValueError):
+                continue
+            if now - created_val > self.MAX_SECONDS:
+                continue
+            self.sessions[key] = {'csrf': csrf, 'expires': float(expires), 'saved': float(expires),
+                                  'created': created_val, 'hashed': True}
 
     def _save(self):
         if not self.session_path:
             return
-        for value in self.sessions.values():
-            value['saved'] = value['expires']
+        now = time.time()
         payload = {'sessions': [
             {'key': key, 'csrf': value['csrf'], 'expires': value['expires'],
-             'created': value.get('created', time.time())}
+             'created': value.get('created', now)}
             for key, value in self.sessions.items()]}
         try:
-            self.session_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.session_path.with_suffix('.tmp')
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-                json.dump(payload, handle)
-            os.replace(tmp, self.session_path)
-        except OSError:
-            pass
+            atomic_write_json(self.session_path, payload, mode=0o600)
+        except OSError as exc:
+            logging.warning('Failed to persist sessions: %s', exc)
+            return
+        for value in self.sessions.values():
+            value['saved'] = value['expires']
 
     @staticmethod
     def make_credentials(password):
@@ -110,12 +122,17 @@ class AuthManager:
         digest = hashlib.pbkdf2_hmac('sha256', password.encode(), bytes.fromhex(salt), iterations).hex()
         return {'salt': salt, 'iterations': iterations, 'password_hash': digest}
 
-    def verify(self, password):
+    @staticmethod
+    def _verify_credentials(creds, password):
         if not isinstance(password, str) or len(password) > 256:
             return False
-        c = self.credentials
-        digest = hashlib.pbkdf2_hmac('sha256', password.encode(), bytes.fromhex(c['salt']), c['iterations']).hex()
-        return hmac.compare_digest(digest, c['password_hash'])
+        digest = hashlib.pbkdf2_hmac('sha256', password.encode(), bytes.fromhex(creds['salt']), creds['iterations']).hex()
+        return hmac.compare_digest(digest, creds['password_hash'])
+
+    def verify(self, password):
+        with self.lock:
+            creds = dict(self.credentials)
+        return self._verify_credentials(creds, password)
 
     def login(self, client, password):
         with self.lock:
@@ -123,7 +140,13 @@ class AuthManager:
             attempts = [x for x in self.attempts.get(client, []) if x > now - 60]
             if len(attempts) >= 6:
                 raise PermissionError('尝试过于频繁，请稍后再试')
-            if not self.verify(password):
+            creds = dict(self.credentials)
+        # Run expensive PBKDF2 outside self.lock so active authenticated API calls stay responsive.
+        ok = self._verify_credentials(creds, password)
+        with self.lock:
+            now = time.monotonic()
+            attempts = [x for x in self.attempts.get(client, []) if x > now - 60]
+            if not ok:
                 attempts.append(now)
                 self.attempts[client] = attempts
                 if len(self.attempts) > 1024:
@@ -131,10 +154,10 @@ class AuthManager:
                 raise PermissionError('密码不正确')
             self.attempts.pop(client, None)
             wall = time.time()
-            monotonic = time.monotonic()
             self.sessions = OrderedDict(
                 (k, v) for k, v in self.sessions.items()
-                if v['expires'] > (wall if v.get('hashed') else monotonic))
+                if v['expires'] > (wall if v.get('hashed') else now)
+                and (not v.get('hashed') or wall - float(v.get('created', wall)) <= self.MAX_SECONDS))
             if len(self.sessions) >= 64:
                 self.sessions.popitem(last=False)
             token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -182,19 +205,20 @@ def _read_conntrack():
 
 def _allowed_destination(engine):
     """A destination counts as allowed when it is inside the active whitelist."""
-    import ipaddress
-
     def check(dst):
-        try:
-            address = ipaddress.IPv4Address(dst)
-        except ValueError:
-            return False
-        config = engine.store.snapshot()
-        if any(address in ipaddress.IPv4Network(net, strict=False) for net in config['networks']):
-            return True
-        if dst in engine.live_leases():
-            return True
-        return False
+        matcher = getattr(engine.store, 'matcher', None)
+        if matcher is not None:
+            if matcher().ip_allowed(dst):
+                return True
+        else:
+            try:
+                address = ipaddress.IPv4Address(dst)
+            except ValueError:
+                return False
+            config = engine.store.snapshot()
+            if any(address in ipaddress.IPv4Network(net, strict=False) for net in config['networks']):
+                return True
+        return dst in engine.live_leases()
 
     return check
 
@@ -279,10 +303,7 @@ class RepoManager:
         return re.sub(r'[^a-z0-9._-]+', '-', stem).strip('-') or 'payload'
 
     def _write_json(self, path, document):
-        temporary = path.with_name('.' + path.name + '.tmp')
-        temporary.write_text(json.dumps(document, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-        os.chmod(temporary, 0o644)
-        os.replace(temporary, path)
+        atomic_write_json(path, document, mode=0o644, indent=2, trailing_newline=True)
 
     def _write_catalog(self, document):
         self._write_json(self.catalog_path, document)
@@ -376,7 +397,11 @@ class RepoManager:
             document['payloads'] = [p for p in document['payloads']
                                     if p.get('filename') != self._SEED_FILE]
             document['payloads'].append(entry)
-            self._write_catalog(document)
+            try:
+                self._write_catalog(document)
+            except BaseException:
+                (self.payloads / filename).unlink(missing_ok=True)
+                raise
             return entry
 
     def _unique_id(self, document, key):
@@ -521,6 +546,8 @@ class RepoManager:
             self._write_history(history)
             self._prune_versions(history)
 
+    _FIELD_LIMITS = {'name': 120, 'version': 32, 'category': 64, 'author': 64, 'description': 400, 'source': 400}
+
     def update(self, filename, **fields):
         self._check_name(filename)
         with self.lock:
@@ -529,8 +556,9 @@ class RepoManager:
                 if item.get('filename') == filename:
                     for key in self._FIELDS:
                         if key in fields and fields[key] is not None:
-                            item[key] = str(fields[key])[:400]
-                    if not item.get('name'):
+                            limit = self._FIELD_LIMITS.get(key, 400)
+                            item[key] = str(fields[key]).strip()[:limit]
+                    if not str(item.get('name') or '').strip():
                         raise ValueError('插件名称不能为空')
                     self._write_catalog(document)
                     return item
@@ -552,30 +580,38 @@ class RepoManager:
                 self._prune_versions(history)
 
 
+_PASSWORD_CHANGE_LOCK = threading.Lock()
+
+
 def change_password(auth, credentials_path, current, new):
     """Verify the old password, store the new hash, and drop every session."""
-    if not auth.verify(current if isinstance(current, str) else ''):
-        raise PermissionError('当前密码不正确')
-    if not isinstance(new, str) or len(new) < 10:
-        raise ValueError('新密码至少 10 个字符')
-    if len(new) > 256:
-        raise ValueError('新密码过长')
-    credentials = AuthManager.make_credentials(new)
-    path = Path(credentials_path)
-    temporary = path.with_name('.' + path.name + '.tmp')
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, 'w') as stream:
-        json.dump(credentials, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
-    with auth.lock:
-        auth.credentials = credentials
-        auth.sessions.clear()
-        # Persist the empty table too, otherwise a restart would revive the
-        # sessions that the password change was meant to revoke.
-        auth._save()
-    return credentials
+    with _PASSWORD_CHANGE_LOCK:
+        with auth.lock:
+            now = time.monotonic()
+            recent = [x for x in getattr(auth, '_pw_attempts', []) if x > now - 60]
+            if len(recent) >= 6:
+                raise PermissionError('尝试过于频繁，请稍后再试')
+            creds = dict(auth.credentials)
+        if not AuthManager._verify_credentials(creds, current if isinstance(current, str) else ''):
+            with auth.lock:
+                recent = [x for x in getattr(auth, '_pw_attempts', []) if x > time.monotonic() - 60]
+                recent.append(time.monotonic())
+                auth._pw_attempts = recent
+            raise PermissionError('当前密码不正确')
+        if not isinstance(new, str) or len(new) < 10:
+            raise ValueError('新密码至少 10 个字符')
+        if len(new) > 256:
+            raise ValueError('新密码过长')
+        credentials = AuthManager.make_credentials(new)
+        atomic_write_json(credentials_path, credentials, mode=0o600)
+        with auth.lock:
+            auth._pw_attempts = []
+            auth.credentials = credentials
+            auth.sessions.clear()
+            # Persist the empty table too, otherwise a restart would revive the
+            # sessions that the password change was meant to revoke.
+            auth._save()
+        return credentials
 
 
 class _ConsoleMixin:
@@ -601,6 +637,9 @@ class Application(_ConsoleMixin):
         self.engine = engine
         self.activity = activity
         self.started = time.monotonic()
+        self._units_lock = threading.Lock()
+        self._counters_lock = threading.Lock()
+        self._counters_cache = None
 
     def allow_with_summary(self, targets):
         """Add selected flows to the whitelist, normalizing & merging rules, and apply immediately."""
@@ -633,29 +672,35 @@ class Application(_ConsoleMixin):
     }
     UNIT_TTL = 30
 
+    COUNTERS_TTL = 1.5
+
     def units(self):
         """Resolve which systemd unit names exist here; cached, systemctl is slow."""
-        cached = getattr(self, '_units', None)
-        if cached and time.monotonic() - cached[0] < self.UNIT_TTL:
-            return cached[1]
-        found = {}
-        for role, names in self.UNIT_CANDIDATES.items():
-            found[role] = {'name': names[0].removesuffix('.service'), 'state': 'unknown'}
+        with self._units_lock:
+            cached = getattr(self, '_units', None)
+            if cached and time.monotonic() - cached[0] < self.UNIT_TTL:
+                return cached[1]
+            all_names = [name for names in self.UNIT_CANDIDATES.values() for name in names]
             try:
-                check = subprocess.run(['systemctl', 'is-active', *names],
+                check = subprocess.run(['systemctl', 'is-active', *all_names],
                                        capture_output=True, text=True, timeout=3)
-                states = check.stdout.split()
+                all_states = check.stdout.split()
             except (OSError, subprocess.SubprocessError):
-                states = []
-            # Prefer the unit that is running, then any that is known to systemd.
-            ranked = sorted(zip(names, states),
-                            key=lambda pair: (pair[1] != 'active',
-                                              pair[1] in ('inactive', 'unknown')))
-            if ranked:
-                name, state = ranked[0]
-                found[role] = {'name': name.removesuffix('.service'), 'state': state}
-        self._units = (time.monotonic(), found)
-        return found
+                all_states = []
+            found = {}
+            offset = 0
+            for role, names in self.UNIT_CANDIDATES.items():
+                found[role] = {'name': names[0].removesuffix('.service'), 'state': 'unknown'}
+                states = all_states[offset:offset + len(names)]
+                offset += len(names)
+                ranked = sorted(zip(names, states),
+                                key=lambda pair: (pair[1] != 'active',
+                                                  pair[1] in ('inactive', 'unknown')))
+                if ranked:
+                    name, state = ranked[0]
+                    found[role] = {'name': name.removesuffix('.service'), 'state': state}
+            self._units = (time.monotonic(), found)
+            return found
 
     def service_info(self):
         settings = getattr(self, 'settings', None)
@@ -676,10 +721,20 @@ class Application(_ConsoleMixin):
             'subnet': get('subnet', ''),
         }
 
+    def _cached_counters(self):
+        now = time.monotonic()
+        with self._counters_lock:
+            cached = self._counters_cache
+            if cached and now - cached[0] < self.COUNTERS_TTL:
+                return cached[1]
+            counters = self.engine.firewall.counters()
+            self._counters_cache = (now, counters)
+            return counters
+
     def state(self):
         # Never hold the policy lock across subprocess calls: DNS answers wait on it.
         try:
-            counters = self.engine.firewall.counters()
+            counters = self._cached_counters()
             gateway = 'error' if self.engine.gateway_error else 'active'
         except Exception as exc:
             counters = {'error': str(exc)[:200]}
@@ -693,6 +748,7 @@ class Application(_ConsoleMixin):
         with self.engine.store.lock:
             config = self.engine.store.snapshot()
             has_previous = self.engine.store.previous is not None
+            logs = list(self.engine.logs)
         return {
             'config': config,
             # Builtin names answered by this host; the UI explains them instead of
@@ -710,7 +766,7 @@ class Application(_ConsoleMixin):
                        'has_previous': has_previous,
                        'dynamic_addresses': len(self.engine.live_leases())},
             'service': service,
-            'logs': list(self.engine.logs), 'firewall': counters}
+            'logs': logs, 'firewall': counters}
 
 
 class _RequestBody:
@@ -743,12 +799,30 @@ class _RequestBody:
 
 
 def accepts_gzip(header):
+    gzip_q = None
+    star_q = None
     for part in (header or '').split(','):
-        token, _, params = part.strip().partition(';')
-        if token.strip().lower() in ('gzip', '*'):
-            quality = params.strip().lower()
-            return not (quality.startswith('q=') and quality[2:].strip() in ('0', '0.0', '0.00', '0.000'))
-    return False
+        segments = [seg.strip() for seg in part.strip().split(';') if seg.strip()]
+        if not segments:
+            continue
+        token = segments[0].lower()
+        if token not in ('gzip', '*'):
+            continue
+        q = 1.0
+        for param in segments[1:]:
+            key, eq, value = param.partition('=')
+            if eq and key.strip().lower() == 'q':
+                try:
+                    q = float(value.strip())
+                except ValueError:
+                    q = 0.0
+                break
+        if token == 'gzip':
+            gzip_q = q
+        else:
+            star_q = q
+    chosen = gzip_q if gzip_q is not None else star_q
+    return bool(chosen is not None and chosen > 0)
 
 
 class AdminHandler(BaseHTTPRequestHandler):
@@ -909,32 +983,43 @@ class AdminHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.guard():
             return
+        if self.headers.get('Transfer-Encoding'):
+            self.close_connection = True
+            self.send_body(400, {'error': '不支持此请求编码'})
+            return
         path = self.path.split('?', 1)[0]
         route = _lookup(POST_ROUTES, POST_PREFIXES, self.path)
-        updater = getattr(self.server.app, 'updates', None)
-        tracked = route is not None and route.tracked and not path.endswith('/cancel')
-        if tracked and updater and (updater.status().get('job') or {}).get('state') in UPDATE_ACTIVE:
+        if route is None:
             if self.require_session(write=True):
-                self.send_body(409, {'error': '服务正在升级，请完成后再开始新操作'})
-            return
-        args = ()
-        if route is None or route.body == 'json':
-            body = self.json_body()
-            if body is None:
-                return
-            if route is None:
                 self.send_body(404, {'error': '未知操作'})
-                return
-            args = (body,)
+            return
         if route.auth and not self.require_session(write=route.auth == 'write'):
             return
-        tracked = tracked and updater is not None and hasattr(updater, 'begin_operation')
-        if tracked:
-            try:
-                updater.begin_operation()
-            except UpdateError as exc:
-                self.send_body(409, {'error': str(exc)})
+        updater = getattr(self.server.app, 'updates', None)
+        tracked = route.tracked and not path.endswith('/cancel')
+        started_op = False
+        if tracked and updater is not None:
+            # Verify auth before inspecting/incrementing the updater on auth=None tracked routes.
+            if route.auth is None and not self.require_session(write=True):
                 return
+            if hasattr(updater, 'begin_operation'):
+                try:
+                    updater.begin_operation()
+                except UpdateError as exc:
+                    self.send_body(409, {'error': str(exc)})
+                    return
+                started_op = True
+            elif (updater.status().get('job') or {}).get('state') in UPDATE_ACTIVE:
+                self.send_body(409, {'error': '服务正在升级，请完成后再开始新操作'})
+                return
+        args = ()
+        if route.body == 'json':
+            body = self.json_body()
+            if body is None:
+                if started_op:
+                    updater.end_operation()
+                return
+            args = (body,)
         try:
             getattr(self, route.handler)(*args)
         except PermissionError as exc:
@@ -946,10 +1031,14 @@ class AdminHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self.send_body(400, {'error': str(exc)})
         except Exception as exc:
-            logging.exception('Policy apply failed')
-            self.send_body(500, {'error': '应用失败：' + diagnostic_error(exc) + '。已尝试恢复上一份策略，请查看概览状态。'})
+            if path in ('/api/config', '/api/rollback'):
+                logging.exception('Policy apply failed')
+                self.send_body(500, {'error': '应用失败：' + diagnostic_error(exc) + '。已尝试恢复上一份策略，请查看概览状态。'})
+            else:
+                logging.exception('POST %s failed', path)
+                self.send_body(500, {'error': '操作失败：' + diagnostic_error(exc)})
         finally:
-            if tracked:
+            if started_op:
                 updater.end_operation()
 
     def json_body(self):
@@ -1473,26 +1562,36 @@ class AdminHandler(BaseHTTPRequestHandler):
         if service is None:
             return
         path, name = service.create(payloads=payloads, include_key=include_key, passphrase=passphrase)
+        size = path.stat().st_size
         try:
             self.send_file(path, name, 'application/octet-stream' if include_key else 'application/gzip')
             logging.info('backup downloaded: %s (%d bytes, payloads=%s, key=%s)', name,
-                         path.stat().st_size, payloads, include_key)
+                         size, payloads, include_key)
         finally:
             service.discard(path)
 
     def send_file(self, path, filename, ctype):
         """Send a local file as an attachment with a known length."""
         size = Path(path).stat().st_size
-        self.send_response(200)
-        self.send_header('Content-Type', ctype)
-        self.send_header('Content-Length', str(size))
-        self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
-        self.send_header('Cache-Control', 'no-store')
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Referrer-Policy', 'no-referrer')
-        self.end_headers()
-        with open(path, 'rb') as stream:
-            shutil.copyfileobj(stream, self.wfile, 1 << 20)
+        headers_sent = False
+        try:
+            with open(path, 'rb') as stream:
+                self.send_response(200)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Content-Length', str(size))
+                self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.send_header('Referrer-Policy', 'no-referrer')
+                self.end_headers()
+                headers_sent = True
+                shutil.copyfileobj(stream, self.wfile, 1 << 20)
+        except OSError as exc:
+            if headers_sent:
+                self.close_connection = True
+                logging.debug('download stream interrupted for %s: %s', filename, exc)
+                return
+            raise
 
     def post_backup_restore(self):
         """POST /api/backup/restore: raw backup body, X-Backup-Passphrase (URL-encoded)."""
@@ -1540,13 +1639,14 @@ _STATIC_LOCK = threading.Lock()
 
 def static_cache(path):
     """Content, gzip copy and ETags of a front-end file, recomputed when mtime or size change."""
-    info = path.stat()
-    key = (info.st_mtime_ns, info.st_size)
-    with _STATIC_LOCK:
-        cached = _STATIC_CACHE.get(path)
-        if cached and cached['key'] == key:
-            return cached
-    data = path.read_bytes()
+    with open(path, 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        key = (info.st_mtime_ns, info.st_size)
+        with _STATIC_LOCK:
+            cached = _STATIC_CACHE.get(path)
+            if cached and cached['key'] == key:
+                return cached
+        data = handle.read()
     digest = hashlib.sha256(data).hexdigest()[:16]
     entry = {'key': key, 'data': data, 'gzip': gzip.compress(data, compresslevel=9, mtime=0),
              'etag': f'"{digest}"', 'etag_gzip': f'"{digest}-gz"'}
@@ -1600,13 +1700,13 @@ GET_ROUTES = {
     '/api/backup': Route('get_backup'),
     '/api/selfcheck': Route('get_selfcheck', exact=True),
     '/api/notify': Route('get_notify', exact=True),
+    '/api/activity': Route('get_activity'),
     '/api/activity/history': Route('get_activity_history'),
     '/api/activity/stats': Route('get_activity_stats'),
     '/api/activity/export': Route('get_activity_export'),
 }
 # Checked in order after GET_ROUTES; a prefix also matches longer paths.
 GET_PREFIXES = (
-    ('/api/activity', Route('get_activity')),
     (CONSOLE_PREFIXES, Route('get_console', auth=None)),
 )
 
@@ -1823,7 +1923,8 @@ def main():
     engine = create_engine(store, host_ip, lan, interface=interface)
     initialize_engine(engine)
     engine.on_apply = set_forwarding
-    auth = AuthManager(json.loads((data / 'credentials.json').read_text()),
+    creds_path = Path(settings.credentials_path) if getattr(settings, 'credentials_path', None) else data / 'credentials.json'
+    auth = AuthManager(json.loads(creds_path.read_text(encoding='utf-8')),
                        data / 'sessions.json')
     admin = AdminServer((host_ip, admin_port), AdminHandler)
     labels = LabelsStore(data / 'labels.json')
@@ -1834,13 +1935,14 @@ def main():
         dns_lookup=engine.lookup_ip,
         is_allowed=_allowed_destination(engine),
         lan=lan, host_ip=host_ip,
-        dns_events=lambda: list(engine.logs),
-        domain_allowed=engine.domain_allowed_now)
+        dns_events=engine.recent_logs,
+        domain_allowed=lambda name: engine.store.matcher().domain_allowed(name))
     history = History(data / 'activity.db', retention_days=settings.activity_retention_days)
     observer.history = history
     logging.info('Activity history: %d events restored to the live list', observer.warm(history))
     stop_event = threading.Event()
-    threading.Thread(target=make_poller(observer), args=(stop_event,), daemon=True).start()
+    poller_thread = threading.Thread(target=make_poller(observer), args=(stop_event,), daemon=True)
+    poller_thread.start()
     admin.app, admin.auth = Application(engine, observer), auth
     admin.app.history = history
     admin.app.settings = settings
@@ -1873,15 +1975,15 @@ def main():
     program_dir = Path(__file__).resolve().parent
     host_unit = admin.app.units()['host']['name'] + '.service'
     admin.app.host_updates = HostUpdates(data, unit=host_unit, program_dir=program_dir)
-    admin.credentials_path = data / 'credentials.json'
+    admin.credentials_path = creds_path
     admin.static_dir = settings.static_dir
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(cert, key)
     admin.tls_context = ctx
     dns_servers = start_dns(engine, '0.0.0.0', dns_port)
-    admin.app.console.notifier.watch(update_status=admin.app.updates.status,
-                                     gateway_error=lambda: engine.gateway_error)
+    notify_watch_stop = admin.app.console.notifier.watch(update_status=admin.app.updates.status,
+                                                         gateway_error=lambda: engine.gateway_error)
     # Automatic save backups run on a timer in the service, independent of the page.
     admin.app.console.saves_auto.start()
     stop = threading.Event()
@@ -1891,9 +1993,12 @@ def main():
     logging.info('DNS and gateway active; admin https://%s:%d', host_ip, admin_port)
     stop.wait()
     stop_event.set()
+    if notify_watch_stop is not None:
+        notify_watch_stop.set()
     for server in [admin] + dns_servers:
         server.shutdown()
         server.server_close()
+    poller_thread.join(timeout=3.0)
     for cleanup in (admin.app.console.pkg_host.stop,
                     admin.app.console.notifier.stop,
                     admin.app.console.saves_auto.stop,

@@ -156,7 +156,7 @@ def check_dns(ctx):
     wrong = []
     for name in LOCAL_DOMAINS:
         try:
-            answers = ctx.probes.dns_query(host, port, name, timeout=2)
+            answers = ctx.probes.dns_query(host, port, name, timeout=0.9)
         except Exception as exc:
             wrong.append(f'{name}（无应答：{exc.__class__.__name__}）')
             continue

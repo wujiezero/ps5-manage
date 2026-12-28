@@ -30,6 +30,10 @@ const savesState = {
   nasBackups: { loaded: false, loading: false, nas_id: '', nas_name: '', path: '', backups: [] },
   jobs: [],
   hadActiveJob: false,
+  jobsInFlight: false,
+  seq: 0,
+  nasSeq: 0,
+  jobsSeq: 0,
   pollTimer: null,
   filesTarget: null,
   restoreTarget: null,
@@ -46,9 +50,13 @@ function stopSavesPolling() {
 
 function resetSavesPanel() {
   stopSavesPolling();
+  savesState.seq += 1;
+  savesState.nasSeq += 1;
+  savesState.jobsSeq += 1;
   savesState.loaded = false;
   savesState.loading = false;
   savesState.busy = false;
+  savesState.jobsInFlight = false;
   savesState.saves = [];
   savesState.users = [];
   savesState.selected.clear();
@@ -167,11 +175,16 @@ function savesVisibleList() {
 function updateSavesSelectionUi() {
   const visible = savesVisibleList();
   const count = savesState.selected.size;
+  const visibleSelected = visible.filter((item) => savesState.selected.has(item.path)).length;
   const selAll = $('saves-select-all');
   if (selAll) {
-    const visibleSelected = visible.filter((item) => savesState.selected.has(item.path)).length;
     selAll.checked = visible.length > 0 && visibleSelected === visible.length;
     selAll.indeterminate = visibleSelected > 0 && visibleSelected < visible.length;
+  }
+  const selAllMobile = $('saves-select-all-mobile');
+  if (selAllMobile) {
+    selAllMobile.disabled = !visible.length;
+    selAllMobile.textContent = visible.length > 0 && visibleSelected === visible.length ? '取消全选' : '全选';
   }
   if ($('saves-selected-count')) {
     $('saves-selected-count').textContent = count ? `已选 ${count} 个存档` : '';
@@ -312,7 +325,7 @@ function renderSavesConsole() {
     const dlBtn = makeElement('button', 'button button-secondary button-small', '下载');
     dlBtn.type = 'button';
     dlBtn.addEventListener('click', () => {
-      window.location.href = `/api/saves/download?host=${encodeURIComponent(savesState.host)}&path=${encodeURIComponent(item.path)}`;
+      downloadZip(`/api/saves/download?host=${encodeURIComponent(savesState.host)}&path=${encodeURIComponent(item.path)}`, `save-${item.title_id || 'backup'}.zip`, dlBtn);
     });
 
     const copyBtn = makeElement('button', 'button button-secondary button-small', '复制用户');
@@ -334,7 +347,8 @@ function renderSavesConsole() {
 }
 
 async function loadSaves({ host = '', quiet = false } = {}) {
-  if (savesState.loading) return;
+  const reqEpoch = epoch;
+  const seq = ++savesState.seq;
   savesState.loading = true;
   if (!quiet) buttonBusy('saves-refresh', true, '刷新中…');
   if ($('saves-error')) $('saves-error').hidden = true;
@@ -342,6 +356,7 @@ async function loadSaves({ host = '', quiet = false } = {}) {
   try {
     const qs = targetHost ? `?host=${encodeURIComponent(targetHost)}` : '';
     const data = await api(`/api/saves${qs}`, undefined, 35000);
+    if (reqEpoch !== epoch || seq !== savesState.seq) return;
     savesState.loaded = true;
     savesState.configured = Boolean(data.configured);
     savesState.host = data.host || '';
@@ -368,6 +383,7 @@ async function loadSaves({ host = '', quiet = false } = {}) {
     renderSavesNasControls();
     renderSavesConsole();
   } catch (error) {
+    if (reqEpoch !== epoch || seq !== savesState.seq) return;
     if (error.status === 401) { showLogin(error.message); return; }
     if ($('saves-error')) {
       $('saves-error').textContent = error.message || '读取主机存档失败。';
@@ -375,8 +391,10 @@ async function loadSaves({ host = '', quiet = false } = {}) {
     }
     renderSavesHeader();
   } finally {
-    savesState.loading = false;
-    buttonBusy('saves-refresh', false, '刷新');
+    if (reqEpoch === epoch && seq === savesState.seq) {
+      savesState.loading = false;
+      buttonBusy('saves-refresh', false, '刷新');
+    }
   }
 }
 
@@ -438,9 +456,12 @@ async function loadSavesNasBackups() {
     renderSavesNasBackups();
     return;
   }
+  const reqEpoch = epoch;
+  const seq = ++savesState.nasSeq;
   buttonBusy('saves-nas-refresh', true, '读取中…');
   try {
     const data = await api(`/api/saves/nas-backups?nas_id=${encodeURIComponent(nasId)}&path=${encodeURIComponent(path)}`, undefined, 35000);
+    if (reqEpoch !== epoch || seq !== savesState.nasSeq) return;
     savesState.nasBackups = {
       loaded: true,
       loading: false,
@@ -451,14 +472,20 @@ async function loadSavesNasBackups() {
     };
     renderSavesNasBackups();
   } catch (error) {
+    if (reqEpoch !== epoch || seq !== savesState.nasSeq) return;
     if (error.status === 401) { showLogin(error.message); return; }
     toast(error.message || '读取 NAS 存档备份失败。', 'error');
   } finally {
-    buttonBusy('saves-nas-refresh', false, '刷新 NAS 备份');
+    if (reqEpoch === epoch && seq === savesState.nasSeq) {
+      buttonBusy('saves-nas-refresh', false, '刷新 NAS 备份');
+    }
   }
 }
 
 async function saveSavesNasConfig() {
+  if (savesState.busy) return;
+  savesState.busy = true;
+  buttonBusy('saves-nas-save-cfg', true, '保存中…');
   const nasId = $('saves-nas-select') ? $('saves-nas-select').value : '';
   const destPath = ($('saves-nas-path') ? $('saves-nas-path').value : '').trim() || '/ps5-saves-backup';
   const layout = $('saves-nas-layout') ? $('saves-nas-layout').value : 'by_game';
@@ -481,10 +508,14 @@ async function saveSavesNasConfig() {
   } catch (error) {
     if (error.status === 401) { showLogin(error.message); return; }
     toast(error.message || '保存配置失败。', 'error');
+  } finally {
+    savesState.busy = false;
+    buttonBusy('saves-nas-save-cfg', false, '保存设置');
   }
 }
 
 async function startSavesBackup(paths) {
+  if (savesState.busy) return;
   const nasId = $('saves-nas-select') ? $('saves-nas-select').value : '';
   const destPath = ($('saves-nas-path') ? $('saves-nas-path').value : '').trim() || '/ps5-saves-backup';
   const layout = $('saves-nas-layout') ? $('saves-nas-layout').value : 'by_game';
@@ -501,6 +532,7 @@ async function startSavesBackup(paths) {
     toast('请先勾选至少一个存档。', 'warning');
     return;
   }
+  savesState.busy = true;
   try {
     await api('/api/saves/backup', {
       host: savesState.host,
@@ -515,6 +547,8 @@ async function startSavesBackup(paths) {
   } catch (error) {
     if (error.status === 401) { showLogin(error.message); return; }
     toast(error.message || '发起存档备份失败。', 'error');
+  } finally {
+    savesState.busy = false;
   }
 }
 
@@ -573,9 +607,14 @@ function renderSavesJobs() {
 }
 
 async function refreshSavesJobs() {
+  if (savesState.jobsInFlight) return;
   stopSavesPolling();
+  savesState.jobsInFlight = true;
+  const reqEpoch = epoch;
+  const seq = ++savesState.jobsSeq;
   try {
     const data = await api('/api/saves/jobs', undefined, 15000);
+    if (reqEpoch !== epoch || seq !== savesState.jobsSeq) return;
     savesState.jobs = Array.isArray(data.jobs) ? data.jobs : [];
     if (data.auto_status) {
       savesState.autoStatus = data.auto_status;
@@ -589,11 +628,17 @@ async function refreshSavesJobs() {
       if (savesState.tab === 'nas') loadSavesNasBackups();
     }
     savesState.hadActiveJob = hasActive;
-    if ((hasActive || savesState.autoStatus?.enabled) && currentSection === 'saves' && authenticated) {
+    if ((hasActive || savesState.autoStatus?.enabled) && currentSection === 'saves' && authenticated && !(typeof document !== 'undefined' && document.hidden)) {
       savesState.pollTimer = setTimeout(refreshSavesJobs, hasActive ? SAVES_POLL_MS : SAVES_AUTO_POLL_MS);
     }
   } catch (error) {
+    if (reqEpoch !== epoch || seq !== savesState.jobsSeq) return;
     if (error.status === 401) { showLogin(error.message); return; }
+    if ((savesState.hadActiveJob || savesState.autoStatus?.enabled) && currentSection === 'saves' && authenticated && !(typeof document !== 'undefined' && document.hidden)) {
+      savesState.pollTimer = setTimeout(refreshSavesJobs, savesState.hadActiveJob ? SAVES_POLL_MS * 2 : SAVES_AUTO_POLL_MS);
+    }
+  } finally {
+    if (seq === savesState.jobsSeq) savesState.jobsInFlight = false;
   }
 }
 
@@ -757,8 +802,18 @@ async function confirmSaveDelete() {
 
 function bindSavesEvents() {
   if (!$('view-saves')) return;
-  for (const btn of $$('[data-saves-tab]')) {
+  const savesTabs = $$('[data-saves-tab]');
+  for (const btn of savesTabs) {
     btn.addEventListener('click', () => setSavesTab(btn.dataset.savesTab));
+    btn.addEventListener('keydown', (event) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const idx = savesTabs.indexOf(btn);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? savesTabs.length - 1
+        : (idx + (event.key === 'ArrowRight' ? 1 : -1) + savesTabs.length) % savesTabs.length;
+      setSavesTab(savesTabs[next].dataset.savesTab);
+      savesTabs[next].focus();
+    });
   }
   $('saves-refresh').addEventListener('click', () => { loadSaves(); refreshSavesJobs(); });
   $('saves-host-select').addEventListener('change', () => {
@@ -778,6 +833,11 @@ function bindSavesEvents() {
       }
     });
   });
+  if ($('saves-nas-path')) {
+    $('saves-nas-path').addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') { event.preventDefault(); loadSavesNasBackups(); }
+    });
+  }
   $('saves-nas-save-cfg').addEventListener('click', saveSavesNasConfig);
   $('saves-nas-select').addEventListener('change', () => { if (savesState.tab === 'nas') loadSavesNasBackups(); });
   $('saves-nas-refresh').addEventListener('click', loadSavesNasBackups);
@@ -795,12 +855,23 @@ function bindSavesEvents() {
     }
     renderSavesConsole();
   });
+  if ($('saves-select-all-mobile')) {
+    $('saves-select-all-mobile').addEventListener('click', () => {
+      const visible = savesVisibleList();
+      const allSelected = visible.length > 0 && visible.every((item) => savesState.selected.has(item.path));
+      for (const item of visible) {
+        if (allSelected) savesState.selected.delete(item.path);
+        else savesState.selected.add(item.path);
+      }
+      renderSavesConsole();
+    });
+  }
   $('saves-nas-search').addEventListener('input', renderSavesNasBackups);
 
   $('saves-files-close').addEventListener('click', () => $('saves-files-dialog').close());
   $('saves-files-download').addEventListener('click', () => {
     if (!savesState.filesTarget) return;
-    window.location.href = `/api/saves/download?host=${encodeURIComponent(savesState.host)}&path=${encodeURIComponent(savesState.filesTarget.path)}`;
+    downloadZip(`/api/saves/download?host=${encodeURIComponent(savesState.host)}&path=${encodeURIComponent(savesState.filesTarget.path)}`, `save-${savesState.filesTarget.title_id || 'backup'}.zip`, $('saves-files-download'));
   });
   $('saves-restore-form').addEventListener('submit', submitSaveRestore);
   $('saves-restore-cancel').addEventListener('click', () => $('saves-restore-dialog').close());

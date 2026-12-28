@@ -96,13 +96,18 @@ class UninstallJobs:
                 raise
             failure = exc
         deadline = time.monotonic() + self.DELETE_WAIT
+        consecutive_errors = 0
         while time.monotonic() < deadline:
             if cancel.wait(5):
                 raise Canceled()
             try:
                 if self._ps5_entry(path) is None:
                     return
+                consecutive_errors = 0
             except FileServiceError:
+                consecutive_errors += 1
+                if consecutive_errors >= 12:
+                    raise UninstallError(f'删除 {path} 时连续无法连接主机：{str(failure)[:160]}')
                 continue
         raise UninstallError(f'删除 {path} 没有完成：{str(failure)[:160]}')
 
@@ -158,6 +163,7 @@ class UninstallJobs:
             engine_error = 'PS5 上没有运行 tom-ps5-usbnet'
         entries = [item for item in (installed or {}).get('titles', []) if item['title'] == title]
         unregister = False
+        others = []
         if job['origin'] == 'pkg':
             if installed is None:
                 raise UninstallError(f'卸载 PKG 安装的游戏需要 PS5 上运行 tom-ps5-usbnet：{engine_error}')
@@ -191,23 +197,35 @@ class UninstallJobs:
                 self._uninstall_note(job, 'warnings', '主机报告这个游戏仍出现在「设置 → 存储」里，'
                                                       '可在 PS5 上再删除一次' + (f'（{result["rc"]}）' if result['rc'] else ''))
             self._uninstall_note(job, 'steps', 'icon')
+        if cancel.is_set():
+            raise Canceled()
         if path and present is not None:
             self._set(job, phase='files', current=path)
             self._delete_folder(path, cancel)
             self._uninstall_note(job, 'steps', 'files')
+        if cancel.is_set():
+            raise Canceled()
         if job['delete_cheats'] and title:
-            self._set(job, phase='cheats')
-            self._delete_cheats(job)
-            self._uninstall_note(job, 'steps', 'cheats')
-        if job['delete_saves'] and title:
-            self._set(job, phase='saves')
-            if services is None or installed is None:
-                self._uninstall_note(job, 'warnings', f'存档没有删除：需要 PS5 上运行 tom-ps5-usbnet（{engine_error}）')
+            if others:
+                self._uninstall_note(job, 'warnings', f'{title} 仍有另一份游戏在主机上，金手指已保留')
             else:
-                try:
-                    self._delete_saves(job, services)
-                    self._uninstall_note(job, 'steps', 'saves')
-                except Exception as exc:
-                    self._uninstall_note(job, 'warnings', f'存档没有删除：{str(exc)[:160]}')
+                self._set(job, phase='cheats')
+                self._delete_cheats(job)
+                self._uninstall_note(job, 'steps', 'cheats')
+        if cancel.is_set():
+            raise Canceled()
+        if job['delete_saves'] and title:
+            if others:
+                self._uninstall_note(job, 'warnings', f'{title} 仍有另一份游戏在主机上，存档已保留')
+            else:
+                self._set(job, phase='saves')
+                if services is None or installed is None:
+                    self._uninstall_note(job, 'warnings', f'存档没有删除：需要 PS5 上运行 tom-ps5-usbnet（{engine_error}）')
+                else:
+                    try:
+                        self._delete_saves(job, services)
+                        self._uninstall_note(job, 'steps', 'saves')
+                    except Exception as exc:
+                        self._uninstall_note(job, 'warnings', f'存档没有删除：{str(exc)[:160]}')
         self._set(job, state='done_with_warnings' if job['warnings'] else 'done', phase='done',
                   current='', percent=100)

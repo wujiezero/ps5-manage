@@ -13,7 +13,6 @@ The offline catalog wins; the console only fills names it does not have
 """
 import json
 import logging
-import os
 import posixpath
 import re
 import struct
@@ -165,11 +164,11 @@ class TitleCatalog:
     def _save_cache(self):
         if not self.cache_path:
             return
-        temporary = self.cache_path.with_name(self.cache_path.name + '.tmp')
         try:
+            import storage
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary.write_text(json.dumps({'titles': self.local}, ensure_ascii=False), encoding='utf-8')
-            os.replace(temporary, self.cache_path)
+            storage.atomic_write_json(self.cache_path, {'titles': self.local},
+                                      mode=0o644, ensure_ascii=False, fsync=False)
         except OSError as exc:
             logging.warning('could not write title cache %s: %s', self.cache_path, exc)
 
@@ -195,7 +194,7 @@ class TitleCatalog:
         deadline = self.clock() + READ_BUDGET
         changed = False
         with self.read_lock:
-            for folder in folders:
+            for index, folder in enumerate(folders):
                 title_id = extract_id(posixpath.basename(folder.rstrip('/')))
                 if not title_id or title_id in self.local:
                     continue
@@ -210,13 +209,16 @@ class TitleCatalog:
                 except Exception as exc:
                     logging.info('title lookup for %s stopped: %s', folder, exc)
                     pending.extend(extract_id(posixpath.basename(f.rstrip('/'))) or ''
-                                   for f in folders[folders.index(folder):])
+                                   for f in folders[index:])
                     break
                 if en or zh:
                     self.local[title_id] = {'en': en, 'zh': zh, 'path': folder}
                     changed = True
                 else:
                     self.misses[folder] = self.clock()
+                    if len(self.misses) > CACHE_LIMIT:
+                        for key in list(self.misses)[:len(self.misses) - CACHE_LIMIT]:
+                            del self.misses[key]
             if changed:
                 if len(self.local) > CACHE_LIMIT:
                     for key in list(self.local)[:len(self.local) - CACHE_LIMIT]:
@@ -227,13 +229,36 @@ class TitleCatalog:
     # -- lookup --
     def entry(self, title_id):
         builtin = self.builtin().get(title_id) or []
-        local = self.local.get(title_id) or {}
+        with self.read_lock:
+            local = dict(self.local.get(title_id) or {})
         en = (builtin[0] if builtin else '') or local.get('en', '')
         zh = (builtin[1] if len(builtin) > 1 else '') or local.get('zh', '')
         if not (en or zh):
             return None
         sources = (['builtin'] if builtin else []) + (['console'] if local else [])
         return {'name': zh or en, 'en': en, 'zh': zh, 'source': '+'.join(sources)}
+
+    def search_ids(self, query, limit=200):
+        """Return title IDs whose cached English or Chinese name matches query."""
+        needle = (query or '').strip().lower()
+        if not needle:
+            return set()
+        matches = set()
+        for title_id, names in self.builtin().items():
+            if any(isinstance(part, str) and needle in part.lower() for part in (names or ())):
+                matches.add(title_id)
+                if len(matches) >= limit:
+                    return matches
+        with self.read_lock:
+            local_items = list(self.local.items())
+        for title_id, info in local_items:
+            if not isinstance(info, dict):
+                continue
+            if needle in str(info.get('en') or '').lower() or needle in str(info.get('zh') or '').lower():
+                matches.add(title_id)
+                if len(matches) >= limit:
+                    break
+        return matches
 
     def lookup(self, ids=(), folders=()):
         wanted = []

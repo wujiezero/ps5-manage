@@ -322,12 +322,12 @@ class SaveAutoBackup:
 
     def _loop(self):
         while not self.stopped.is_set():
+            self.wake_event.clear()
             try:
                 self.tick()
             except Exception:
                 logging.exception('saves auto backup tick failed')
             self.wake_event.wait(self.poll_interval)
-            self.wake_event.clear()
 
     # ---- public helpers ----
     def config_changed(self, now=None):
@@ -379,7 +379,7 @@ class SaveAutoBackup:
             })
             if had_state:
                 self._save_locked()
-        self.last_probe = None
+            self.last_probe = None
         self.host = self._host()
 
     def _host(self):
@@ -602,10 +602,12 @@ class SaveAutoBackup:
         with self.lock:
             self.host = host
         if not host:
-            self.last_probe = None
+            with self.lock:
+                self.last_probe = None
             return
         probe = self._probe(host)
-        self.last_probe = probe
+        with self.lock:
+            self.last_probe = probe
         if not probe.get('ok'):
             return
         on = probe.get('state') == 'on'

@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import posixpath
+import shutil
 import signal
 import subprocess
 import sys
@@ -24,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import archive  # noqa: E402
 import netproxy  # noqa: E402
+import storage  # noqa: E402
 from files import FileProxy, FileServiceError  # noqa: E402
 from nas import NasError, NasStore  # noqa: E402
 
@@ -78,8 +80,9 @@ def rclone_remote(config, folder):
 class RcloneMount:
     """Read-only FUSE mount of one NAS folder for the life of the job."""
 
-    def __init__(self, config, folder, mountpoint):
+    def __init__(self, config, folder, mountpoint, cancel=None):
         self.config, self.folder, self.mountpoint = config, folder, mountpoint
+        self.cancel = cancel
         self.process = None
 
     def __enter__(self):
@@ -92,11 +95,14 @@ class RcloneMount:
              '--buffer-size', '64M', '--no-modtime', '--dir-cache-time', '24h', '--attr-timeout', '1h',
              '--log-level', 'NOTICE', *flags],
             env={**clean_env, **env}, stdin=subprocess.DEVNULL)
-        deadline = time.time() + 30
+        deadline = time.monotonic() + 30
         while not os.path.ismount(self.mountpoint):
+            if self.cancel is not None and self.cancel.is_set():
+                self._stop()
+                raise Canceled()
             if self.process.poll() is not None:
                 raise NasError('无法挂载 NAS 目录（rclone 已退出），请检查连接设置，详情见 journalctl')
-            if time.time() > deadline:
+            if time.monotonic() > deadline:
                 self._stop()
                 raise NasError('挂载 NAS 目录超时')
             time.sleep(0.2)
@@ -106,7 +112,11 @@ class RcloneMount:
         self._stop()
 
     def _stop(self):
-        subprocess.run(['fusermount3', '-uz', self.mountpoint], capture_output=True)
+        fusermount = shutil.which('fusermount3') or shutil.which('fusermount') or 'fusermount3'
+        try:
+            subprocess.run([fusermount, '-uz', self.mountpoint], capture_output=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
         if self.process is not None and self.process.poll() is None:
             self.process.terminate()
             try:
@@ -172,11 +182,7 @@ def run(spec, status, cancel, files, mount, lock=None):
 
 
 def _write_json(path, document):
-    temporary = path + '.tmp'
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
-        json.dump(document, stream, ensure_ascii=False)
-    os.replace(temporary, path)
+    storage.atomic_write_json(path, document, mode=0o600, ensure_ascii=False, fsync=False)
 
 
 def main(spec_path):
@@ -194,10 +200,13 @@ def main(spec_path):
     stop_writer = threading.Event()
 
     def writer():
+        last = None
         while not stop_writer.wait(0.5):
             with lock:
                 snap = dict(status)
-            _write_json(spec['status'], snap)
+            if snap != last:
+                _write_json(spec['status'], snap)
+                last = snap
 
     writer_thread = threading.Thread(target=writer, daemon=True)
     writer_thread.start()
@@ -208,7 +217,8 @@ def main(spec_path):
         files = FileProxy(ps5['subnet'], port=ps5['port'], ftp_port=ps5['ftp_port'],
                           space_port=ps5['space_port'])
         files.configure(ps5['host'])
-        result = run(spec, status, cancel, files, RcloneMount(config, spec['folder'], spec['mount']), lock=lock)
+        result = run(spec, status, cancel, files,
+                     RcloneMount(config, spec['folder'], spec['mount'], cancel=cancel), lock=lock)
         with lock:
             status.update(state='done', result_path=result['path'], title=result['title'],
                           note=result['note'], game=result.get('game'), packages=result.get('packages', []),

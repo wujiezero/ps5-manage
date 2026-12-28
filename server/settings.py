@@ -128,7 +128,7 @@ class Settings:
         path = Path(path)
         raw = {}
         if path.exists():
-            raw = tomllib.loads(path.read_text())
+            raw = tomllib.loads(path.read_text(encoding='utf-8'))
         return cls.from_mapping(raw, path=path)
 
     @classmethod
@@ -136,13 +136,13 @@ class Settings:
         def pick(section, key, env, default):
             names = (env,) if isinstance(env, str) else tuple(env)
             for name in names:
-                value = os.environ.get(name)
-                if value not in (None, ''):
-                    return value
                 if name.startswith('PS5JB_'):
                     alt = os.environ.get('PS5_MANAGE_' + name[6:])
                     if alt not in (None, ''):
                         return alt
+                value = os.environ.get(name)
+                if value not in (None, ''):
+                    return value
             return (raw.get(section) or {}).get(key, default)
 
         def flag(section, key, env, default):

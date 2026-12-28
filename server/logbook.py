@@ -54,14 +54,20 @@ class MemoryLog(logging.Handler):
     def query(self, level='INFO', text='', after=0, limit=500):
         threshold = LEVELS.get(str(level or 'INFO').upper(), logging.INFO)
         needle = str(text or '').strip().lower()
+        limit = max(1, min(int(limit), CAPACITY))
         with self.guard:
             records = list(self.records)
         total = len(records)
-        matches = [entry for entry in records
-                   if entry['seq'] > after and LEVELS.get(entry['level'], 0) >= threshold
-                   and (not needle or needle in entry['message'].lower() or needle in entry['source'].lower())]
-        limit = max(1, min(int(limit), CAPACITY))
-        return {'entries': matches[-limit:], 'matched': len(matches), 'total': total,
+        matches = []
+        for entry in reversed(records):
+            if entry['seq'] <= after:
+                break
+            if (LEVELS.get(entry['level'], 0) >= threshold
+                    and (not needle or needle in entry['message'].lower() or needle in entry['source'].lower())):
+                matches.append(entry)
+        matched = len(matches)
+        entries = list(reversed(matches[:limit]))
+        return {'entries': entries, 'matched': matched, 'total': total,
                 'latest': records[-1]['seq'] if records else 0, 'capacity': self.records.maxlen}
 
 

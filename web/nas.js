@@ -40,6 +40,11 @@ function setFilesMode(mode) {
 }
 
 function resetNasPanel() {
+  if (typeof nasExtractAbort !== 'undefined' && nasExtractAbort) {
+    try { nasExtractAbort.abort(); } catch { /* ignore */ }
+    nasExtractAbort = null;
+  }
+  if (typeof nasJobActions !== 'undefined') nasJobActions.clear();
   Object.assign(nas, { loaded: false, connections: [], activeId: '', path: '/', entries: [], loading: false, error: '', editing: null, busy: false, opBusy: false, menuTarget: null, menuTrigger: null, writeRefreshTries: 0 });
   Object.assign(nasInstall, { busy: false, nasId: '', nasName: '', host: '', items: [], ignored: 0, clearSelection: false });
   nas.selected.clear();
@@ -65,28 +70,39 @@ function scheduleNasWriteRefresh() {
   }, 2000);
 }
 
+let nasRefreshPromise = null;
+
 async function refreshNas() {
   if (!authenticated) return;
-  try {
-    const data = await api('/api/nas');
-    nas.connections = Array.isArray(data.connections) ? data.connections.filter((item) => item && item.id) : [];
-    nas.protocols = data.protocols && typeof data.protocols === 'object' ? data.protocols : nas.protocols;
-    nas.encryption = data.encryption !== false;
-    nas.archive = data.archive !== false;
-    nas.backupRoots = Array.isArray(data.backup_roots) ? data.backup_roots.filter((item) => typeof item === 'string') : [];
-    nas.loaded = true;
-    if (nas.activeId && !nasActive()) setFilesMode('ps5');
-    scheduleNasWriteRefresh();
-  } catch (error) {
-    if (error.status === 401) showLogin(error.message);
-    nas.loaded = true;
-  }
-  renderNasRail();
-  if (files.mode === 'nas' && nasActive()) {
-    renderNasStatus();
-    updateNasControls();
-  }
-  maybeAutoOpenNas();
+  if (nasRefreshPromise) return nasRefreshPromise;
+  const reqEpoch = epoch;
+  nasRefreshPromise = (async () => {
+    try {
+      const data = await api('/api/nas');
+      if (reqEpoch !== epoch) return;
+      nas.connections = Array.isArray(data.connections) ? data.connections.filter((item) => item && item.id) : [];
+      nas.protocols = data.protocols && typeof data.protocols === 'object' ? data.protocols : nas.protocols;
+      nas.encryption = data.encryption !== false;
+      nas.archive = data.archive !== false;
+      nas.backupRoots = Array.isArray(data.backup_roots) ? data.backup_roots.filter((item) => typeof item === 'string') : [];
+      nas.loaded = true;
+      if (nas.activeId && !nasActive()) setFilesMode('ps5');
+      scheduleNasWriteRefresh();
+    } catch (error) {
+      if (reqEpoch !== epoch) return;
+      if (error.status === 401) showLogin(error.message);
+    } finally {
+      nasRefreshPromise = null;
+    }
+    if (reqEpoch !== epoch) return;
+    renderNasRail();
+    if (files.mode === 'nas' && nasActive()) {
+      renderNasStatus();
+      updateNasControls();
+    }
+    maybeAutoOpenNas();
+  })();
+  return nasRefreshPromise;
 }
 
 function renderNasRail() {
@@ -145,13 +161,20 @@ function maybeAutoOpenNas() {
 
 function openNasInFiles(nasId, path) {
   const target = str(nasId);
+  if (!target) {
+    toast('未找到对应的 NAS 连接。', 'warning');
+    return;
+  }
+  const reqEpoch = epoch;
   let tries = 0;
   const go = () => {
-    if (target && nas.loaded && nas.connections.some((item) => item.id === target)) {
+    if (!authenticated || reqEpoch !== epoch) return;
+    if (nas.loaded && nas.connections.some((item) => item.id === target)) {
       openNas(target, path || '/');
       return;
     }
-    if (target && (tries += 1) < 60) setTimeout(go, 200);
+    if ((tries += 1) < 60) setTimeout(go, 200);
+    else toast('未找到对应的 NAS 连接，请刷新后再试。', 'warning');
   };
   if (location.hash === '#/files') go();
   else {
@@ -196,7 +219,27 @@ async function loadNasPath(path) {
 
 function nasVisibleEntries() {
   const query = $('nas-filter').value.trim().toLowerCase();
-  return query ? nas.entries.filter((entry) => entry.name.toLowerCase().includes(query)) : nas.entries;
+  if (!query) return nas.entries;
+  return nas.entries.filter((entry) => {
+    if (entry.name.toLowerCase().includes(query)) return true;
+    const titleId = typeof titleIdOf === 'function' ? titleIdOf(entry.name) : '';
+    const titleEntry = titleId && typeof titleNames !== 'undefined' ? titleNames.cache.get(titleId) : null;
+    if (!titleEntry) return false;
+    return [titleEntry.name, titleEntry.zh, titleEntry.en].some((val) => val && String(val).toLowerCase().includes(query));
+  });
+}
+
+function renderNasRows() {
+  const body = $('nas-body');
+  if (!body) return;
+  const visible = nasVisibleEntries();
+  if (nas.loading) body.replaceChildren(tableEmptyRow(4, '正在读取 NAS…'));
+  else if (nas.error) body.replaceChildren(tableEmptyRow(4, '读取失败，请检查连接设置后重试。'));
+  else if (!nas.entries.length) body.replaceChildren(tableEmptyRow(4, '这个文件夹是空的。'));
+  else if (!visible.length) body.replaceChildren(tableEmptyRow(4, '没有匹配的文件。'));
+  else body.replaceChildren(...visible.map(nasRow));
+  renderNasStatus();
+  updateNasControls();
 }
 
 function renderNasPane() {
@@ -225,15 +268,7 @@ function renderNasPane() {
   const errorNode = $('nas-error');
   errorNode.textContent = nas.error;
   errorNode.hidden = !nas.error;
-  const body = $('nas-body');
-  const visible = nasVisibleEntries();
-  if (nas.loading) body.replaceChildren(tableEmptyRow(4, '正在读取 NAS…'));
-  else if (nas.error) body.replaceChildren(tableEmptyRow(4, '读取失败，请检查连接设置后重试。'));
-  else if (!nas.entries.length) body.replaceChildren(tableEmptyRow(4, '这个文件夹是空的。'));
-  else if (!visible.length) body.replaceChildren(tableEmptyRow(4, '没有匹配的文件。'));
-  else body.replaceChildren(...visible.map(nasRow));
-  renderNasStatus();
-  updateNasControls();
+  renderNasRows();
 }
 
 function renderNasStatus() {
@@ -437,6 +472,7 @@ function updateNasControls() {
   $('nas-edit').disabled = !authenticated || !item;
   $('nas-add').disabled = !authenticated;
   for (const button of $$('#nas-body [data-nas-menu-button]')) button.disabled = !canManage;
+  for (const button of $$('#nas-body .nas-row-action')) button.disabled = locked || !reachable;
   for (const button of $$('#nas-menu [data-nas-menu]')) button.disabled = locked || !nas.menuTarget;
   const all = $('nas-select-all');
   const visible = nasVisibleEntries();
@@ -809,10 +845,16 @@ function removeNasExtractItem(index) {
   refreshNasExtractState();
 }
 
+let nasExtractAbort = null;
+
 async function openNasExtractDialog() {
   const entries = nasArchiveSelections();
   const item = nasActive();
   if (!authenticated || !entries.length || !item || !(files.info && files.info.reachable)) return;
+  if (nasExtractAbort) { try { nasExtractAbort.abort(); } catch { /* ignore */ } }
+  const controller = new AbortController();
+  nasExtractAbort = controller;
+  const reqEpoch = epoch;
   files.destMode = 'extract';
   const items = entries.map((entry) => ({ entry, name: entry.name, path: entry.path, info: null, cheats: [], error: '' }));
   const target = {
@@ -834,31 +876,42 @@ async function openNasExtractDialog() {
   $('files-dest-dialog').showModal();
   $('files-dest-cancel').focus({ preventScroll: true });
   loadFilesDest(files.path);
-  for (const entry of target.items) {
-    if (files.destTarget !== target) return;
-    try {
-      entry.info = await api(`/api/nas/archive?id=${encodeURIComponent(item.id)}&path=${encodeURIComponent(entry.path)}`);
-      if (files.destTarget !== target) return;
+  let nextIdx = 0;
+  let abortedAuth = false;
+  const worker = async () => {
+    while (nextIdx < target.items.length) {
+      if (files.destTarget !== target || reqEpoch !== epoch || abortedAuth || controller.signal.aborted) return;
+      const entry = target.items[nextIdx++];
       try {
-        const plan = await api(`/api/nas/plan?id=${encodeURIComponent(item.id)}&paths=${encodeURIComponent(entry.path)}`);
-        if (files.destTarget === target && Array.isArray(plan.cheats)) {
-          entry.cheats = plan.cheats.filter((cheat) => typeof cheat === 'string');
+        entry.info = await api(`/api/nas/archive?id=${encodeURIComponent(item.id)}&path=${encodeURIComponent(entry.path)}`, undefined, 15000, { signal: controller.signal });
+        if (files.destTarget !== target || reqEpoch !== epoch) return;
+        try {
+          const plan = await api(`/api/nas/plan?id=${encodeURIComponent(item.id)}&paths=${encodeURIComponent(entry.path)}`, undefined, 15000, { signal: controller.signal });
+          if (files.destTarget === target && Array.isArray(plan.cheats)) {
+            entry.cheats = plan.cheats.filter((cheat) => typeof cheat === 'string');
+          }
+        } catch {
+          // Optional: extraction works without cheats.
         }
-      } catch {
-        // Optional: extraction works without cheats.
+      } catch (error) {
+        if (error && error.aborted) return;
+        if (files.destTarget !== target || reqEpoch !== epoch) return;
+        if (error.status === 401) {
+          abortedAuth = true;
+          controller.abort();
+          $('files-dest-dialog').close();
+          showLogin(error.message);
+          return;
+        }
+        entry.error = error.message;
       }
-    } catch (error) {
-      if (files.destTarget !== target) return;
-      if (error.status === 401) {
-        $('files-dest-dialog').close();
-        showLogin(error.message);
-        return;
-      }
-      entry.error = error.message;
+      if (files.destTarget === target) refreshNasExtractState();
     }
-    refreshNasExtractState();
-  }
-  if (files.destTarget !== target) return;
+  };
+  const workers = Array.from({ length: Math.min(3, target.items.length) }, () => worker());
+  await Promise.all(workers);
+  if (nasExtractAbort === controller) nasExtractAbort = null;
+  if (files.destTarget !== target || abortedAuth) return;
   target.inspecting = false;
   refreshNasExtractState();
 }
@@ -1274,7 +1327,11 @@ async function refreshNasJobs() {
   }
 }
 
+const nasJobActions = new Set();
+
 async function retryNasJob(id) {
+  if (!authenticated || !id || nasJobActions.has(id)) return;
+  nasJobActions.add(id);
   try {
     const result = await api('/api/transfers/retry', { id });
     mergeNasJobs(result.job);
@@ -1288,10 +1345,14 @@ async function retryNasJob(id) {
       return;
     }
     toast(error.message, 'error');
+  } finally {
+    nasJobActions.delete(id);
   }
 }
 
 async function cancelNasJob(id) {
+  if (!authenticated || !id || nasJobActions.has(id)) return;
+  nasJobActions.add(id);
   try {
     await api('/api/transfers/cancel', { id });
     toast('已请求取消传输。', 'info');
@@ -1301,6 +1362,8 @@ async function cancelNasJob(id) {
       return;
     }
     toast(error.message, 'error');
+  } finally {
+    nasJobActions.delete(id);
   }
   filesTransfersTick();
 }
@@ -1489,7 +1552,7 @@ function bindNasEvents() {
       else if (btn.dataset.nasInstallRemove) removeNasInstallItem(index);
     });
   }
-  $('nas-filter').addEventListener('input', renderNasPane);
+  $('nas-filter').addEventListener('input', renderNasRows);
   $('nas-select-all').addEventListener('change', () => {
     const visible = nasVisibleEntries();
     if ($('nas-select-all').checked) for (const entry of visible) nas.selected.add(entry.path);

@@ -205,12 +205,34 @@ let overviewTelemetryBusy = false;
 let overviewServicesBusy = false;
 let overviewTelemetryAt = 0;
 let overviewServicesAt = 0;
+let overviewTelemetrySeq = 0;
+let overviewServicesSeq = 0;
+let overviewTelemetryAbort = null;
+let overviewServicesAbort = null;
+let overviewHostSelectSig = '';
+let overviewOfflineToasted = false;
 
 const OVERVIEW_REFRESH_KEY = 'ps5jb.overviewRefreshMs';
 const OVERVIEW_REFRESH_DEFAULT = 10000;
 const OVERVIEW_REFRESH_VALUES = new Set([5000, 10000, 30000, 60000, 0]);
 let overviewRefreshMs = OVERVIEW_REFRESH_DEFAULT;
 let overviewAutoTimer = null;
+
+function resetOverviewPanel() {
+  stopOverviewAutoRefresh();
+  if (overviewTelemetryAbort) { try { overviewTelemetryAbort.abort(); } catch { /* ignore */ } overviewTelemetryAbort = null; }
+  if (overviewServicesAbort) { try { overviewServicesAbort.abort(); } catch { /* ignore */ } overviewServicesAbort = null; }
+  overviewTelemetrySeq += 1;
+  overviewServicesSeq += 1;
+  overviewSelectedHost = '';
+  overviewServicesScannedHost = '';
+  overviewTelemetryBusy = false;
+  overviewServicesBusy = false;
+  overviewTelemetryAt = 0;
+  overviewServicesAt = 0;
+  overviewHostSelectSig = '';
+  overviewOfflineToasted = false;
+}
 
 function readOverviewRefreshRate() {
   let value = OVERVIEW_REFRESH_DEFAULT;
@@ -241,6 +263,7 @@ function stopOverviewAutoRefresh() {
 function scheduleOverviewAutoRefresh() {
   stopOverviewAutoRefresh();
   if (!authenticated || currentSection !== 'overview' || !overviewRefreshMs) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
   overviewAutoTimer = setTimeout(() => {
     overviewAutoTimer = null;
     overviewAutoTick();
@@ -250,6 +273,7 @@ function scheduleOverviewAutoRefresh() {
 function startOverviewAutoRefresh({ immediate = false } = {}) {
   stopOverviewAutoRefresh();
   if (!authenticated || currentSection !== 'overview' || !overviewRefreshMs) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
   if (immediate || !overviewTelemetryAt) {
     overviewAutoTimer = setTimeout(() => {
       overviewAutoTimer = null;
@@ -297,10 +321,7 @@ async function refreshOverviewPowerState(ip) {
 
 async function overviewAutoTick() {
   if (!authenticated || currentSection !== 'overview' || !overviewRefreshMs) return;
-  if (document.hidden) {
-    scheduleOverviewAutoRefresh();
-    return;
-  }
+  if (typeof document !== 'undefined' && document.hidden) return;
   const ip = syncOverviewHostSelect();
   if (!ip) {
     scheduleOverviewAutoRefresh();
@@ -329,7 +350,10 @@ function syncOverviewHostSelect() {
   const hosts = Array.isArray(ps5.hosts) ? ps5.hosts : [];
   if (!hosts.length) {
     select.hidden = true;
-    select.replaceChildren();
+    if (overviewHostSelectSig !== '') {
+      select.replaceChildren();
+      overviewHostSelectSig = '';
+    }
     overviewSelectedHost = '';
     return '';
   }
@@ -338,17 +362,24 @@ function syncOverviewHostSelect() {
     || hosts.find((h) => files.info && files.info.host === h.ip)
     || hosts[0];
   overviewSelectedHost = preferred ? preferred.ip : '';
-  const fragment = document.createDocumentFragment();
-  for (const host of hosts) {
-    const opt = document.createElement('option');
-    opt.value = host.ip;
+  const items = hosts.map((host) => {
     const status = host.online ? '在线' : host.power && host.power.state === 'standby' ? '待机' : '离线';
     const label = host.power && host.power.name ? `${host.power.name} (${host.ip})` : host.ip;
-    opt.textContent = `${label} · ${status}`;
-    if (host.ip === overviewSelectedHost) opt.selected = true;
-    fragment.append(opt);
+    return [host.ip, `${label} · ${status}`, host.ip === overviewSelectedHost];
+  });
+  const sig = JSON.stringify(items);
+  if (sig !== overviewHostSelectSig) {
+    overviewHostSelectSig = sig;
+    const fragment = document.createDocumentFragment();
+    for (const [value, text, selected] of items) {
+      const opt = document.createElement('option');
+      opt.value = value;
+      opt.textContent = text;
+      if (selected) opt.selected = true;
+      fragment.append(opt);
+    }
+    select.replaceChildren(fragment);
   }
-  select.replaceChildren(fragment);
   select.hidden = hosts.length <= 1;
   return overviewSelectedHost;
 }
@@ -476,11 +507,18 @@ function renderOverviewTelemetry(data) {
   const statePill = $('telemetry-game-state-pill');
   statePill.hidden = !running;
   if (running && game.cover_url) {
+    cover.onerror = () => {
+      cover.hidden = true;
+      cover.removeAttribute('src');
+      blank.textContent = titleId || 'PS5';
+      blank.hidden = false;
+    };
     cover.src = str(game.cover_url);
     cover.alt = asText(game.name, '游戏封面');
     cover.hidden = false;
     blank.hidden = true;
   } else {
+    cover.onerror = null;
     cover.hidden = true;
     cover.removeAttribute('src');
     blank.textContent = titleId || 'PS5';
@@ -489,28 +527,6 @@ function renderOverviewTelemetry(data) {
   $('telemetry-game-desc').textContent = running
     ? asText(game.description, '游戏正在运行 · 标题、帧率与存储由 PS5 管理服务实时聚合。')
     : '打开游戏并在主机运行 tom-ps5-usbnet 后，此处展示帧率、标题与封面信息。';
-}
-
-async function copyOverviewText(text) {
-  if (!text) return;
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text);
-    } else {
-      const area = document.createElement('textarea');
-      area.value = text;
-      area.setAttribute('readonly', '');
-      area.style.position = 'fixed';
-      area.style.opacity = '0';
-      document.body.append(area);
-      area.select();
-      document.execCommand('copy');
-      area.remove();
-    }
-    toast(`已复制 ${text}`, 'success');
-  } catch {
-    toast(`地址：${text}`, 'info');
-  }
 }
 
 function renderOverviewServices(data) {
@@ -546,7 +562,7 @@ function renderOverviewServices(data) {
     } else {
       card.type = 'button';
       card.setAttribute('aria-label', `复制连接地址 ${svc.url}`);
-      card.addEventListener('click', () => copyOverviewText(svc.url));
+      card.addEventListener('click', () => copyText(svc.url, `已复制 ${svc.url}`, `地址：${svc.url}`));
     }
 
     const top = makeElement('div', 'service-card-top');
@@ -573,7 +589,12 @@ function renderOverviewServices(data) {
 }
 
 async function refreshOverviewTelemetry({ force = false, quiet = true } = {}) {
-  if (!authenticated || overviewTelemetryBusy || !$('overview-telemetry-section')) return false;
+  if (!authenticated || !$('overview-telemetry-section')) return false;
+  if (overviewTelemetryBusy && !force) return false;
+  if (overviewTelemetryAbort) { try { overviewTelemetryAbort.abort(); } catch { /* ignore */ } }
+  const controller = new AbortController();
+  overviewTelemetryAbort = controller;
+  const seq = ++overviewTelemetrySeq;
   overviewTelemetryBusy = true;
   if (!quiet) buttonBusy('overview-telemetry-refresh', true, '刷新中…');
   const ip = syncOverviewHostSelect();
@@ -582,26 +603,39 @@ async function refreshOverviewTelemetry({ force = false, quiet = true } = {}) {
     const query = new URLSearchParams();
     if (ip) query.set('ip', ip);
     if (force) query.set('force', '1');
-    const data = await api(`/api/ps5/telemetry?${query}`, undefined, 10000);
-    if (requestEpoch !== epoch) return false;
+    const data = await api(`/api/ps5/telemetry?${query}`, undefined, 10000, { signal: controller.signal });
+    if (requestEpoch !== epoch || seq !== overviewTelemetrySeq) return false;
     overviewTelemetryAt = Date.now();
+    overviewOfflineToasted = false;
     if (data && data.power_state) overviewHostPower(ip, data.power_state);
     renderOverviewTelemetry(data);
     if (!quiet) toast('PS5 硬件状态已刷新。', 'success');
     return true;
   } catch (error) {
-    if (requestEpoch !== epoch) return false;
+    if (error && error.aborted) return false;
+    if (requestEpoch !== epoch || seq !== overviewTelemetrySeq) return false;
     if (error.status === 401) { showLogin(error.message); return false; }
-    if (!quiet) toast(error.message || '读取主机状态失败。', 'error');
+    if (!quiet || !overviewOfflineToasted) {
+      overviewOfflineToasted = true;
+      toast(error.message || '读取主机状态失败。', 'error');
+    }
     return false;
   } finally {
-    overviewTelemetryBusy = false;
-    if (!quiet) buttonBusy('overview-telemetry-refresh', false, '刷新状态');
+    if (seq === overviewTelemetrySeq) {
+      overviewTelemetryAbort = null;
+      overviewTelemetryBusy = false;
+      if (!quiet) buttonBusy('overview-telemetry-refresh', false, '刷新状态');
+    }
   }
 }
 
 async function refreshOverviewServices({ force = false, quiet = true } = {}) {
-  if (!authenticated || overviewServicesBusy || !$('overview-services-section')) return false;
+  if (!authenticated || !$('overview-services-section')) return false;
+  if (overviewServicesBusy && !force) return false;
+  if (overviewServicesAbort) { try { overviewServicesAbort.abort(); } catch { /* ignore */ } }
+  const controller = new AbortController();
+  overviewServicesAbort = controller;
+  const seq = ++overviewServicesSeq;
   overviewServicesBusy = true;
   if (!quiet) buttonBusy('overview-services-refresh', true, '扫描中…');
   const ip = syncOverviewHostSelect();
@@ -610,21 +644,25 @@ async function refreshOverviewServices({ force = false, quiet = true } = {}) {
     const query = new URLSearchParams();
     if (ip) query.set('ip', ip);
     if (force) query.set('force', '1');
-    const data = await api(`/api/ps5/services?${query}`, undefined, 12000);
-    if (requestEpoch !== epoch) return false;
+    const data = await api(`/api/ps5/services?${query}`, undefined, 12000, { signal: controller.signal });
+    if (requestEpoch !== epoch || seq !== overviewServicesSeq) return false;
     overviewServicesAt = Date.now();
     if (ip && !data.skipped_busy) overviewServicesScannedHost = ip;
     renderOverviewServices(data);
     if (!quiet) toast(`端口扫描完成，发现 ${(data.services || []).length} 个开放服务。`, 'success');
     return true;
   } catch (error) {
-    if (requestEpoch !== epoch) return false;
+    if (error && error.aborted) return false;
+    if (requestEpoch !== epoch || seq !== overviewServicesSeq) return false;
     if (error.status === 401) { showLogin(error.message); return false; }
     if (!quiet) toast(error.message || '端口扫描失败。', 'error');
     return false;
   } finally {
-    overviewServicesBusy = false;
-    if (!quiet) buttonBusy('overview-services-refresh', false, '扫描端口');
+    if (seq === overviewServicesSeq) {
+      overviewServicesAbort = null;
+      overviewServicesBusy = false;
+      if (!quiet) buttonBusy('overview-services-refresh', false, '扫描端口');
+    }
   }
 }
 

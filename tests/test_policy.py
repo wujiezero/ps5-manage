@@ -330,6 +330,47 @@ class ConfigStoreTests(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 policy.ConfigStore(self.path)
 
+    def test_policy_matcher_exact_wildcard_and_invalidation(self):
+        store = policy.ConfigStore(
+            self.path, {"domains": ["example.com", "*.cdn.test"], "networks": ["203.0.113.0/24"]}
+        )
+        m1 = store.matcher()
+        self.assertTrue(m1.domain_allowed("example.com"))
+        self.assertTrue(m1.domain_allowed("a.cdn.test"))
+        self.assertTrue(m1.domain_allowed("a.b.cdn.test"))
+        self.assertFalse(m1.domain_allowed("cdn.test"))  # wildcard excludes apex
+        self.assertTrue(m1.ip_allowed("203.0.113.42"))
+        self.assertFalse(m1.ip_allowed("198.51.100.1"))
+
+        store.update({"domains": ["only.test"], "networks": ["198.51.100.0/24"]}, lambda _: None)
+        m2 = store.matcher()
+        self.assertIsNot(m1, m2)
+        self.assertFalse(m2.domain_allowed("example.com"))
+        self.assertFalse(m2.domain_allowed("a.cdn.test"))
+        self.assertTrue(m2.domain_allowed("only.test"))
+        self.assertTrue(m2.ip_allowed("198.51.100.7"))
+
+    def test_storage_atomic_write_mode_and_error_cleanup(self):
+        import os
+        import stat
+        import storage
+        from unittest import mock
+
+        json_path = self.path.parent / "nested" / "state.json"
+        storage.atomic_write_json(json_path, {"ok": True}, mode=0o640, indent=2, trailing_newline=True)
+        self.assertEqual(json.loads(json_path.read_text(encoding="utf-8")), {"ok": True})
+        self.assertTrue(json_path.read_text(encoding="utf-8").endswith("\n"))
+        self.assertEqual(stat.S_IMODE(os.stat(json_path).st_mode), 0o640)
+
+        bin_path = self.path.parent / "nested" / "blob.bin"
+        storage.atomic_write_bytes(bin_path, b"first", mode=0o600)
+        with mock.patch("storage.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                storage.atomic_write_bytes(bin_path, b"second", mode=0o600)
+        self.assertEqual(bin_path.read_bytes(), b"first")
+        leftovers = [p for p in bin_path.parent.iterdir() if p.name.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
 
 if __name__ == "__main__":
     unittest.main()

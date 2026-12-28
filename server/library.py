@@ -24,12 +24,12 @@ are not listed here.
 import hashlib
 import json
 import logging
-import os
 import posixpath
 import threading
 import time
 from pathlib import Path
 
+import storage
 from files import VOLUME_PATTERN, FileServiceError
 from settings import DEFAULT_GAME_DIRS, clean_dirs
 from titles import extract_id
@@ -38,6 +38,7 @@ SCAN_TTL = 60
 MAX_GAMES = 1000
 MAX_ICON = 2 << 20
 MAX_ICONS = 1000                 # cached covers kept; the oldest go first
+ICON_EVICT_EVERY = 16
 PNG = b'\x89PNG\r\n\x1a\n'
 JPEG = b'\xff\xd8\xff'
 PARAMS = ('param.json', 'param.sfo')
@@ -145,11 +146,7 @@ def _volume_of(path):
 
 
 def _atomic_json(path, document):
-    temporary = path.with_name(path.name + '.tmp')
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
-        json.dump(document, stream, ensure_ascii=False)
-    os.replace(temporary, path)
+    storage.atomic_write_json(path, document, mode=0o600, ensure_ascii=False, fsync=False)
 
 
 class Library:
@@ -165,6 +162,7 @@ class Library:
         self.last = None                      # (time, host, result)
         self.covers = {}                      # title -> path in ShadowMount+'s icon cache, per scan
         self.sizes = self._load_sizes()
+        self._icon_writes = 0
 
     # ---- sizes cache ----
     def _load_sizes(self):
@@ -175,10 +173,13 @@ class Library:
         except (OSError, ValueError):
             return {}
 
-    def _save_sizes(self):
+    def _save_sizes(self, snapshot=None):
+        if snapshot is None:
+            with self.lock:
+                snapshot = dict(self.sizes)
         try:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_json(self.cache_path, {'sizes': self.sizes})
+            _atomic_json(self.cache_path, {'sizes': snapshot})
         except OSError as exc:
             logging.warning('library: cannot write %s: %s', self.cache_path, exc)
 
@@ -336,8 +337,10 @@ class Library:
                                'exists': exists, 'games': len(context['games']) - before})
         games = context['games']
         self._names(games)
+        with self.lock:
+            sizes_snap = dict(self.sizes)
         for game in games:
-            cached = self.sizes.get(game['path'])
+            cached = sizes_snap.get(game['path'])
             if game['size'] is None and cached and cached.get('mtime') == game['mtime']:
                 game['size'] = cached.get('size')
         games.sort(key=lambda game: (game['name'].lower(), game['path']))
@@ -391,7 +394,8 @@ class Library:
         game = self.known(path)
         if game['kind'] == 'image' and game['size'] is not None:
             return {'path': game['path'], 'size': game['size'], 'files': 1, 'cached': True}
-        cached = self.sizes.get(game['path'])
+        with self.lock:
+            cached = self.sizes.get(game['path'])
         if cached and cached.get('mtime') == game['mtime']:
             return {'path': game['path'], 'size': cached['size'], 'files': cached.get('files'), 'cached': True}
         if not self.size_lock.acquire(timeout=1):
@@ -403,7 +407,8 @@ class Library:
         size = int(result.get('size') or 0)
         with self.lock:
             self.sizes[game['path']] = {'mtime': game['mtime'], 'size': size, 'files': result.get('files')}
-            self._save_sizes()
+            snapshot = dict(self.sizes)
+        self._save_sizes(snapshot)
         return {'path': game['path'], 'size': size, 'files': result.get('files'), 'cached': False}
 
     # ---- icons ----
@@ -448,15 +453,15 @@ class Library:
         try:
             self.icon_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             cached = self.icon_dir / f'{key}{suffix}'
-            temporary = cached.with_name(cached.name + '.tmp')
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(descriptor, 'wb') as stream:
-                stream.write(data)
-            os.replace(temporary, cached)
-            icons = sorted([*self.icon_dir.glob('*.png'), *self.icon_dir.glob('*.jpg')],
-                           key=lambda item: item.stat().st_mtime)
-            for old in icons[:max(0, len(icons) - MAX_ICONS)]:
-                old.unlink(missing_ok=True)
+            storage.atomic_write_bytes(cached, data, mode=0o600, fsync=False)
+            with self.lock:
+                self._icon_writes += 1
+                should_evict = self._icon_writes % ICON_EVICT_EVERY == 0
+            if should_evict:
+                icons = sorted([*self.icon_dir.glob('*.png'), *self.icon_dir.glob('*.jpg')],
+                               key=lambda item: item.stat().st_mtime)
+                for old in icons[:max(0, len(icons) - MAX_ICONS)]:
+                    old.unlink(missing_ok=True)
         except OSError as exc:
             logging.warning('library: cannot cache icon: %s', exc)
         return data, f'"{key}"', ctype

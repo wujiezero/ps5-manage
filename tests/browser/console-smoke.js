@@ -57,7 +57,28 @@ module.exports = async (page) => {
       case '/api/titles': json = { titles: {} }; break;
       case '/api/files/job': json = { state: 'idle' }; break;
       case '/api/library': json = { host: host.ip, games: [{ title: 'CUSA12345', name: '一个名字很长很长的游戏用来检查卡片在窄屏上会不会撑破页面', folder: 'CUSA12345', path: '/data/games/CUSA12345', volume: '/data', volume_label: '内置存储', platform: 'PS4', mtime: 1794200000, size: null, kind: 'folder', scan_root: '/data/games' }], volumes: [{ path: '/data', label: '内置存储' }], errors: [], scan_paths: [{ path: '/data/games', volume: '/data', exists: true, games: 1 }], scan_config: { source: 'config', file: '/data/shadowmount/config.ini', depth: 1, skipped: [] } }; break;
+      case '/api/library/nas': json = { games: [], connections: [], errors: [] }; break;
+      case '/api/library/apps': json = { apps: [] }; break;
       case '/api/library/icon': return route.fulfill({ status: 404, json: { error: '这个游戏没有封面' } });
+      case '/api/cheats': json = { configured: true, host: host.ip, hosts: [host.ip], total_files: 1, backup_config: { nas_id: '', dest_path: '/ps5-cheats-backup' }, games: [{ title_id: 'PPSA01342', name: '示例游戏', files: [{ format: 'json', filename: 'PPSA01342_01.00.json', size: 1280, mtime: 1794200000, path: '/data/etaHEN/cheats/json/PPSA01342_01.00.json' }] }] }; break;
+      case '/api/cheats/repos': json = { entries: [], total: 0, index_total: 0, truncated: false, failed: [] }; break;
+      case '/api/cheats/nas-backups': json = { backups: [], path: '/ps5-cheats-backup' }; break;
+      case '/api/saves': json = { configured: true, host: host.ip, hosts: [host.ip], source: 'usbnet', users: ['10000000'], saves: [{ title_id: 'PPSA01342', name: '示例游戏', user_id: '10000000', kind: 'ps5', path: '/user/home/10000000/savedata_prospero/PPSA01342', size: 65536, mtime: 1794200000 }], backup_config: { nas_id: '', dest_path: '/ps5-saves-backup', layout: 'by_game', keep: 5, auto: { enabled: false, schedule: 'off' } } }; break;
+      case '/api/saves/jobs': json = { jobs: [], auto_status: { enabled: false, schedule: 'off' } }; break;
+      case '/api/saves/nas-backups': json = { backups: [], path: '/ps5-saves-backup' }; break;
+      case '/api/ps5/telemetry': json = { online: true, cpu_temp: 52, soc_temp: 54, mem_used: 4200, mem_total: 16384, storage: [] }; break;
+      case '/api/ps5/services': json = { services: [] }; break;
+      case '/api/ps5/power': json = { state: 'on', paired: false }; break;
+      case '/api/ps5/profile': json = { ok: true, users: [], readiness: { ok: false, reason: '离线模拟' } }; break;
+      case '/api/updates': json = { items: [], checking: false }; break;
+      case '/api/host/updates': json = { version: '1.19.1', latest: '1.19.1', has_update: false, status: 'idle' }; break;
+      case '/api/selfcheck': json = { ok: true, checks: [] }; break;
+      case '/api/notify': json = { channels: [], events: [] }; break;
+      case '/api/proxy': json = { configured: false, mode: 'env', effective_mode: 'direct' }; break;
+      case '/api/logs': json = { lines: [], sources: [] }; break;
+      case '/api/version': json = { version: '1.19.1' }; break;
+      case '/api/activity/history': json = { events: [], total: 0, has_more: false }; break;
+      case '/api/activity/stats': json = { top_domains: [], top_ips: [], clients: [], timeline: [] }; break;
       default: return route.fulfill({ status: 404, json: { error: 'Unknown fixture API: ' + url.pathname } });
     }
     await route.fulfill({ json });
@@ -163,7 +184,7 @@ module.exports = async (page) => {
     const overflows = [];
     for (const width of [320, 390, 768, 1440]) {
       await page.setViewportSize({ width, height: 900 });
-      for (const section of ['overview', 'policy', 'activity', 'ps5', 'files', 'library', 'repository', 'settings']) {
+      for (const section of ['overview', 'policy', 'activity', 'ps5', 'files', 'library', 'cheats', 'saves', 'repository', 'settings']) {
         await routeTo(section);
         await page.evaluate(() => new Promise(requestAnimationFrame));
         const size = await page.evaluate(() => ({ viewport: document.documentElement.clientWidth, content: document.documentElement.scrollWidth }));
@@ -179,7 +200,7 @@ module.exports = async (page) => {
       await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
       for (const width of [320, 390, 767, 768, 1023, 1024, 1440, 1920, 2560]) {
         await page.setViewportSize({ width, height: 900 });
-        for (const section of ['overview', 'policy', 'activity', 'ps5', 'files', 'library', 'repository', 'settings']) {
+        for (const section of ['overview', 'policy', 'activity', 'ps5', 'files', 'library', 'cheats', 'saves', 'repository', 'settings']) {
           await routeTo(section);
           await page.evaluate(() => new Promise(requestAnimationFrame));
           const sample = await page.evaluate(() => {

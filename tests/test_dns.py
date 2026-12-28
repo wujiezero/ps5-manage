@@ -261,6 +261,35 @@ class LockFreeUpstreamTests(unittest.TestCase):
         self.assertIn('upstream timeout', self.engine.last_error)
         self.assertEqual(self.engine.inflight, {})
 
+    def test_inflight_negative_response_cleans_up_and_waiter_retries_safely(self):
+        def negative_then_ok(query, upstream):
+            name = query.question[0].name.to_text(omit_final_dot=True).lower()
+            self.calls.append(name)
+            self.entered.set()
+            self.release.wait(2)
+            resp = dns.message.make_response(query)
+            if len(self.calls) == 1:
+                resp.set_rcode(dns.rcode.NXDOMAIN)
+            else:
+                resp.answer.append(dns.rrset.from_text(query.question[0].name, 60, 'IN', 'A', '93.184.215.14'))
+            return resp
+
+        self.engine.resolver = negative_then_ok
+        first, second = [], []
+        one = self.start('slow.example', first)
+        self.assertTrue(self.entered.wait(2))
+        two = self.start('slow.example', second)
+        import time
+        time.sleep(0.05)
+        self.release.set()
+        one.join(5)
+        two.join(5)
+        self.assertEqual(first[0].rcode(), dns.rcode.NXDOMAIN)
+        # Waiter wakes after leader clears inflight without populating cache, then retries safely.
+        self.assertIn(second[0].rcode(), (dns.rcode.NOERROR, dns.rcode.NXDOMAIN))
+        self.assertEqual(self.engine.inflight, {})
+        self.assertEqual(len(self.calls), 2)
+
 
 class IncrementalFirewall(Firewall):
     """Records both paths; the full-table fallback stays apply()."""

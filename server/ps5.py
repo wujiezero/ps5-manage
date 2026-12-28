@@ -66,6 +66,10 @@ def ddp_search(targets, timeout=1.0):
     """
     message = f'SRCH * HTTP/1.1\ndevice-discovery-protocol-version:{DDP_VERSION}\n\x00'.encode('ascii')
     replies = {}
+    targets = list(targets)
+    unicast = bool(targets) and all(
+        isinstance(t, str) and not t.endswith('.255') and t != '255.255.255.255' for t in targets)
+    expected = set(targets) if unicast else None
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     except OSError:
@@ -91,6 +95,8 @@ def ddp_search(targets, timeout=1.0):
             parsed = parse_ddp(data.decode('utf-8', 'replace'))
             if parsed and parsed['host_type'].upper().startswith('PS'):
                 replies[address] = parsed
+                if expected is not None and expected <= replies.keys():
+                    break
     finally:
         sock.close()
     return replies
@@ -284,12 +290,22 @@ class Discovery:
             finally:
                 self.scanning = False
 
+    def known_ips(self):
+        with self.lock:
+            return list(self.known)
+
     def scan_in_background(self, extra_ips=()):
-        if self.scanning:
-            return False
-        self.scanning = True    # visible to the page before the thread starts
-        threading.Thread(target=self.scan, args=(tuple(extra_ips),), daemon=True,
-                         name='ps5-discovery').start()
+        with self.lock:
+            if self.scanning:
+                return False
+            self.scanning = True    # visible to the page before the thread starts
+        try:
+            threading.Thread(target=self.scan, args=(tuple(extra_ips),), daemon=True,
+                             name='ps5-discovery').start()
+        except RuntimeError:
+            with self.lock:
+                self.scanning = False
+            raise
         return True
 
     def _scan(self, extra_ips=()):
@@ -940,7 +956,8 @@ class HostManager:
         url = self.manifest[filename]
         request = urllib.request.Request(url, headers={'User-Agent': 'ps5-manage'})
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(request, timeout=60) as response:
                 data = response.read(limit + 1)
         except (urllib.error.URLError, socket.timeout, OSError) as exc:
             raise ConsoleError(f'读取本机插件失败：{exc}') from exc

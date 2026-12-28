@@ -67,7 +67,10 @@ function showSection(section, options = {}) {
   $('app-refresh').hidden = !(section === 'overview' || section === 'activity' || section === 'repository');
   const refreshRate = $('overview-refresh-rate-wrap');
   if (refreshRate) refreshRate.hidden = section !== 'overview';
-  window.scrollTo({ top: 0, behavior: 'auto' });
+  if (changed && typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+  if (typeof syncActivityBulkState === 'function') syncActivityBulkState();
   // 路由变化时把焦点移到页面标题：既不画整列焦点框，也让读屏软件读到新页面。
   if (options.moveFocus && !dialogsOpen()) {
     const title = $('app-title');
@@ -104,11 +107,11 @@ function showSection(section, options = {}) {
     if (!repo.loaded) refreshRepo();
     if (!ps5.loaded) refreshPs5();
     flushPs5Pending();
-    renderPs5();
+    if (changed || !ps5.loaded) renderPs5();
   }
   if (section === 'files') {
     ensureFilesRoute();
-    renderFiles();
+    if (changed || !files.loaded) renderFiles();
     ensureFilesPolling();
     if (!nas.loaded) refreshNas();
     refreshNasJobs();
@@ -142,12 +145,15 @@ function showLogin(message = '', clearDraft = false) {
   stopPolling();
   stopUpdatePolling();
   stopOverviewAutoRefresh();
+  stopSavesPolling();
+  stopFilesPolling();
   stopLogs();
+  hideHelp();
   updates.generation += 1;
   Object.assign(updates, { data: null, loading: false, action: '', error: '', reconnect: false,
     awaiting: false, deadline: 0, timedOut: false });
   renderUpdates();
-  $$('dialog[open]').forEach((dialog) => dialog.close());
+  $$('dialog[open]').forEach((dialog) => closeDialogNow(dialog));
   $('boot-loading').hidden = true;
   $('app-shell').hidden = true;
   $('login-view').hidden = false;
@@ -157,14 +163,21 @@ function showLogin(message = '', clearDraft = false) {
   const messageNode = $('login-message');
   messageNode.textContent = message;
   messageNode.hidden = !message;
+  resetOverviewPanel();
   resetPasswordPanel();
   resetRepoPanel();
   resetActivityPanel();
+  resetHistoryPanel();
   resetPs5Panel();
   resetPs5ProfilePanel();
   resetFilesPanel();
+  resetLibraryPanel();
   resetCheatsPanel();
   resetSavesPanel();
+  resetLogsPanel();
+  resetSelfcheckPanel();
+  resetNotifyPanel();
+  resetProxyPanel();
   resetHostUpdatePanel();
   if (location.hash) {
     try { history.replaceState(null, '', location.pathname); } catch { /* ignore */ }

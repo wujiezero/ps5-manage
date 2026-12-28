@@ -62,7 +62,7 @@ function fixture(extra = {}) {
       return nodes.get(id);
     },
     // Only the title-name labels are looked up by selector in these tests.
-    querySelector() { return null; },
+    querySelector(selector) { return extra.querySelector ? extra.querySelector(selector) : null; },
     querySelectorAll(selector) { return selector.startsWith('.title-name') ? labels : []; },
     createElement: (tag) => new Element(tag),
     createElementNS: (_, tag) => new Element(tag),
@@ -82,11 +82,15 @@ function fixture(extra = {}) {
   const exposed = `${source.slice(0, startup)}
     globalThis.subject = { activity, repo, activitySelected, activityVisibleEvents,
       normalizeActivity, applyActivity, activityRow, activityAllowTarget, isAllowableDomain, formatAllowToast, renderBuiltinDomains,
+      allowOneActivity, getActivityBusy: () => activityBusy,
+      closeDialogNow, dialogsOpen,
       renderOverviewServices, renderOverviewTelemetry, hasActiveConsoleTransfer, maybeRefreshOverviewExtras,
       readOverviewRefreshRate, setOverviewRefreshRate, getOverviewRefreshMs: () => overviewRefreshMs,
       setActivityFilter, renderRepo, renderPs5Catalog,
+      addPs5Host, getPs5Busy: () => ps5Busy,
       files, filesRow, renderFiles, nasRow, filesVisibleEntries, titleIdOf, titleNames, flushTitleNames, normalizeFilesEntries,
       filesVolumeLabel, filesVolumeIcon, renderFilesVolumes, NAS_PACKAGE,
+      queueFilesUpload, enqueueFilesUploads,
       nas, nasArchiveSelection, nasArchiveSelections, nasInstallSelection, nasInstall, openNasInstallDialog,
       moveNasInstallItem, removeNasInstallItem, updateNasControls, mergeNasJobs,
       extractTask, packageTask, filesTransferTasks, filesTransferCard, renderFilesTransfers, clearFilesTransfers,
@@ -98,7 +102,7 @@ function fixture(extra = {}) {
       migrateTask, uninstallTask, libraryPackages, volumeKind, libraryScanNote, libraryCounts,
       cheatsState, renderCheatsConsole, renderCheatsRepos, renderCheatsNasBackups, renderCheatsNasControls,
       savesState, renderSavesConsole, renderSavesNasBackups, renderSavesJobs, savesVisibleList, savesFormatStamp,
-      renderSavesAutoStatus, syncSavesAutoFields,
+      renderSavesAutoStatus, syncSavesAutoFields, refreshSavesJobs, stopSavesPolling,
       ps5ProfileState, renderPs5AccountBody, ps5ProfileReadinessText,
       populateNasSelect, nasParentPath,
       actHistory, renderStats, renderHistory, clearHistory, setActivityMode,
@@ -108,6 +112,7 @@ function fixture(extra = {}) {
       normalizeRepo, renderUpstream, categoryChoices,
       inferUploadMetadata, autofillUploadMetadata, markUploadFieldEdited, bindUploadAutofill,
       resetUploadForm, openUploadDialog, closeUploadDialog,
+      setCurrentSection(value) { currentSection = value; },
       advanceEpoch() { epoch += 1; },
       setAuthenticated(value) { authenticated = value; csrf = value ? 'test-csrf' : ''; } };
   })();`;
@@ -1653,4 +1658,152 @@ test('proxy settings form populates saved values and toggles fields by mode', ()
   ui.syncProxyFields();
   assert.equal(ui.node('proxy-host').disabled, false);
   assert.match(ui.node('proxy-port').placeholder, /1080/);
+});
+
+test('closeDialogNow cancels close animation and dialogsOpen ignores closing dialogs', () => {
+  const dlg = new Element('dialog');
+  dlg.open = true;
+  dlg.dataset.closing = 'true';
+  let canceled = false;
+  let closedWith = undefined;
+  dlg._cancelCloseAnim = () => { canceled = true; delete dlg.dataset.closing; };
+  dlg._nativeClose = (val) => { dlg.open = false; closedWith = val; };
+
+  const ui = fixture({
+    querySelector: (selector) => {
+      if (selector === 'dialog[open]:not([data-closing="true"])') {
+        return dlg.open && dlg.dataset.closing !== 'true' ? dlg : null;
+      }
+      return null;
+    }
+  });
+  assert.equal(ui.dialogsOpen(), false, 'closing dialog should be ignored by dialogsOpen');
+  dlg.dataset.closing = 'true';
+  ui.closeDialogNow(dlg, 'forced');
+  assert.equal(canceled, true, 'close animation should be canceled');
+  assert.equal(dlg.dataset.closing, undefined, 'dataset.closing should be cleared');
+  assert.equal(dlg.open, false, 'dialog should close immediately');
+  assert.equal(closedWith, 'forced');
+});
+
+test('allowOneActivity clears activityBusy before post-action refresh runs', async () => {
+  const busyDuringRefresh = [];
+  let allowSeen = false;
+  const ui = fixture({
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    fetch: async (url) => {
+      if (url === '/api/allow') {
+        allowSeen = true;
+        return { ok: true, status: 200, json: async () => ({ ok: true, added: ['example.com'], merged_wildcards: [] }) };
+      }
+      if (url === '/api/state' || url === '/api/activity') {
+        busyDuringRefresh.push({ url, busy: ui.getActivityBusy() });
+        return { ok: true, status: 200, json: async () => ({ ok: true, events: [], config: { domains: [], networks: [], upstream_dns: '1.1.1.1' } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+  });
+  ui.setAuthenticated(true);
+  const btn = new Element('button');
+  await ui.allowOneActivity('domain:example.com', btn, event('domain:example.com', { domain: 'example.com' }));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(allowSeen, true);
+  assert.ok(busyDuringRefresh.length >= 1, 'post-action refresh should have fired');
+  assert.ok(busyDuringRefresh.every((entry) => entry.busy === false),
+    `activityBusy must be false during post-action refresh, got ${JSON.stringify(busyDuringRefresh)}`);
+});
+
+test('addPs5Host clears ps5Busy before refreshing hosts and toggles ps5-add-button for add', async () => {
+  let busyDuringAdd = null;
+  let addBtnDisabledDuringAdd = null;
+  let busyDuringRefresh = null;
+  const ui = fixture({
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    fetch: async (url) => {
+      if (url === '/api/ps5/add') {
+        busyDuringAdd = ui.getPs5Busy();
+        addBtnDisabledDuringAdd = ui.node('ps5-add-button').disabled;
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (url === '/api/ps5') {
+        busyDuringRefresh = ui.getPs5Busy();
+        return { ok: true, status: 200, json: async () => ({ ok: true, hosts: [] }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+  });
+  ui.setAuthenticated(true);
+  await ui.addPs5Host('192.168.1.88');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(busyDuringAdd, true);
+  assert.equal(addBtnDisabledDuringAdd, true, 'ps5-add-button should be disabled while kind === add');
+  assert.equal(busyDuringRefresh, false, 'ps5Busy must be cleared before post-add refreshPs5()');
+  assert.equal(ui.node('ps5-add-button').disabled, false);
+});
+
+test('queueFilesUpload captures target ps5Dir at enqueue time', () => {
+  class FakeXHR {
+    constructor() { this.upload = {}; this.status = 0; this.responseText = ''; }
+    open() {}
+    setRequestHeader() {}
+    send() { /* keep pending so we can inspect queued task state */ }
+    abort() {}
+  }
+  const ui = fixture({
+    XMLHttpRequest: FakeXHR,
+    performance: { now: () => 0 },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {}
+  });
+  ui.setAuthenticated(true);
+  ui.files.path = '/data/first';
+  ui.files.entries = [];
+  ui.queueFilesUpload([{ name: 'test.bin', size: 12 }]);
+  ui.files.path = '/data/second';
+  assert.equal(ui.files.uploads.length, 1);
+  assert.equal(ui.files.uploads[0].ps5Dir, '/data/first', 'task.ps5Dir must keep original directory');
+});
+
+test('refreshSavesJobs guards overlapping requests and reschedules after transient error', async () => {
+  const scheduled = [];
+  let releaseFirst;
+  let callCount = 0;
+  const ui = fixture({
+    setTimeout: (fn, ms) => {
+      if (ms < 10000) scheduled.push({ fn, ms });
+      return scheduled.length + 100;
+    },
+    clearTimeout: () => {},
+    fetch: async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        await new Promise((resolve) => { releaseFirst = resolve; });
+        return { ok: true, status: 200, json: async () => ({ jobs: [{ id: 'j1', state: 'running', kind: 'backup', host: '1.2.3.4', items: [] }] }) };
+      }
+      return { ok: false, status: 500, json: async () => ({ error: 'temporary' }) };
+    }
+  });
+  ui.setAuthenticated(true);
+  ui.setCurrentSection('saves');
+  const first = ui.refreshSavesJobs();
+  await ui.refreshSavesJobs(); // should be ignored while first is in flight
+  assert.equal(callCount, 1, 'overlapping refreshSavesJobs call must be ignored');
+  releaseFirst();
+  await first;
+  assert.equal(ui.savesState.hadActiveJob, true);
+  assert.equal(scheduled.length, 1, 'active job should schedule next poll');
+
+  // Second call fails transiently while hadActiveJob is true -> still reschedules backoff poll
+  await ui.refreshSavesJobs();
+  assert.equal(callCount, 2);
+  assert.equal(scheduled.length, 2, 'transient error with active job must reschedule poll');
+  assert.ok(scheduled[1].ms > scheduled[0].ms, 'error retry should back off');
 });

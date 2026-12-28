@@ -207,9 +207,52 @@ function bindEvents() {
     toggleFilesDrawer(false);
   });
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && files.drawer && !dialogsOpen()) {
-      toggleFilesDrawer(false);
-      $('xfer-pill').focus({ preventScroll: true });
+    if (event.key === 'Escape') {
+      if (!$('files-menu').hidden) {
+        event.preventDefault();
+        closeFilesMenu();
+        return;
+      }
+      if (help.anchor) {
+        const anchor = help.anchor;
+        event.preventDefault();
+        hideHelp();
+        if (anchor.isConnected) anchor.focus({ preventScroll: true });
+        return;
+      }
+      if (files.drawer && !dialogsOpen()) {
+        event.preventDefault();
+        toggleFilesDrawer(false);
+        $('xfer-pill').focus({ preventScroll: true });
+        return;
+      }
+    }
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 's') {
+      if (authenticated && currentSection === 'policy' && dirty && !busy && !dialogsOpen()) {
+        event.preventDefault();
+        saveConfig();
+      }
+      return;
+    }
+    if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey && authenticated && !dialogsOpen()) {
+      const target = event.target;
+      const tag = target && target.tagName ? target.tagName.toLowerCase() : '';
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || (target && target.isContentEditable)) return;
+      const searchMap = {
+        activity: 'activity-search',
+        repository: 'repo-search',
+        ps5: 'ps5-catalog-search',
+        files: 'files-filter',
+        library: 'library-search',
+        cheats: cheatsState.tab === 'repos' ? 'cheats-repo-search' : 'cheats-console-search',
+        saves: savesState.tab === 'nas' ? 'saves-nas-search' : 'saves-console-search',
+        settings: 'logs-search'
+      };
+      const input = searchMap[currentSection] ? $(searchMap[currentSection]) : null;
+      if (input && !input.hidden && input.getClientRects().length > 0) {
+        event.preventDefault();
+        input.focus();
+      }
     }
   });
   $('files-transfers-clear').addEventListener('click', clearFilesTransfers);
@@ -262,18 +305,21 @@ function bindEvents() {
     if (event.target.closest && (event.target.closest('#files-menu') || event.target.closest('[data-files-menu-button]'))) return;
     closeFilesMenu();
   });
-  document.addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape') return;
-    if (!$('files-menu').hidden) {
-      event.preventDefault();
-      closeFilesMenu();
-    }
-  });
   $('files-name-dialog').addEventListener('cancel', (event) => { if (files.busy) event.preventDefault(); });
   $('files-delete-dialog').addEventListener('cancel', (event) => { if (files.busy) event.preventDefault(); });
   $('files-dest-dialog').addEventListener('cancel', (event) => { if (files.busy) event.preventDefault(); });
   $('files-host-dialog').addEventListener('cancel', (event) => { if (files.configBusy) event.preventDefault(); });
+  if ($('rollback-dialog')) $('rollback-dialog').addEventListener('cancel', (event) => { if (busy) event.preventDefault(); });
+  if ($('ps5-upgrade-dialog')) $('ps5-upgrade-dialog').addEventListener('cancel', (event) => { if (ps5Busy) event.preventDefault(); });
+  if ($('nas-dialog')) $('nas-dialog').addEventListener('cancel', (event) => { if (nas.busy) event.preventDefault(); });
   if ($('nas-install-dialog')) $('nas-install-dialog').addEventListener('cancel', (event) => { if (nasInstall.busy) event.preventDefault(); });
+  if ($('backup-nas-dialog')) $('backup-nas-dialog').addEventListener('cancel', (event) => { if (files.busy) event.preventDefault(); });
+  if ($('migrate-dialog')) $('migrate-dialog').addEventListener('cancel', (event) => { if (libraryMigrate.busy) event.preventDefault(); });
+  if ($('uninstall-dialog')) $('uninstall-dialog').addEventListener('cancel', (event) => { if (libraryUninstall.busy) event.preventDefault(); });
+  if ($('cheats-delete-dialog')) $('cheats-delete-dialog').addEventListener('cancel', (event) => { if (cheatsState.busy) event.preventDefault(); });
+  if ($('saves-restore-dialog')) $('saves-restore-dialog').addEventListener('cancel', (event) => { if (savesState.busy) event.preventDefault(); });
+  if ($('saves-copy-dialog')) $('saves-copy-dialog').addEventListener('cancel', (event) => { if (savesState.busy) event.preventDefault(); });
+  if ($('saves-delete-dialog')) $('saves-delete-dialog').addEventListener('cancel', (event) => { if (savesState.busy) event.preventDefault(); });
   $('files-delete-dialog').addEventListener('close', () => { files.deleteTarget = null; });
   $('files-overwrite-dialog').addEventListener('close', () => {
     if (!filesOverwritePending) return;
@@ -287,6 +333,7 @@ function bindEvents() {
     dialog.addEventListener('keydown', (event) => trapDialogFocus(event, dialog));
     dialog.addEventListener('click', (event) => {
       if (event.target !== dialog) return;
+      if (dialog === $('rollback-dialog') && busy) return;
       if (dialog === $('repo-edit-dialog') && repoBusy) return;
       if (dialog === $('repo-delete-dialog') && repoBusy) return;
       if (dialog === $('repo-upload-dialog') && uploading) return;
@@ -295,10 +342,14 @@ function bindEvents() {
       if (dialog === $('ps5-shutdown-dialog') && ps5Busy) return;
       if (dialog === $('ps5-kill-dialog') && ps5Busy) return;
       if (dialog === $('ps5-autoload-dialog') && ps5Busy) return;
+      if (dialog === $('ps5-upgrade-dialog') && ps5Busy) return;
       if (dialog === $('files-name-dialog') && files.busy) return;
       if (dialog === $('files-delete-dialog') && files.busy) return;
       if (dialog === $('files-dest-dialog') && files.busy) return;
       if (dialog === $('files-host-dialog') && files.configBusy) return;
+      if (dialog === $('backup-nas-dialog') && files.busy) return;
+      if (dialog === $('migrate-dialog') && libraryMigrate.busy) return;
+      if (dialog === $('uninstall-dialog') && libraryUninstall.busy) return;
       if (dialog === $('nas-install-dialog') && nasInstall.busy) return;
       if (dialog === $('nas-dialog') && nas.busy) return;
       if (dialog === $('cheats-delete-dialog') && cheatsState.busy) return;
@@ -306,6 +357,21 @@ function bindEvents() {
       if (dialog === $('saves-copy-dialog') && savesState.busy) return;
       if (dialog === $('saves-delete-dialog') && savesState.busy) return;
       dialog.close();
+    });
+  }
+
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (!authenticated) return;
+      if (document.hidden) {
+        stopOverviewAutoRefresh();
+        stopSavesPolling();
+        return;
+      }
+      if (currentSection === 'overview') startOverviewAutoRefresh({ immediate: true });
+      if (currentSection === 'saves') refreshSavesJobs();
+      if (currentSection === 'files') ensureFilesPolling();
+      refreshState();
     });
   }
 

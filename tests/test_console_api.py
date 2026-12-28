@@ -192,7 +192,9 @@ class ConsoleAPITests(unittest.TestCase):
         self.api.game_services = Services()
         self.api.files.host = '127.0.0.1'
         plan = {'kind': 'archive', 'path': '/games/CUSA12345.rar', 'title_hint': 'CUSA12345'}
-        with (mock.patch('api_console.plan_sources', return_value=plan) as planner,
+        with (mock.patch.object(self.api.nas, 'get', return_value={'protocol': 'ftp'}),
+              mock.patch('api_console.client_for'),
+              mock.patch('api_console.plan_sources', return_value=plan) as planner,
               mock.patch.object(self.api.transfers, 'start_extract', return_value={'id': 'job'}) as start):
             body, headers = json_body({'id': 'nas-id', 'paths': ['/games/CUSA12345.rar'],
                                        'dest': '/data', 'auto_register': True})
@@ -267,7 +269,9 @@ class ConsoleAPITests(unittest.TestCase):
         started['start_extract'].assert_not_called()
 
     def test_extract_error_for_other_sources_points_to_install(self):
-        with mock.patch('api_console.plan_sources', return_value={'kind': 'package', 'path': '/a.pkg'}):
+        with (mock.patch.object(self.api.nas, 'get', return_value={'protocol': 'ftp'}),
+              mock.patch('api_console.client_for'),
+              mock.patch('api_console.plan_sources', return_value={'kind': 'package', 'path': '/a.pkg'})):
             data, headers = json_body({'id': 'nope', 'paths': ['/a.pkg'], 'dest': '/data'})
             handler = StubHandler('/api/nas/extract', data, headers)
             self.api.handle_post(handler, '/api/nas/extract')
@@ -378,7 +382,9 @@ class ConsoleAPITests(unittest.TestCase):
             '/g/a.rar': {'kind': 'archive', 'path': '/g/a.rar', 'title_hint': 'PPSA00001', 'cheats': ['/g/a cheat.zip']},
         }
         try:
-            with (mock.patch('api_console.plan_sources', side_effect=lambda client, paths: plans[paths[0]]),
+            with (mock.patch.object(self.api.nas, 'get', return_value={'protocol': 'ftp'}),
+                  mock.patch('api_console.client_for'),
+                  mock.patch('api_console.plan_sources', side_effect=lambda client, paths: plans[paths[0]]),
                   mock.patch.object(self.api.transfers, 'start_extracts',
                                     return_value=[{'id': 'e1'}, {'id': 'e2'}]) as start_many):
                 data, headers = json_body({
@@ -512,6 +518,21 @@ class ConsoleAPITests(unittest.TestCase):
                                        auto={'enabled': False, 'schedule': 'off'})
             self.api.saves_auto.config_changed()
             self.api.nas.delete(saved_nas['id'])
+
+    def test_installed_title_ids_unpacks_dict_response(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        services = SimpleNamespace(installed=lambda host: {'titles': [{'title_id': 'cusa00900'}, 'bad-entry', {'title': 'PPSA56789'}]})
+        with mock.patch.object(self.api.library, 'scan', return_value={'games': [{'title': 'ppsa01234'}]}), \
+                mock.patch.object(self.api, 'game_services', services), \
+                mock.patch.object(self.api, '_save_host', return_value='192.0.2.5'):
+            self.assertEqual(self.api._installed_title_ids(), {'PPSA01234', 'CUSA00900', 'PPSA56789'})
+
+    def test_nas_extract_returns_404_for_missing_nas_id(self):
+        body, headers = json_body({'nas_id': 'nonexistent-nas', 'paths': ['/games/demo.rar'], 'dest': '/data/games'})
+        handler = StubHandler('/api/nas/extract', body, headers)
+        self.assertTrue(self.api.handle_post(handler, '/api/nas/extract'))
+        self.assertEqual(handler.status, 404)
 
 
 if __name__ == '__main__':

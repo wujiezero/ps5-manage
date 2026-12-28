@@ -186,14 +186,26 @@ def parse_cheat_zip(source, title=None, version=None, max_zip_bytes=16 << 20,
     if len(infos) > max_files:
         warnings.append('作弊文件数量超过上限，剩余条目未读取')
         infos = infos[:max_files]
+    remaining = max_zip_bytes
     for info in infos:
         if info.is_dir() or info.file_size > max_member_bytes:
             warnings.append(f'忽略超过大小上限或目录条目：{info.filename}')
             continue
+        if remaining <= 0:
+            warnings.append('作弊文件解压总大小超过上限，剩余条目未读取')
+            break
+        cap = min(max_member_bytes, remaining)
         try:
-            entries.append((info.filename, archive.read(info)))
+            with archive.open(info, 'r') as member:
+                data = member.read(cap + 1)
         except (OSError, RuntimeError, zipfile.BadZipFile):
             warnings.append(f'无法读取作弊文件：{info.filename}')
+            continue
+        if len(data) > cap:
+            warnings.append(f'忽略超过大小上限的条目：{info.filename}')
+            continue
+        remaining -= len(data)
+        entries.append((info.filename, data))
     result = parse_cheat_files(entries, title=title, version=version,
                                max_files=max_files, max_bytes=max_zip_bytes)
     result['warnings'] = warnings + result['warnings']
@@ -341,19 +353,23 @@ class GameServices:
         except (sqlite3.Error, OSError) as exc:
             logging.debug('app.db read failed: %s', exc)
             return None
-        additions = []
         known = {t['title'] for t in listed}
-        seen = set()
+        best_names = {}
         for title_id, name in rows:
-            if not isinstance(title_id, str) or title_id in seen or title_id in known:
+            if not isinstance(title_id, str) or title_id in known:
                 continue
             if not APP_TITLE.fullmatch(title_id) or title_id.startswith('NPXS'):
                 continue
             if title_id not in missing_dirs:
                 continue
-            seen.add(title_id)
-            additions.append({'title': title_id, 'name': str(name or title_id), 'origin': 'pkg',
-                              'source': '', 'image_backed': False, 'system': False})
+            cleaned = str(name).strip() if name else ''
+            if title_id not in best_names or (not best_names[title_id] and cleaned):
+                best_names[title_id] = cleaned
+        additions = [
+            {'title': title_id, 'name': cleaned or title_id, 'origin': 'pkg',
+             'source': '', 'image_backed': False, 'system': False}
+            for title_id, cleaned in best_names.items()
+        ]
         with self._appdb_lock:
             if len(self._appdb_cache) > 16:
                 self._appdb_cache.clear()
@@ -472,7 +488,7 @@ class GameServices:
                     poll_failures += 1
                     if poll_failures <= 5:
                         if self.poll_interval:
-                            if cancel is not None:
+                            if cancel is not None and not cancel.is_set():
                                 cancel.wait(self.poll_interval)
                             else:
                                 time.sleep(self.poll_interval)
@@ -526,7 +542,7 @@ class GameServices:
                 self._cancel_job(host)
                 return {'state': 'failed', 'error_code': 'timeout', 'error': '安装超时，已请求主机停止'}
             if self.poll_interval:
-                if cancel is not None:
+                if cancel is not None and not cancel.is_set():
                     cancel.wait(self.poll_interval)
                 else:
                     time.sleep(self.poll_interval)

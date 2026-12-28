@@ -56,6 +56,7 @@ class ConsoleAPI:
                             getattr(settings, 'secret_key_path', None))
         self.nas_probe_lock = threading.Lock()
         self.nas_probing = set()
+        self.nas_probe_after = {}
         self.usbnet = UsbnetClient(candidates=self._usbnet_candidates)
         self.files.usbnet = self.usbnet
         self.game_services = GameServices(self.usbnet)
@@ -369,7 +370,7 @@ class ConsoleAPI:
         except (ValueError, FileNotFoundError) as exc:
             handler.send_body(404, {'error': str(exc)})
             return
-        if handler.headers.get('If-None-Match') == etag:
+        if _etag_matches(handler.headers.get('If-None-Match'), etag):
             handler.send_body(304, b'', ctype=ctype, cache='private, max-age=86400', etag=etag)
             return
         handler.send_body(200, data, ctype=ctype, cache='private, max-age=86400', etag=etag)
@@ -421,6 +422,8 @@ class ConsoleAPI:
 
     def _queue_unchecked_nas_probes(self, connections):
         """Start one background write probe per connection that has none yet."""
+        import time
+        now = time.monotonic()
         for item in connections:
             if item.get('write_checked'):
                 continue
@@ -428,13 +431,19 @@ class ConsoleAPI:
             if not ident:
                 continue
             with self.nas_probe_lock:
-                if ident in self.nas_probing:
+                if ident in self.nas_probing or now < self.nas_probe_after.get(ident, 0.0):
                     continue
                 self.nas_probing.add(ident)
 
             def run(nas_id=ident):
                 try:
-                    self._probe_nas(nas_id)
+                    result = self._probe_nas(nas_id)
+                    if not result or result.get('write') == 'failed':
+                        with self.nas_probe_lock:
+                            self.nas_probe_after[nas_id] = time.monotonic() + 60.0
+                    else:
+                        with self.nas_probe_lock:
+                            self.nas_probe_after.pop(nas_id, None)
                 finally:
                     with self.nas_probe_lock:
                         self.nas_probing.discard(nas_id)
@@ -515,6 +524,7 @@ class ConsoleAPI:
             raise
         known = int(info.get('size') or 0)
         filename = _basename(target, 'download.bin')
+        headers_sent = False
         try:
             handler.send_response(200)
             handler.send_header('Content-Type', 'application/octet-stream')
@@ -523,19 +533,21 @@ class ConsoleAPI:
             handler.send_header('X-Content-Type-Options', 'nosniff')
             handler.send_header('Content-Length', str(known))
             handler.end_headers()
+            headers_sent = True
             sent = 0
-            try:
-                while True:
-                    chunk = reader.read(CHUNK)
-                    if not chunk:
-                        break
-                    handler.wfile.write(chunk)
-                    sent += len(chunk)
-            except OSError:
-                logging.info('NAS download interrupted by client')
-                handler.close_connection = True
+            while True:
+                chunk = reader.read(CHUNK)
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+                sent += len(chunk)
             if sent != known:
                 handler.close_connection = True
+        except Exception as exc:
+            if not headers_sent:
+                raise
+            logging.info('NAS download interrupted: %s', exc)
+            handler.close_connection = True
         finally:
             try:
                 reader.close()
@@ -569,7 +581,7 @@ class ConsoleAPI:
         except LibraryError as exc:
             handler.send_body(404, {'error': str(exc)})
             return
-        if handler.headers.get('If-None-Match') == etag:
+        if _etag_matches(handler.headers.get('If-None-Match'), etag):
             handler.send_body(304, b'', ctype=ctype, cache='private, max-age=86400', etag=etag)
             return
         handler.send_body(200, data, ctype=ctype, cache='private, max-age=86400', etag=etag)
@@ -595,7 +607,7 @@ class ConsoleAPI:
         except (LibraryError, NasError) as exc:
             handler.send_body(404, {'error': str(exc)})
             return
-        if handler.headers.get('If-None-Match') == etag:
+        if _etag_matches(handler.headers.get('If-None-Match'), etag):
             handler.send_body(304, b'', ctype=ctype, cache='private, max-age=86400', etag=etag)
             return
         handler.send_body(200, data, ctype=ctype, cache='private, max-age=86400', etag=etag)
@@ -645,8 +657,12 @@ class ConsoleAPI:
         host = self._save_host('', required=False)
         if host:
             try:
-                for app in self.game_services.installed(host) or []:
-                    tid = str(app.get('title_id') or '').upper()
+                installed = self.game_services.installed(host) or {}
+                items = installed.get('titles') if isinstance(installed, dict) else installed
+                for app in items or []:
+                    if not isinstance(app, dict):
+                        continue
+                    tid = str(app.get('title') or app.get('title_id') or '').upper()
                     if tid:
                         titles.add(tid)
             except Exception:
@@ -794,29 +810,34 @@ class ConsoleAPI:
             self._fail(handler, exc)
             return True
         length = response.headers.get('Content-Length')
-        handler.send_response(200)
-        handler.send_header('Content-Type', ctype)
-        handler.send_header('Content-Disposition', _disposition(filename))
-        handler.send_header('Cache-Control', 'no-store')
-        handler.send_header('X-Content-Type-Options', 'nosniff')
         known = bool(length and length.isdigit())
-        if known:
-            handler.send_header('Content-Length', length)
-        else:
-            # Without a length the end of the body is the end of the connection.
-            handler.send_header('Connection', 'close')
-        handler.end_headers()
+        headers_sent = False
         sent = 0
         try:
             with response:
+                handler.send_response(200)
+                handler.send_header('Content-Type', ctype)
+                handler.send_header('Content-Disposition', _disposition(filename))
+                handler.send_header('Cache-Control', 'no-store')
+                handler.send_header('X-Content-Type-Options', 'nosniff')
+                if known:
+                    handler.send_header('Content-Length', length)
+                else:
+                    # Without a length the end of the body is the end of the connection.
+                    handler.send_header('Connection', 'close')
+                handler.end_headers()
+                headers_sent = True
                 while True:
                     chunk = response.read(CHUNK)
                     if not chunk:
                         break
                     handler.wfile.write(chunk)
                     sent += len(chunk)
-        except OSError:
-            logging.info('download interrupted by client')
+        except Exception as exc:
+            if not headers_sent:
+                self._fail(handler, exc)
+                return True
+            logging.info('download interrupted: %s', exc)
             handler.close_connection = True
         if known and sent != int(length):
             # A short body cannot be followed by another response on this connection.
@@ -1111,14 +1132,11 @@ class ConsoleAPI:
         auto_register = bool(body.get('auto_register', True))
         host = self._resolve_host(body.get('host'))
         raw_items = body.get('items')
-        try:
-            config = self.nas.get(body.get('id'))
-        except NasError:
-            config = None
+        config = self.nas.get(body.get('id'))
         if isinstance(raw_items, list) and raw_items:
             if len(raw_items) > self.transfers.EXTRACT_BATCH_LIMIT:
                 raise ValueError(f'一次最多选择 {self.transfers.EXTRACT_BATCH_LIMIT} 个要解压安装的压缩包')
-            source_client = client_for(config) if config else None
+            source_client = client_for(config)
             planned = []
             try:
                 for entry in raw_items:
@@ -1136,8 +1154,7 @@ class ConsoleAPI:
                         'cheats': self._chosen_cheats(entry, plan),
                     })
             finally:
-                if source_client is not None:
-                    source_client.close()
+                source_client.close()
             if auto_register:
                 self.game_services.preflight(host)
             jobs = self.transfers.start_extracts(
@@ -1147,12 +1164,11 @@ class ConsoleAPI:
             handler.send_body(200, {'ok': True, 'job': jobs[0], 'jobs': jobs})
             return
         selected = body.get('paths') or ([body.get('path')] if body.get('path') else [])
-        source_client = client_for(config) if config else None
+        source_client = client_for(config)
         try:
             plan = plan_sources(source_client, selected)
         finally:
-            if source_client is not None:
-                source_client.close()
+            source_client.close()
         if plan.get('kind') != 'archive':
             raise ValueError('所选源不是 RAR 分卷；PKG 和已解压的游戏文件夹请用「安装」（/api/nas/install）')
         if auto_register:
@@ -1505,7 +1521,7 @@ class ConsoleAPI:
                     if existing.get('dir'):
                         raise NasError('同名文件夹已存在，不能用文件覆盖', status=409)
                     if not overwrite:
-                        handler.send_body(409, {'error': 'exists'})
+                        handler.send_body(409, {'error': '同名文件已存在', 'code': 'exists'})
                         return True
                 put_file(client, target, chunks(), length)
             finally:
@@ -1540,6 +1556,10 @@ class ConsoleAPI:
             handler.send_body(413, {'error': '金手指 ZIP 超过 16 MiB 上限'})
             return True
         data = handler.rfile.read(length)
+        if len(data) != length:
+            handler.close_connection = True
+            handler.send_body(400, {'error': '上传中断：请求内容不完整'})
+            return True
         try:
             title = self._arg(handler, 'title') or None
             parsed = parse_cheat_zip(data, title=title, version=self._arg(handler, 'version') or None)
@@ -1573,6 +1593,10 @@ class ConsoleAPI:
             return True
         filename = urllib.parse.unquote(handler.headers.get('X-Filename', '')) or self._arg(handler, 'filename')
         data = handler.rfile.read(length)
+        if len(data) != length:
+            handler.close_connection = True
+            handler.send_body(400, {'error': '上传中断：请求内容不完整'})
+            return True
         try:
             handler.send_body(200, self.cheats.upload_bytes(filename, data))
         except Exception as exc:
@@ -1601,11 +1625,26 @@ class ConsoleAPI:
             return True
         filename = urllib.parse.unquote(handler.headers.get('X-Filename', '')) or self._arg(handler, 'filename')
         data = handler.rfile.read(length)
+        if len(data) != length:
+            handler.close_connection = True
+            handler.send_body(400, {'error': '上传中断：请求内容不完整'})
+            return True
         try:
             handler.send_body(200, self.profile.save_signin_payload(data, filename=filename or 'np-fake-signin-ps5.elf'))
         except Exception as exc:
             self._fail(handler, exc)
         return True
+
+
+def _etag_matches(header, etag):
+    if not header or not etag:
+        return False
+    target = etag.strip().removeprefix('W/')
+    for raw in header.split(','):
+        token = raw.strip()
+        if token == '*' or token.removeprefix('W/') == target:
+            return True
+    return False
 
 
 def _basename(path, fallback):

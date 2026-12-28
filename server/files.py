@@ -108,15 +108,33 @@ class FileProxy:
             ep = self.usbnet.locate(self.host) if locate else self.usbnet.cached(self.host)
         except Exception:
             return None
-        if not isinstance(ep, dict) or not ep.get('host') or not ep.get('port'):
+        if not isinstance(ep, dict):
+            return None
+        host = ep.get('host')
+        port = ep.get('port')
+        if (not host or not port) and ep.get('base'):
+            parsed = urllib.parse.urlsplit(str(ep['base']))
+            host = host or parsed.hostname
+            port = port or parsed.port or (443 if parsed.scheme == 'https' else 80)
+        if not host or not port:
             return None
         try:
-            addr = ipaddress.IPv4Address(str(ep['host']))
+            addr = ipaddress.IPv4Address(str(host))
         except ValueError:
             return None
         if addr not in self.subnet:
             return None
-        return (str(addr), int(ep['port']))
+        return (str(addr), int(port))
+
+    def _reset_backend(self, target_host=None):
+        with self.backend_lock:
+            if target_host is not None and self.host != target_host:
+                return
+            self.backend = None
+            self._backend_host = ''
+            self._detected_host = None
+            self._detected_port = None
+            self.backend_at = 0.0
 
     def _active(self):
         """Return the FTP backend when it is the one in use, else None (HTTP)."""
@@ -187,6 +205,7 @@ class FileProxy:
 
     def _call(self, name, *args, **kwargs):
         ftp = self._active()
+        current_host = self.host
         try:
             if ftp is not None:
                 return getattr(ftp, name)(*args, **kwargs)
@@ -195,10 +214,7 @@ class FileProxy:
             # A connection failure may mean the console switched services:
             # detect again on the next call instead of failing for a minute.
             if exc.status is None:
-                self.backend = None
-                self._backend_host = ''
-                self._detected_host = None
-                self._detected_port = None
+                self._reset_backend(current_host)
             raise
 
     # -- addressing --
@@ -206,20 +222,23 @@ class FileProxy:
         host = str(ipaddress.IPv4Address(str(host)))
         if ipaddress.IPv4Address(host) not in self.subnet:
             raise ValueError('只能访问本网段内的主机')
-        self.host = host
-        self.last_error = None
-        self.backend = None
-        self._backend_host = ''
-        self._detected_host = None
-        self._detected_port = None
+        with self.backend_lock:
+            self.host = host
+            self.last_error = None
+            self.backend = None
+            self._backend_host = ''
+            self._detected_host = None
+            self._detected_port = None
+            self.backend_at = 0.0
         return self.info()
 
     def base(self):
-        if not self.host:
-            raise FileServiceError('还没有选择 PS5 主机')
-        if self._backend_host == self.host:
-            return f'http://{self._detected_host or self.host}:{self._detected_port or self.port}'
-        return f'http://{self.host}:{self.port}'
+        with self.backend_lock:
+            if not self.host:
+                raise FileServiceError('还没有选择 PS5 主机')
+            if self._backend_host == self.host:
+                return f'http://{self._detected_host or self.host}:{self._detected_port or self.port}'
+            return f'http://{self.host}:{self.port}'
 
     def info(self):
         result = {'configured': bool(self.host),
@@ -363,13 +382,18 @@ class FileProxy:
         target = _join(directory, filename)
         _check_path(target, allow_root=False)
         ftp = self._active()
-        if ftp is not None:
+        try:
+            if ftp is not None:
+                if offset:
+                    return ftp.upload(target, chunks, length, overwrite=overwrite, offset=offset)
+                return ftp.upload(target, chunks, length, overwrite=overwrite)
             if offset:
-                return ftp.upload(target, chunks, length, overwrite=overwrite, offset=offset)
-            return ftp.upload(target, chunks, length, overwrite=overwrite)
-        if offset:
-            raise FileServiceError('PS5 的 HTTP 文件服务不支持续传')
-        return self._http_upload(target, chunks, length, overwrite, client)
+                raise FileServiceError('PS5 的 HTTP 文件服务不支持续传')
+            return self._http_upload(target, chunks, length, overwrite, client)
+        except FileServiceError as exc:
+            if exc.status is None:
+                self._reset_backend()
+            raise
 
     # -- HTTP backend (tom-ps5-usbnet /fs/*) --
     def _http_volumes(self):

@@ -15,7 +15,6 @@ import datetime
 import hashlib
 import json
 import logging
-import os
 import re
 import threading
 import time
@@ -49,13 +48,35 @@ def _headers(url):
     return headers
 
 
+class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != 'https':
+            raise urllib.error.HTTPError(req.full_url, code, '拒绝跳转到非 HTTPS 地址', headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _open(request, timeout):
     """Default opener: the upstream lives on the internet, so it may use the proxy."""
-    return netproxy.opener().open(request, timeout=timeout)
+    return netproxy.opener(redirect=_HttpsOnlyRedirect).open(request, timeout=timeout)
 
 
 class PluginUpdateError(RuntimeError):
     pass
+
+
+_PRERELEASE = re.compile(r'[-._]?(alpha|a|beta|b|rc|pre)[._-]?(\d*)', re.IGNORECASE)
+
+
+def _version_key(text):
+    """Comparable key where '1.13-rc2' sorts below '1.13'."""
+    raw = str(text or '').strip()
+    match = _PRERELEASE.search(raw)
+    if match:
+        base = tuple(int(part) for part in re.findall(r'\d+', raw[:match.start()]))
+        stage = {'alpha': 0, 'a': 0, 'beta': 1, 'b': 1, 'pre': 2, 'rc': 3}.get(match.group(1).lower(), 2)
+        num = int(match.group(2)) if match.group(2) else 0
+        return (base, 0, stage, num)
+    return (tuple(int(part) for part in re.findall(r'\d+', raw)), 1, 0, 0)
 
 
 def version_numbers(text):
@@ -64,9 +85,9 @@ def version_numbers(text):
 
 
 def local_is_newer(local, upstream):
-    """True only when the numbers say so; anything uncertain is not 'newer'."""
-    mine, theirs = version_numbers(local), version_numbers(upstream)
-    return bool(mine and theirs) and mine > theirs
+    """True only when the version keys say so; pre-release stays below its final release."""
+    mine, theirs = _version_key(local), _version_key(upstream)
+    return bool(mine[0] and theirs[0]) and mine > theirs
 
 
 def _clean_entry(raw):
@@ -117,11 +138,11 @@ def _owner(item, entry, payloads):
     return None
 
 
-def match_upstream(item, index):
+def match_upstream(item, index, _by_name=None, _sorted_index=None):
     """The upstream entry describing this repository item, or None."""
     filename = str(item.get('filename') or '')
     pinned = item.get('upstream')
-    by_name = {entry['name'].lower(): entry for entry in index}
+    by_name = _by_name if _by_name is not None else {entry['name'].lower(): entry for entry in index}
     if isinstance(pinned, str) and pinned.lower() in by_name:
         return by_name[pinned.lower()]
     checksum = str(item.get('checksum') or '').lower()
@@ -129,7 +150,8 @@ def match_upstream(item, index):
         if entry['filename'] == filename or (checksum and entry['checksum'] == checksum):
             return entry
     # Longest name first: "ftpsrv-drakmor_1.16.elf" is not an "ftpsrv" build.
-    for entry in sorted(index, key=lambda entry: len(entry['name']), reverse=True):
+    ordered = _sorted_index if _sorted_index is not None else sorted(index, key=lambda entry: len(entry['name']), reverse=True)
+    for entry in ordered:
         if _follows_name(filename, entry['name']):
             return entry
     for key in (item.get('name'), item.get('id')):
@@ -181,10 +203,8 @@ class PluginUpdates:
         return document if isinstance(document, dict) else {}
 
     def _save_cache(self, document):
-        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.cache_path.with_name('.' + self.cache_path.name + '.tmp')
-        temporary.write_text(json.dumps(document, ensure_ascii=False) + '\n', encoding='utf-8')
-        os.replace(temporary, self.cache_path)
+        from storage import atomic_write_json
+        atomic_write_json(self.cache_path, document, mode=0o644, trailing_newline=True)
 
     def _fetch(self, url, limit, timeout, progress=None):
         request = urllib.request.Request(url, headers=_headers(url))
@@ -208,7 +228,15 @@ class PluginUpdates:
                         size += len(chunk)
                         progress(size, total)
                     data = b''.join(chunks)
-        except OSError as exc:  # URLError, HTTPError, timeouts are all OSError
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            reason = getattr(exc, 'reason', '') or ''
+            try:
+                exc.close()
+            except Exception:
+                pass
+            raise PluginUpdateError(f'上游返回 HTTP {code}' + (f'（{reason}）' if reason else '')) from exc
+        except OSError as exc:  # URLError, timeouts are OSError
             reason = getattr(exc, 'reason', None) or exc
             raise PluginUpdateError(f'无法连接上游：{reason}{netproxy.hint()}') from exc
         if len(data) > limit:
@@ -265,11 +293,13 @@ class PluginUpdates:
         items, available = {}, 0
         if index:
             payloads = self.repo.catalog()['payloads']
+            by_name = {entry['name'].lower(): entry for entry in index}
+            sorted_index = sorted(index, key=lambda entry: len(entry['name']), reverse=True)
             for item in payloads:
                 filename = item.get('filename')
                 if not isinstance(filename, str):
                     continue
-                entry = match_upstream(item, index)
+                entry = match_upstream(item, index, _by_name=by_name, _sorted_index=sorted_index)
                 if entry is None:
                     continue
                 local_sum = str(item.get('checksum') or '').lower()

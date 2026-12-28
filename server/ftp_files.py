@@ -25,6 +25,7 @@ import urllib.request
 CHUNK = 64 * 1024
 LIST_LIMIT = 5000
 _MOUNT = re.compile(r'(ext|usb)\d+\Z')
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class FtpError(RuntimeError):
@@ -132,8 +133,8 @@ class FtpFiles:
         if not self.space_port:
             return {}
         try:
-            with urllib.request.urlopen(f'http://{self.host}:{self.space_port}/api/space',
-                                        timeout=2) as response:
+            with _NO_PROXY_OPENER.open(f'http://{self.host}:{self.space_port}/api/space',
+                                       timeout=2) as response:
                 document = json.loads(response.read(65536))
         except (OSError, ValueError):
             return {}
@@ -235,11 +236,15 @@ class FtpFiles:
         except ftplib.Error as exc:
             _close(conn)
             raise self._fail(exc, '下载') from exc
-        return _Download(conn, data, size)
+        return _Download(conn, data, size, error=self.error)
 
     def stream_folder(self, path):
-        reader, writer = os.pipe()
         conn = self.connect()
+        try:
+            reader, writer = os.pipe()
+        except OSError:
+            _close(conn)
+            raise
         base = posixpath.basename(path.rstrip('/')) or 'folder'
 
         def produce():
@@ -265,8 +270,21 @@ class FtpFiles:
             finally:
                 _close(conn)
 
-        threading.Thread(target=produce, daemon=True, name='ftp-tar').start()
-        return _Pipe(os.fdopen(reader, 'rb'))
+        try:
+            stream = os.fdopen(reader, 'rb')
+        except OSError:
+            os.close(reader)
+            os.close(writer)
+            _close(conn)
+            raise
+        try:
+            threading.Thread(target=produce, daemon=True, name='ftp-tar').start()
+        except RuntimeError:
+            stream.close()
+            os.close(writer)
+            _close(conn)
+            raise
+        return _Pipe(stream)
 
     # -- mutations --
     def mkdir(self, path):
@@ -319,38 +337,50 @@ class FtpFiles:
         with self.job_lock:
             if self.job_state.get('state') in ('copying', 'moving', 'pending'):
                 raise ValueError('已有复制或移动任务在进行，请稍后再试')
-        conn = self.connect()
+            self.job_state = {'state': 'pending', 'kind': 'move' if move else 'copy',
+                              'done': 0, 'total': None, 'name': posixpath.basename(source)}
+        preflight_ok = False
         try:
-            exists, _, _ = self._stat(conn, source)
-            if not exists:
-                raise self.error('源文件或目录不存在', status=404)
-            if self._stat(conn, target)[0]:
-                raise self.error('目标位置已有同名文件或目录', status=409)
-            if move:
-                try:
-                    conn.rename(source, target)
-                    with self.job_lock:
-                        self.job_state = {'state': 'done', 'kind': 'move', 'percent': 100}
-                    return {'ok': True, 'instant': True}
-                except ftplib.error_perm:
-                    pass   # different volume: fall back to copy + delete
-        except ftplib.Error as exc:
-            raise self._fail(exc, '复制') from exc
+            conn = self.connect()
+            try:
+                exists, _, _ = self._stat(conn, source)
+                if not exists:
+                    raise self.error('源文件或目录不存在', status=404)
+                if self._stat(conn, target)[0]:
+                    raise self.error('目标位置已有同名文件或目录', status=409)
+                if move:
+                    try:
+                        conn.rename(source, target)
+                        with self.job_lock:
+                            self.job_state = {'state': 'done', 'kind': 'move', 'percent': 100}
+                        preflight_ok = True
+                        return {'ok': True, 'instant': True}
+                    except ftplib.error_perm:
+                        pass   # different volume: fall back to copy + delete
+            except ftplib.Error as exc:
+                raise self._fail(exc, '复制') from exc
+            finally:
+                _close(conn)
+            self.cancel_flag.clear()
+            self.samples.clear()
+            with self.job_lock:
+                self.job_state = {'state': 'moving' if move else 'copying',
+                                  'kind': 'move' if move else 'copy',
+                                  'done': 0, 'total': None, 'name': posixpath.basename(source),
+                                  'started': time.time(), 'elapsed': 0, 'speed': 0}
+            threading.Thread(target=self._copy_job, args=(source, target, move), daemon=True,
+                             name='ftp-copy').start()
+            preflight_ok = True
+            return {'ok': True, 'instant': False}
         finally:
-            _close(conn)
-        self.cancel_flag.clear()
-        self.samples.clear()
-        with self.job_lock:
-            self.job_state = {'state': 'moving' if move else 'copying',
-                              'kind': 'move' if move else 'copy',
-                              'done': 0, 'total': None, 'name': posixpath.basename(source),
-                              'started': time.time(), 'elapsed': 0, 'speed': 0}
-        threading.Thread(target=self._copy_job, args=(source, target, move), daemon=True,
-                         name='ftp-copy').start()
-        return {'ok': True, 'instant': False}
+            if not preflight_ok:
+                with self.job_lock:
+                    if self.job_state.get('state') == 'pending':
+                        self.job_state = {'state': 'idle'}
 
     def _copy_job(self, source, target, move):
         reader = writer = None
+        aborted = False
         try:
             reader, writer = self.connect(), self.connect()
             exists, is_dir, size = self._stat(reader, source)
@@ -371,9 +401,12 @@ class FtpFiles:
                     continue
                 incoming = reader.transfercmd('RETR ' + src)
                 outgoing = writer.transfercmd('STOR ' + dst)
+                file_aborted = False
                 try:
                     while True:
                         if self.cancel_flag.is_set():
+                            file_aborted = True
+                            aborted = True
                             break
                         chunk = incoming.recv(CHUNK)
                         if not chunk:
@@ -382,10 +415,17 @@ class FtpFiles:
                         done += len(chunk)
                         self._update(done=done)
                 finally:
-                    incoming.close()
-                    outgoing.close()
-                    reader.voidresp()
-                    writer.voidresp()
+                    for sock in (incoming, outgoing):
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+                    if not file_aborted:
+                        reader.voidresp()
+                        writer.voidresp()
+                if file_aborted:
+                    self._update(state='canceled')
+                    return
             if self.cancel_flag.is_set():
                 self._update(state='canceled')
                 return
@@ -394,11 +434,18 @@ class FtpFiles:
                 FtpFiles.delete(self, source)
             self._update(state='done', done=total, percent=100)
         except (OSError, EOFError, ftplib.Error, RuntimeError) as exc:
+            aborted = True
             self._update(state='failed', error=str(exc)[:200])
         finally:
             for conn in (reader, writer):
                 if conn is not None:
-                    _close(conn)
+                    if aborted:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                    else:
+                        _close(conn)
 
     def _update(self, **fields):
         with self.job_lock:
@@ -411,7 +458,8 @@ class FtpFiles:
             if started:
                 self.job_state['elapsed'] = round(now - started, 1)
             if isinstance(done, int):
-                self.samples.append((now, done))
+                if not self.samples or now - self.samples[-1][0] >= 0.1 or done == total:
+                    self.samples.append((now, done))
                 while len(self.samples) > 2 and now - self.samples[0][0] > 5:
                     self.samples.popleft()
                 first = self.samples[0]
@@ -468,24 +516,11 @@ _MONTHS = {m: i for i, m in enumerate(('Jan Feb Mar Apr May Jun Jul Aug Sep Oct 
 
 # (host, port) -> whether the server resumes uploads; cleared with the process.
 _RESUME = {}
+# (host, port) -> 'mlsd_opts' | 'mlsd' | 'list'; cleared with the process.
+_LIST_MODE = {}
 
 
-def listing(conn, path):
-    """(name, facts) pairs for a folder on any FTP server.
-
-    zftpd speaks MLSD with OPTS MLST; some servers reject OPTS but still do
-    MLSD, and older ones only answer LIST in Unix ls format.
-    """
-    try:
-        return list(conn.mlsd(path, facts=['type', 'size', 'modify']))
-    except ftplib.error_perm as exc:
-        if str(exc)[:3] == '550' and 'param' not in str(exc).lower():
-            raise
-    try:
-        return list(conn.mlsd(path))
-    except ftplib.error_perm as exc:
-        if str(exc)[:3] not in ('500', '501', '502', '504'):
-            raise
+def _list_unix(conn, path):
     lines = []
     conn.retrlines('LIST ' + path, lines.append)
     result = []
@@ -515,6 +550,41 @@ def listing(conn, path):
     return result
 
 
+def listing(conn, path):
+    """(name, facts) pairs for a folder on any FTP server.
+
+    zftpd speaks MLSD with OPTS MLST; some servers reject OPTS but still do
+    MLSD, and older ones only answer LIST in Unix ls format.
+    """
+    key = (getattr(conn, 'host', ''), getattr(conn, 'port', 0))
+    mode = _LIST_MODE.get(key)
+    if mode == 'list':
+        return _list_unix(conn, path)
+    if mode == 'mlsd':
+        return list(conn.mlsd(path))
+    if mode != 'mlsd':
+        try:
+            result = list(conn.mlsd(path, facts=['type', 'size', 'modify']))
+            if key[0]:
+                _LIST_MODE[key] = 'mlsd_opts'
+            return result
+        except ftplib.error_perm as exc:
+            if str(exc)[:3] == '550' and 'param' not in str(exc).lower():
+                raise
+    try:
+        result = list(conn.mlsd(path))
+        if key[0]:
+            _LIST_MODE[key] = 'mlsd'
+        return result
+    except ftplib.error_perm as exc:
+        if str(exc)[:3] not in ('500', '501', '502', '504'):
+            raise
+    result = _list_unix(conn, path)
+    if key[0]:
+        _LIST_MODE[key] = 'list'
+    return result
+
+
 def _close(conn):
     try:
         conn.quit()
@@ -528,15 +598,15 @@ def _close(conn):
 class _Download:
     """File-like RETR stream with the urllib response surface the API layer uses."""
 
-    def __init__(self, conn, data, size):
-        self.conn, self.data = conn, data
+    def __init__(self, conn, data, size, error=TimeoutError):
+        self.conn, self.data, self.error = conn, data, error
         self.headers = {'Content-Length': str(size)} if size is not None else {}
 
     def read(self, size=CHUNK):
         try:
             return self.data.recv(size)
-        except socket.timeout:
-            return b''
+        except socket.timeout as exc:
+            raise self.error('从 PS5 读取文件超时') from exc
 
     def __enter__(self):
         return self
@@ -584,15 +654,16 @@ class _Exact:
 
 class _Body:
     def __init__(self, chunks):
-        self.iterator, self.buffer, self.sent = iter(chunks), b'', 0
+        self.iterator, self.buffer, self.sent = iter(chunks), bytearray(), 0
 
     def read(self, size=CHUNK):
         while len(self.buffer) < size:
             try:
-                self.buffer += next(self.iterator)
+                self.buffer.extend(next(self.iterator))
             except StopIteration:
                 break
-        data, self.buffer = self.buffer[:size], self.buffer[size:]
+        data = bytes(self.buffer[:size])
+        del self.buffer[:size]
         self.sent += len(data)
         return data
 

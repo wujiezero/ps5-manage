@@ -22,7 +22,7 @@ const HOST_UPDATE_STATE_LABELS = { queued: '等待更新', downloading: '正在�
   restarting: '正在重启用户手册服务', verifying: '正在确认服务状态',
   done: '更新完成', rolled_back: '更新未完成，已回滚到原版本', failed: '更新失败' };
 const hostUpdate = { data: null, loading: false, action: '', error: '', timer: null,
-  awaiting: false, deadline: 0, timedOut: false };
+  awaiting: false, deadline: 0, timedOut: false, generation: 0 };
 const PASSWORD_MIN = 10;
 const PASSWORD_SUCCESS = '密码已更新，其它设备上的登录已失效';
 const UPLOAD_MAX = 64 * 1024 * 1024;
@@ -30,6 +30,7 @@ const UPLOAD_EXTENSIONS = ['.elf', '.bin'];
 const REPO_PORT = 8080;
 const ACTIVITY_LIMIT = 200;
 const TOAST_MS = 4000;
+const TOAST_ERROR_MS = 6500;
 const TOAST_MAX = 4;
 const SECTIONS = ['overview', 'policy', 'activity', 'ps5', 'files', 'library', 'cheats', 'saves', 'repository', 'settings'];
 const views = {
@@ -231,18 +232,41 @@ const formatBytes = (value) => {
 };
 const formatLimit = (bytes) => (Number.isFinite(bytes) && bytes > 0 ? formatBytes(bytes).replace(/\.0 /, ' ') : '不限');
 
+function debounce(fn, wait = 180) {
+  let timer = null;
+  const wrapped = (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { timer = null; fn(...args); }, wait);
+  };
+  wrapped.cancel = () => { clearTimeout(timer); timer = null; };
+  return wrapped;
+}
+
 /* ── 网络请求（契约保持不变） ───────────────────────────────────────── */
 
-async function api(path, body, timeoutMs = 15000) {
+async function api(path, body, timeoutMs = 15000, opts = {}) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  const external = opts && opts.signal ? opts.signal : null;
+  let timedOut = false;
+  if (external && external.aborted) {
+    throw Object.assign(new ApiError('请求已取消', 0), { aborted: true });
+  }
+  const onExternalAbort = () => controller.abort();
+  if (external && typeof external.addEventListener === 'function') {
+    external.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
   const headers = { Accept: 'application/json' };
   const options = { credentials: 'same-origin', cache: 'no-store', headers, signal: controller.signal };
   if (body !== undefined) {
     options.method = 'POST';
     headers['Content-Type'] = 'application/json';
     if (path !== '/api/login') {
-      if (!csrf) throw new ApiError('登录验证信息缺失，请重新登录。', 401);
+      if (!csrf) {
+        clearTimeout(timeout);
+        if (external && typeof external.removeEventListener === 'function') external.removeEventListener('abort', onExternalAbort);
+        throw new ApiError('登录验证信息缺失，请重新登录。', 401);
+      }
       headers['X-CSRF-Token'] = csrf;
     }
     options.body = JSON.stringify(body);
@@ -259,9 +283,13 @@ async function api(path, body, timeoutMs = 15000) {
     return data;
   } catch (error) {
     if (error instanceof ApiError) throw error;
-    throw new ApiError(error.name === 'AbortError' ? '连接超时，请检查管理服务后重试。' : '无法连接管理服务，请检查网络后重试。');
+    if (error && error.name === 'AbortError' && !timedOut) {
+      throw Object.assign(new ApiError('请求已取消', 0), { aborted: true });
+    }
+    throw new ApiError(error && error.name === 'AbortError' ? '连接超时，请检查管理服务后重试。' : '无法连接管理服务，请检查网络后重试。');
   } finally {
     clearTimeout(timeout);
+    if (external && typeof external.removeEventListener === 'function') external.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -325,11 +353,42 @@ function toast(message, tone = 'info') {
   close.textContent = '×';
   close.addEventListener('click', () => dismissToast(node));
 
+  const duration = tone === 'error' ? TOAST_ERROR_MS : TOAST_MS;
+  let paused = false;
+  let startedAt = Date.now();
+  let remaining = duration;
+  const schedule = () => {
+    const old = toastTimers.get(node);
+    if (old) clearTimeout(old);
+    if (paused) return;
+    startedAt = Date.now();
+    toastTimers.set(node, setTimeout(() => dismissToast(node), Math.max(800, remaining)));
+  };
+  const pause = () => {
+    if (paused) return;
+    paused = true;
+    remaining -= Date.now() - startedAt;
+    const old = toastTimers.get(node);
+    if (old) clearTimeout(old);
+    toastTimers.delete(node);
+  };
+  const resume = () => {
+    if (!paused) return;
+    paused = false;
+    schedule();
+  };
+  if (typeof node.addEventListener === 'function') {
+    node.addEventListener('mouseenter', pause);
+    node.addEventListener('mouseleave', resume);
+    node.addEventListener('focusin', pause);
+    node.addEventListener('focusout', resume);
+  }
+
   node.append(text, close);
   const existing = Array.from(region.children);
   if (existing.length >= TOAST_MAX) existing.slice(0, existing.length - TOAST_MAX + 1).forEach(dismissToast);
   region.append(node);
-  toastTimers.set(node, setTimeout(() => dismissToast(node), TOAST_MS));
+  schedule();
 }
 
 /* ── 按钮状态（单一入口，重复出现在外壳里的动作保持同步） ───────────── */
@@ -372,7 +431,7 @@ function buttonBusy(target, loading, label) {
 }
 
 function dialogsOpen() {
-  return Boolean(document.querySelector('dialog[open]'));
+  return Boolean(document.querySelector('dialog[open]:not([data-closing="true"])'));
 }
 
 // 显式焦点陷阱：不依赖浏览器对 <dialog> 的默认行为，Tab / Shift+Tab 始终在面板内循环。

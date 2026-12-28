@@ -335,6 +335,36 @@ class SavesManagerTests(unittest.TestCase):
         self.assertEqual(rdone['state'], 'failed')
         self.assertIn('不安全路径', rdone['error'])
 
+    def test_restore_skips_safety_snapshot_only_on_no_save_data(self):
+        from unittest import mock
+        import saves_manager
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as zf:
+            zf.writestr('PPSA01342/sdimg_000', b'NEW-DATA')
+        self.nas_fs['/saves-bak'] = None
+        bak_path = '/saves-bak/PPSA01342_10000000_20250101-000002.zip'
+        self.nas_fs[bak_path] = buf.getvalue()
+
+        # 1) Empty console save slot (_NoSaveData) -> restore proceeds
+        with mock.patch.object(self.mgr, '_pack_save_to_zip', side_effect=saves_manager._NoSaveData('empty')):
+            job = self.mgr.start_restore('192.168.1.50', 'nas-rw', bak_path,
+                                         target_user='10000000', safety_backup=True)
+            done = wait_job(self.mgr, job['id'])
+            self.assertEqual(done['state'], 'done')
+            self.assertEqual(self.ftp_fs['/user/home/10000000/savedata_prospero/PPSA01342/sdimg_000'], b'NEW-DATA')
+
+        # 2) Real SaveError / NasError during snapshot -> restore aborts without overwriting
+        self.ftp_fs['/user/home/10000000/savedata_prospero/PPSA01342/sdimg_000'] = b'KEEP-ME'
+        for exc in (saves_manager.SaveError('ftp broken'), saves_manager.NasError('nas down')):
+            with self.subTest(exc=type(exc).__name__), \
+                    mock.patch.object(self.mgr, '_pack_save_to_zip', side_effect=exc):
+                job = self.mgr.start_restore('192.168.1.50', 'nas-rw', bak_path,
+                                             target_user='10000000', safety_backup=True)
+                done = wait_job(self.mgr, job['id'])
+                self.assertEqual(done['state'], 'failed')
+                self.assertEqual(self.ftp_fs['/user/home/10000000/savedata_prospero/PPSA01342/sdimg_000'], b'KEEP-ME')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -29,42 +29,58 @@ def _sha256_file(path):
     return digest.hexdigest()
 
 
+def _etag_matches(header_value, etag):
+    if not header_value:
+        return False
+    for part in header_value.split(','):
+        token = part.strip()
+        if token == '*' or token == etag or (token.startswith('W/') and token[2:] == etag):
+            return True
+    return False
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'PS5PayloadRepo/' + VERSION
     protocol_version = 'HTTP/1.0'
+    IDLE_TIMEOUT = 15
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(self.IDLE_TIMEOUT)
 
     def log_message(self, fmt, *args):
         logging.info('%s %s', self.client_address[0], fmt % args)
 
     def reply(self, status, body=b'', ctype='text/plain; charset=utf-8', extra=None):
         self.send_response(status)
-        if ctype:
-            self.send_header('Content-Type', ctype)
-        self.send_header('Content-Length', str(len(body)))
+        if status != 304:
+            if ctype:
+                self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(body)))
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
-        if self.command != 'HEAD' and body:
+        if status != 304 and self.command != 'HEAD' and body:
             self.wfile.write(body)
 
     def resolve(self):
-        self.server.refresh()
+        allowed, checksums = self.server.snapshot()
         path = urllib.parse.urlsplit(self.path).path
         if path in ('/', '/' + CATALOG):
-            return self.server.root / CATALOG, 'application/json; charset=utf-8', True, ''
+            return self.server.root / CATALOG, 'application/json; charset=utf-8', True, '', checksums
         if not path.startswith('/payloads/'):
-            return None, None, False, ''
+            return None, None, False, '', checksums
         name = urllib.parse.unquote(path[len('/payloads/'):])
         # Only plain names published in the catalog are reachable.
-        if '/' in name or name.startswith('.') or name not in self.server.allowed:
-            return None, None, False, ''
-        return self.server.root / 'payloads' / name, 'application/octet-stream', False, name
+        if '/' in name or name.startswith('.') or name not in allowed:
+            return None, None, False, '', checksums
+        return self.server.root / 'payloads' / name, 'application/octet-stream', False, name, checksums
 
     def do_HEAD(self):
         self.do_GET()
 
     def do_GET(self):
-        target, ctype, is_catalog, name = self.resolve()
+        target, ctype, is_catalog, name, checksums = self.resolve()
         if target is None:
             self.reply(404, b'not found')
             return
@@ -83,10 +99,10 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             self.reply(503, b'catalog temporarily unavailable')
             return
-        checksum = self.server.checksums.get(name, '')
+        checksum = checksums.get(name, '')
         etag = f'"{checksum[:16]}"' if checksum else f'"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
         extra = {'Cache-Control': 'no-cache', 'ETag': etag, 'X-Content-Type-Options': 'nosniff'}
-        if self.headers.get('If-None-Match') == etag:
+        if _etag_matches(self.headers.get('If-None-Match'), etag):
             if stream is not None:
                 stream.close()
             self.reply(304, b'', ctype='', extra=extra)
@@ -104,6 +120,8 @@ class Handler(BaseHTTPRequestHandler):
                     if not chunk:
                         break
                     self.wfile.write(chunk)
+        except OSError:
+            self.close_connection = True
         finally:
             if stream is not None:
                 stream.close()
@@ -111,6 +129,8 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    block_on_close = False
+    SLOTS = 32
 
     def __init__(self, address, root):
         self.root = Path(root)
@@ -118,8 +138,26 @@ class Server(ThreadingHTTPServer):
         self.checksums = {}
         self.stamp = None
         self.lock = threading.RLock()
+        self.slots = threading.BoundedSemaphore(self.SLOTS)
         self.reload()
         super().__init__(address, Handler)
+
+    def process_request(self, request, address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except Exception:
+            self.slots.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self.slots.release()
 
     def reload(self):
         catalog_path = self.root / CATALOG
@@ -131,8 +169,8 @@ class Server(ThreadingHTTPServer):
                           for item in catalog['payloads'] if item.get('filename')}
         self.stamp = stamp
 
-    def refresh(self):
-        """Pick up catalog edits made by the admin service without a restart."""
+    def snapshot(self):
+        """Refresh if needed and return (allowed, checksums) atomically."""
         with self.lock:
             try:
                 stat = (self.root / CATALOG).stat()
@@ -141,6 +179,11 @@ class Server(ThreadingHTTPServer):
                     logging.info('payload catalog reloaded: %d items', len(self.allowed))
             except (OSError, ValueError, KeyError):
                 logging.exception('catalog reload failed; keeping the last good list')
+            return set(self.allowed), dict(self.checksums)
+
+    def refresh(self):
+        """Pick up catalog edits made by the admin service without a restart."""
+        self.snapshot()
 
 
 def main():

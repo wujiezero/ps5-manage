@@ -399,6 +399,18 @@ class GameServicesTests(unittest.TestCase):
         ])
         self.assertTrue(any('传输' in warning and '加载' in warning for warning in result['warnings']))
 
+    def test_cheat_zip_enforces_streaming_decompressed_byte_cap(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr('etaHEN/cheats/json/CUSA12345.json', b'A' * 6000)
+            archive.writestr('etaHEN/cheats/json/CUSA12346.json', b'B' * 6000)
+        # Small max_zip_bytes allows the compressed ZIP itself, while total decompressed bytes exceed it.
+        raw = data.getvalue()
+        self.assertLess(len(raw), 4096)
+        result = parse_cheat_zip(raw, max_zip_bytes=4096, max_member_bytes=8192)
+        self.assertEqual(result['files'], [])
+        self.assertTrue(any('大小上限' in w for w in result['warnings']))
+
 
 class FakeFiles:
     def __init__(self, fail=None):

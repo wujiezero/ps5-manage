@@ -4,19 +4,22 @@ FlowObserver keeps its in-memory ring for the live page and hands every new
 event here. Only facts are stored; names, categories and "allowed now" are
 applied when reading, so they follow later label and whitelist changes.
 
-One connection behind a lock (WAL, synchronous=NORMAL). Rows older than
-retention_days, and anything beyond MAX_ROWS, are deleted at most once an
-hour. A database that cannot be opened or turns out corrupt is renamed
-aside and recreated; history problems are logged and never stop the live
-page or the service.
+One writer connection behind a lock (WAL, synchronous=NORMAL) paired with
+thread-local read-only connections so slow stats/export queries never block
+live polling writes. Rows older than retention_days, and anything beyond
+MAX_ROWS, are deleted at most once an hour. A database that cannot be opened
+or turns out corrupt is renamed aside and recreated; history problems are
+logged and never stop the live page or the service.
 """
 import csv
 import io
 import logging
+import os
 import sqlite3
 import threading
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 MAX_ROWS = 500_000
 PRUNE_EVERY = 3600
@@ -31,7 +34,9 @@ CREATE TABLE IF NOT EXISTS events (
     domain TEXT NOT NULL DEFAULT '', verdict TEXT NOT NULL, local INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
 CREATE INDEX IF NOT EXISTS events_verdict_ts ON events (verdict, ts);
-CREATE INDEX IF NOT EXISTS events_domain ON events (domain);
+CREATE INDEX IF NOT EXISTS events_verdict_id ON events (verdict, id DESC);
+CREATE INDEX IF NOT EXISTS events_ts_verdict ON events (ts, verdict);
+DROP INDEX IF EXISTS events_domain;
 """
 # A grouping key that can be fed straight back into /api/allow.
 TARGET = "CASE WHEN domain != '' THEN 'domain:' || domain ELSE 'ip:' || dst END"
@@ -52,11 +57,26 @@ class History:
         self.conn = None
         self.pruned = 0.0
         self.error = None
+        self._generation = 0
+        self._local = threading.local()
+        self._ro_lock = threading.Lock()
+        self._ro_conns = []
         with self.lock:
             self._open()
 
     # ---- connection ----
+    def _ensure_file_mode(self):
+        if not self.path.exists():
+            fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+        else:
+            try:
+                self.path.chmod(0o600)
+            except OSError:
+                pass
+
     def _connect(self):
+        self._ensure_file_mode()
         conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=5, isolation_level=None)
         conn.execute('PRAGMA journal_mode=WAL')
         conn.execute('PRAGMA synchronous=NORMAL')
@@ -66,11 +86,20 @@ class History:
             raise sqlite3.DatabaseError('quick_check failed')
         return conn
 
+    def _close_ro_all(self):
+        with self._ro_lock:
+            conns, self._ro_conns = self._ro_conns, []
+        for conn in conns:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
     def _open(self):
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.conn = self._connect()
-            self.path.chmod(0o600)
+            self._generation += 1
             self.error = None
         except sqlite3.DatabaseError as exc:
             self._recover(exc)
@@ -81,6 +110,8 @@ class History:
     def _recover(self, exc):
         """Move a broken database aside and start a new one."""
         logging.error('activity history database unusable (%s); starting a new one', exc)
+        self._generation += 1
+        self._close_ro_all()
         if self.conn is not None:
             try:
                 self.conn.close()
@@ -97,14 +128,13 @@ class History:
                     source.unlink(missing_ok=True)
         try:
             self.conn = self._connect()
-            self.path.chmod(0o600)
             self.error = f'活动历史数据库损坏，已改名留存为 {self.path.name}.corrupt-{stamp} 并重建'
         except (sqlite3.Error, OSError) as again:
             self.conn, self.error = None, f'活动历史无法重建：{again}'
             logging.error('%s', self.error)
 
     def _run(self, work, default=None):
-        """Run work(conn) under the lock; on corruption recover once; never raise for writes."""
+        """Run work(conn) under the writer lock; on corruption recover once; never raise."""
         with self.lock:
             if self.conn is None:
                 return default
@@ -117,8 +147,57 @@ class History:
                     logging.warning('activity history unavailable: %s', exc)
                 return default
 
+    def _read_conn(self):
+        gen = self._generation
+        if self.conn is None:
+            return None
+        cached = getattr(self._local, 'conn', None)
+        cached_gen = getattr(self._local, 'gen', -1)
+        if cached is not None and cached_gen == gen:
+            return cached
+        if cached is not None:
+            try:
+                cached.close()
+            except sqlite3.Error:
+                pass
+            self._local.conn = None
+        uri = 'file:' + quote(str(self.path.resolve()), safe='/') + '?mode=ro'
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
+        conn.execute('PRAGMA query_only=ON')
+        conn.execute('PRAGMA busy_timeout=5000')
+        self._local.conn = conn
+        self._local.gen = gen
+        with self._ro_lock:
+            self._ro_conns.append(conn)
+        return conn
+
+    def _run_read(self, work, default=None):
+        """Run a read-only query without blocking the writer lock (WAL snapshot isolation)."""
+        with self.lock:
+            if self.conn is None:
+                return default
+            gen = self._generation
+        try:
+            conn = self._read_conn()
+            if conn is None or getattr(self._local, 'gen', -1) != gen:
+                return self._run(work, default)
+            return work(conn)
+        except sqlite3.DatabaseError as exc:
+            if _corrupt(exc):
+                with self.lock:
+                    if self._generation == gen:
+                        self._recover(exc)
+            else:
+                logging.warning('activity history read unavailable: %s', exc)
+            return default
+        except sqlite3.Error as exc:
+            logging.warning('activity history read failed: %s', exc)
+            return default
+
     def close(self):
         with self.lock:
+            self._generation += 1
+            self._close_ro_all()
             if self.conn is not None:
                 self.conn.close()
                 self.conn = None
@@ -143,24 +222,34 @@ class History:
                 conn.executemany(f'INSERT INTO events ({", ".join(COLUMNS)}) VALUES (?,?,?,?,?,?,?,?,?)', rows)
                 conn.execute('COMMIT')
             except BaseException:
-                conn.execute('ROLLBACK')
+                if conn.in_transaction:
+                    try:
+                        conn.execute('ROLLBACK')
+                    except sqlite3.Error:
+                        pass
                 raise
             return len(rows)
         written = self._run(work, 0)
-        if self.clock() - self.pruned >= PRUNE_EVERY:
+        should_prune = False
+        with self.lock:
+            if self.clock() - self.pruned >= PRUNE_EVERY:
+                self.pruned = self.clock()
+                should_prune = True
+        if should_prune:
             self.prune()
         return written
 
     def prune(self):
-        self.pruned = self.clock()
         cutoff = self.clock() - self.retention
 
         def work(conn):
+            self.pruned = self.clock()
             removed = conn.execute('DELETE FROM events WHERE ts < ?', (cutoff,)).rowcount
             over = conn.execute('SELECT COUNT(*) FROM events').fetchone()[0] - self.max_rows
             if over > 0:
-                removed += conn.execute('DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY id LIMIT ?)',
-                                        (over,)).rowcount
+                removed += conn.execute(
+                    'DELETE FROM events WHERE id <= (SELECT id FROM events ORDER BY id ASC LIMIT 1 OFFSET ?)',
+                    (over - 1,)).rowcount
             return removed
         return self._run(work, 0)
 
@@ -177,7 +266,7 @@ class History:
 
     def recent(self, limit=500):
         """Newest first, for warming the live ring after a restart."""
-        rows = self._run(lambda conn: conn.execute(
+        rows = self._run_read(lambda conn: conn.execute(
             f'SELECT id, {", ".join(COLUMNS)} FROM events ORDER BY id DESC LIMIT ?', (int(limit),)).fetchall(), [])
         return [self._dict(row) for row in rows]
 
@@ -214,7 +303,7 @@ class History:
         if before_id is not None:
             where += (' AND ' if where else ' WHERE ') + 'id < ?'
             args.append(int(before_id))
-        rows = self._run(lambda conn: conn.execute(
+        rows = self._run_read(lambda conn: conn.execute(
             f'SELECT id, {", ".join(COLUMNS)} FROM events{where} ORDER BY id DESC LIMIT ?',
             args + [limit + 1]).fetchall(), [])
         items = [self._dict(row) for row in rows[:limit]]
@@ -240,7 +329,7 @@ class History:
                 "WHERE ts >= ? GROUP BY client ORDER BY COUNT(*) DESC LIMIT 50", (start,)).fetchall()
             total = conn.execute('SELECT COUNT(*), MIN(ts) FROM events').fetchone()
             return per_day, top('blocked'), top('allowed'), clients, total
-        result = self._run(work)
+        result = self._run_read(work)
         if result is None:
             return {'days': days, 'per_day': [], 'top_blocked': [], 'top_allowed': [], 'clients': [],
                     'rows': 0, 'since': None, 'error': self.error}
@@ -258,7 +347,7 @@ class History:
     def export_csv(self, start=None, end=None):
         """CSV text (oldest first, at most MAX_EXPORT rows) and whether it was cut."""
         where, args = self._where(start, end)
-        rows = self._run(lambda conn: conn.execute(
+        rows = self._run_read(lambda conn: conn.execute(
             f'SELECT id, {", ".join(COLUMNS)} FROM events{where} ORDER BY id LIMIT ?',
             args + [MAX_EXPORT + 1]).fetchall(), [])
         out = io.StringIO()
@@ -267,8 +356,8 @@ class History:
         for row in rows[:MAX_EXPORT]:
             item = self._dict(row)
             when = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(item['ts']))
-            # A leading = + - @ would be run as a formula by spreadsheet programs.
+            # A leading formula trigger character would be run as a formula by spreadsheet programs.
             cells = [when, item['kind'], item['client'], item['dst'], item['port'], item['proto'],
                      item['domain'], '允许' if item['verdict'] == 'allowed' else '未放行', '是' if item['local'] else '']
-            writer.writerow(["'" + c if isinstance(c, str) and c[:1] in ('=', '+', '-', '@') else c for c in cells])
+            writer.writerow(["'" + c if isinstance(c, str) and c[:1] in ('=', '+', '-', '@', '\t', '\r') else c for c in cells])
         return out.getvalue(), len(rows) > MAX_EXPORT

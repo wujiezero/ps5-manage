@@ -47,16 +47,48 @@ async function mutate(path, body, action, pendingLabel, successMessage, afterSuc
   schedulePoll();
 }
 
-function saveConfig() {
+async function saveConfig() {
   if (busy || !authenticated || !dirty) return;
   const config = readConfig();
   if (!validate(config)) return;
-  mutate('/api/config', config, 'save', '正在应用…', '配置已保存并应用。', () => {
-    baseline = signature(config);
-    remoteSignature = baseline;
-    dirty = false;
+  stopPolling();
+  busy = true;
+  epoch += 1;
+  const requestEpoch = epoch;
+  actBusy('save', true, '正在应用…');
+  updateControls();
+  let saved = false;
+  try {
+    const result = await api('/api/config', config);
+    if (requestEpoch !== epoch) return;
+    if (result.ok !== true) throw new ApiError('服务未确认操作成功，请刷新状态后检查。');
+    saved = true;
+    toast('配置已保存并应用。', 'success');
+    try {
+      refreshing = true;
+      const data = await api('/api/state');
+      if (requestEpoch === epoch) renderState(data, true);
+    } catch (error) {
+      if (requestEpoch === epoch) {
+        if (error.status === 401) { showLogin(error.message); return; }
+        fillConfig(config);
+        remoteSignature = baseline;
+        toast(`配置已保存并应用，但状态读取失败：${error.message}`, 'info');
+      }
+    } finally {
+      refreshing = false;
+    }
+  } catch (error) {
+    if (requestEpoch !== epoch) return;
+    if (error.status === 401) showLogin(`${error.message}${dirty ? ' 未保存的编辑已暂存。' : ''}`);
+    else toast(error.message, 'error');
+  } finally {
+    busy = false;
+    actBusy('save', false);
+    if (saved) dirty = baseline !== null && signature(readConfig()) !== baseline;
     updateControls();
-  });
+    schedulePoll();
+  }
 }
 
 function openRollbackDialog() {

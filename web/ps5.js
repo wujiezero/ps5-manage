@@ -241,6 +241,7 @@ function ps5Begin(kind, ip, extra = {}) {
   stopPolling();
   ps5Busy = true;
   ps5Action = { kind, ip, ...extra };
+  renderPs5Hosts();
   updateControls();
 }
 
@@ -958,8 +959,8 @@ function syncPs5AutoloadControls(host, values) {
       || (control.dataset.move === 'down' && Number(control.dataset.index) === values.items.length - 1);
   }
   const addSelect = $('ps5-autoload-add-select');
-  addSelect.disabled = locked || addSelect.options.length === 0;
-  $('ps5-autoload-add').disabled = locked || addSelect.options.length === 0;
+  addSelect.disabled = locked || addSelect.options.length === 0 || !addSelect.value;
+  $('ps5-autoload-add').disabled = locked || !addSelect.value;
   const save = $('ps5-autoload-save');
   const saveBusy = Boolean(ps5Action && ps5Action.kind === 'autoload' && ps5Action.ip === host.ip);
   save.disabled = locked || saveBusy || !ps5DraftDirty(host);
@@ -1286,6 +1287,7 @@ async function addPs5Host(ip) {
   ps5Begin('add', ip, { label: `正在添加并探测 ${ip}…` });
   setPs5AddError('');
   const requestEpoch = epoch;
+  let added = false;
   try {
     const result = await api('/api/ps5/add', { ip });
     if (requestEpoch !== epoch) return;
@@ -1294,7 +1296,7 @@ async function addPs5Host(ip) {
     $('ps5-add-ip').value = '';
     const state = result.host && result.host.online ? '在线' : (result.host && result.host.power && result.host.power.state === 'standby' ? '待机中' : '已记住（当前离线）');
     toast(`已保存主机 ${ip}（${state}）。`, 'success');
-    refreshPs5();
+    added = true;
   } catch (error) {
     if (requestEpoch !== epoch) return;
     if (error.status === 401) {
@@ -1305,12 +1307,14 @@ async function addPs5Host(ip) {
   } finally {
     ps5End();
   }
+  if (added && requestEpoch === epoch && authenticated) refreshPs5();
 }
 
 async function forgetPs5Host(ip) {
   if (!authenticated || ps5Busy) return;
   ps5Begin('forget', ip, { label: '正在移除主机记忆…' });
   const requestEpoch = epoch;
+  let removed = false;
   try {
     const result = await api('/api/ps5/forget', { ip });
     if (requestEpoch !== epoch) return;
@@ -1321,7 +1325,7 @@ async function forgetPs5Host(ip) {
       ps5Draft = null;
     }
     toast(`已移除记住的主机 ${ip}。`, 'success');
-    refreshPs5();
+    removed = true;
   } catch (error) {
     if (requestEpoch !== epoch) return;
     if (error.status === 401) {
@@ -1332,6 +1336,7 @@ async function forgetPs5Host(ip) {
   } finally {
     ps5End();
   }
+  if (removed && requestEpoch === epoch && authenticated) refreshPs5();
 }
 
 function submitPs5Add(event) {
@@ -1667,18 +1672,17 @@ function updatePs5Controls() {
   const addInput = $('ps5-add-ip');
   addInput.disabled = !authenticated || ps5Busy;
   const addButton = $('ps5-add-button');
+  const addBusy = Boolean(ps5Action && ps5Action.kind === 'add');
   addButton.disabled = !authenticated || ps5Busy || ps5Loading;
-  addButton.setAttribute('aria-busy', String(Boolean(ps5Action && ps5Action.kind === 'scan')));
+  addButton.setAttribute('aria-busy', String(addBusy));
   const addSpinner = addButton.querySelector('.spinner');
-  if (addSpinner) addSpinner.hidden = !(ps5Action && ps5Action.kind === 'scan');
-
-  renderPs5Hosts();
+  if (addSpinner) addSpinner.hidden = !addBusy;
 
   const host = ps5SelectedHost();
   if (host && !$('ps5-detail').hidden) {
     if (ps5Tab === 'catalog') syncPs5CatalogRows(host);
     else if (ps5Tab === 'running') syncPs5RunningRows(host);
-    else syncPs5AutoloadControls(host, ps5AutoloadValues(host));
+    else if (ps5Tab === 'autoload') syncPs5AutoloadControls(host, ps5AutoloadValues(host));
   } else {
     const enabled = $('ps5-autoload-enabled');
     const save = $('ps5-autoload-save');
@@ -1712,6 +1716,8 @@ function resetPs5Panel() {
   ps5HostErrors.clear();
   for (const timer of ps5PowerPolls.values()) clearTimeout(timer);
   ps5PowerPolls.clear();
+  for (const timer of ps5Timers) clearTimeout(timer);
+  ps5Timers.clear();
   setPs5Error('');
   setPs5AddError('');
   $('ps5-add-ip').value = '';
@@ -1742,21 +1748,39 @@ function ps5CatalogRefreshHook() {
 /* ── PS5 电源：唤醒 / 待机 / 配对 ─────────────────────────────────── */
 
 const ps5PowerPolls = new Map();
+const ps5Timers = new Set();
 let ps5PowerBusy = false;
 
+function schedulePs5Timer(fn, delay) {
+  const reqEpoch = epoch;
+  const timer = setTimeout(() => {
+    ps5Timers.delete(timer);
+    if (!authenticated || reqEpoch !== epoch) return;
+    fn();
+  }, delay);
+  ps5Timers.add(timer);
+  return timer;
+}
+
 async function wakePs5(ip) {
-  if (!authenticated) return;
+  if (!authenticated || ps5Busy || ps5PowerBusy) return;
+  ps5PowerBusy = true;
+  const requestEpoch = epoch;
   try {
     await api('/api/ps5/power/wake', { ip });
+    if (requestEpoch !== epoch) return;
     toast(`正在唤醒 ${ip}，通常需要 20–60 秒。`, 'info');
     watchPs5Power(ip);
     refreshPs5();
   } catch (error) {
+    if (requestEpoch !== epoch) return;
     if (error.status === 401) {
       showLogin(error.message);
       return;
     }
     toast(error.message, 'error');
+  } finally {
+    ps5PowerBusy = false;
   }
 }
 
@@ -1785,7 +1809,7 @@ function watchPs5Power(ip) {
       if (job.state === 'done' || job.state === 'failed') {
         ps5PowerPolls.delete(ip);
         toast(job.state === 'done' ? `${ip}：${job.message || '已唤醒'}` : `${ip} 唤醒失败：${job.error || job.message}`, job.state === 'done' ? 'success' : 'error');
-        setTimeout(() => refreshPs5(), 1500);
+        schedulePs5Timer(() => refreshPs5(), 1500);
         return;
       }
     } catch (error) {
@@ -1814,14 +1838,17 @@ async function confirmPs5Standby() {
   const ip = ps5StandbyIp;
   if (!ip || !authenticated || ps5PowerBusy) return;
   ps5PowerBusy = true;
+  const requestEpoch = epoch;
   $('ps5-standby-cancel').disabled = true;
   buttonBusy('ps5-standby-confirm', true, '发送中…');
   try {
     await api('/api/ps5/power/standby', { ip }, 30000);
+    if (requestEpoch !== epoch) return;
     $('ps5-standby-dialog').close();
     toast(`已让 ${ip} 进入待机。`, 'success');
-    setTimeout(() => refreshPs5(), 6000);
+    schedulePs5Timer(() => refreshPs5(), 6000);
   } catch (error) {
+    if (requestEpoch !== epoch) return;
     if (error.status === 401) {
       $('ps5-standby-dialog').close();
       showLogin(error.message);
@@ -2077,5 +2104,5 @@ function renderRepoPs5Hint() {
 
 function goPs5Updates(ip) {
   if (location.hash !== '#/ps5') location.hash = '#/ps5';
-  setTimeout(() => { if (ps5HostByIp(ip)) openPs5Detail(ip, 'catalog'); }, 60);
+  schedulePs5Timer(() => { if (ps5HostByIp(ip)) openPs5Detail(ip, 'catalog'); }, 60);
 }

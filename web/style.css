@@ -12,11 +12,12 @@
   --line: #e1e7ee;
   --fg: #101d2e;
   --mut: #5c6b7f;
-  --faint: #8a97a8;
+  --faint: #67758a;
   --accent: #0a7c8c;
-  --accent-soft: #dff3f4;
+  --accent-soft: #e2f2f4;
   --accent-fg: #ffffff;
   --danger: #c0362c;
+  --danger-fg: #ffffff;
   --danger-soft: #fdeceb;
   --ok: #14804a;
   --warn: #915600;
@@ -87,11 +88,12 @@
     --line: #253148;
     --fg: #e8eef7;
     --mut: #a4b2c6;
-    --faint: #6d7c94;
+    --faint: #8b9bb0;
     --accent: #2fc4c8;
     --accent-soft: #12343c;
     --accent-fg: #06222a;
     --danger: #ff7b70;
+    --danger-fg: #1c0a0c;
     --danger-soft: #3a1a1c;
     --ok: #4fd08c;
     --warn: #f0b24c;
@@ -139,7 +141,7 @@ body {
   letter-spacing: 0;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
-  font-synthesis: none;
+  font-synthesis-style: none;
   -webkit-tap-highlight-color: transparent;
 }
 
@@ -267,11 +269,8 @@ code {
 .button-danger {
   background: var(--danger);
   border-color: var(--danger);
-  color: #ffffff;
+  color: var(--danger-fg);
   font-weight: 600;
-}
-@media (prefers-color-scheme: dark) {
-  .button-danger { color: #1c0a0c; }
 }
 .button[data-tone="danger"] { color: var(--danger); border-color: var(--danger-line); }
 .button-small { min-height: 32px; padding: 5px 10px; font-size: 0.8125rem; border-radius: var(--radius-sm); }
@@ -305,7 +304,8 @@ code {
 
 fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 
-label { display: block; font-size: 0.875rem; font-weight: 600; color: var(--ink-2); }
+label, .field-label { display: block; font-size: 0.875rem; font-weight: 600; color: var(--ink-2); }
+.field-label { margin-bottom: 7px; }
 
 input, textarea, select {
   min-width: 0;
@@ -352,17 +352,20 @@ input[type="file"]::file-selector-button {
   cursor: pointer;
 }
 
-input[type="checkbox"] {
+input[type="checkbox"],
+input[type="radio"] {
   width: 18px;
   height: 18px;
   min-height: 0;
+  flex: 0 0 auto;
   padding: 0;
   margin: 0;
   accent-color: var(--accent);
   cursor: pointer;
   vertical-align: middle;
 }
-input[type="checkbox"]:disabled { opacity: 0.45; cursor: not-allowed; }
+input[type="checkbox"]:disabled,
+input[type="radio"]:disabled { opacity: 0.45; cursor: not-allowed; }
 
 .field-head {
   display: flex;

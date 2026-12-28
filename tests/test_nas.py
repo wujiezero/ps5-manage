@@ -288,6 +288,24 @@ class WebDavTests(unittest.TestCase):
         with self.assertRaisesRegex(NasError, '密码'):
             client.list('/')
 
+    def test_open_at_range_headers(self):
+        client = WebDavClient(self.config, 5)
+        seen = []
+
+        def fake_request(method, path, headers=None):
+            seen.append((method, path, dict(headers or {})))
+            resp = mock.Mock()
+            resp.status = 206
+            return resp
+
+        with mock.patch.object(client, '_request', side_effect=fake_request):
+            self.assertIsNotNone(client.open_at('/movies/a.bin', 100))
+            self.assertIsNotNone(client.open_at('/movies/a.bin', 100, 199))
+        self.assertEqual(seen, [
+            ('GET', '/movies/a.bin', {'Range': 'bytes=100-'}),
+            ('GET', '/movies/a.bin', {'Range': 'bytes=100-199'}),
+        ])
+
 
 class TransferTests(unittest.TestCase):
     def setUp(self):
@@ -1104,7 +1122,8 @@ class PackageJobTests(unittest.TestCase):
                                'folder': '/games', 'memory': 0},
         }
         self.ps5.volumes = lambda: {'volumes': [{'path': '/data', 'free': 1000}]}
-        with mock.patch.object(manager, 'inspect_archive', side_effect=lambda nid, p: dict(infos[p])):
+        with mock.patch.object(manager, '_inspect_with_client',
+                               side_effect=lambda client, cfg, p, engines, cache=None: dict(infos[p])):
             with self.assertRaisesRegex(ValueError, 'PPSA00001.*冲突'):
                 manager.start_extracts(self.ident, ['/games/a.rar', '/games/dup.rar'], '/data')
             with self.assertRaisesRegex(ValueError, '放不下'):
@@ -1526,7 +1545,7 @@ class FtpHelpersTests(unittest.TestCase):
         response = mock.MagicMock()
         response.__enter__.return_value.read.return_value = body
         conn = mock.Mock()
-        with mock.patch('urllib.request.urlopen', return_value=response), \
+        with mock.patch.object(ftp_files._NO_PROXY_OPENER, 'open', return_value=response), \
                 mock.patch.object(files, 'connect', return_value=conn), \
                 mock.patch.object(files, '_entries', return_value=([{'name': 'ext0', 'path': '/mnt/ext0',
                                                                       'dir': True}], False)):

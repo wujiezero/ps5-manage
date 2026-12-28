@@ -9,6 +9,7 @@ Mirrors the workflow of phantomptr/ps5upload's cheat manager for etaHEN consoles
 - Backs up console cheat files to any connected writable NAS (ZIP snapshot or folder
   mirror) and restores them back onto the console.
 """
+import concurrent.futures
 import io
 import json
 import logging
@@ -383,14 +384,18 @@ class CheatsManager:
                 parsed['game_name'] = entry.get('zh') or entry.get('en') or ''
         return parsed
 
-    def _ensure_dir(self, fmt):
+    def _ensure_dir(self, fmt, made=None):
         for folder in ('/data/etaHEN', CHEAT_ROOT, f'{CHEAT_ROOT}/{fmt}'):
+            if made is not None and folder in made:
+                continue
             try:
                 self.files.mkdir(folder)
             except Exception:
                 pass
+            if made is not None:
+                made.add(folder)
 
-    def write_file(self, fmt, filename, data, overwrite=True):
+    def write_file(self, fmt, filename, data, overwrite=True, made=None):
         """Write one validated cheat file to /data/etaHEN/cheats/<fmt>/<filename>."""
         detected_fmt, clean_name = valid_cheat_filename(filename)
         if fmt and fmt != detected_fmt:
@@ -399,7 +404,7 @@ class CheatsManager:
             raise CheatError('金手指文件内容为空')
         if len(data) > CHEAT_FILE_MAX:
             raise CheatError('单个金手指文件不能超过 4 MiB')
-        self._ensure_dir(detected_fmt)
+        self._ensure_dir(detected_fmt, made=made)
         folder = f'{CHEAT_ROOT}/{detected_fmt}'
         payload = bytes(data)
         self.files.upload(folder, clean_name, iter((payload,)), len(payload), overwrite=overwrite)
@@ -506,10 +511,16 @@ class CheatsManager:
         seen = set()
         entries = []
         failed = []
-        for repo in CHEAT_REPOS:
+        def fetch_one(repo):
             try:
-                rows = self._list_repo(repo)
+                return repo, self._list_repo(repo), None
             except Exception as exc:
+                return repo, None, exc
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(CHEAT_REPOS))) as pool:
+            fetched = list(pool.map(fetch_one, CHEAT_REPOS))
+        for repo, rows, exc in fetched:
+            if exc is not None:
                 logging.info('cheats repo %s fetch failed: %s', repo['id'], exc)
                 failed.append({'id': repo['id'], 'name': repo['name'], 'error': str(exc)[:120]})
                 continue
@@ -559,16 +570,20 @@ class CheatsManager:
         repo_id = str(repo_id or '').strip().lower()
         installed = {str(t).upper() for t in (installed_titles or ()) if t} if installed_titles is not None else None
 
-        # Pre-resolve Chinese names when searching by Chinese text via TitleCatalog.
+        # Pre-resolve Chinese/English names via TitleCatalog.search_ids().
         matched_ids = set()
         if q and self.titles is not None and not _TITLE_RE.fullmatch(q.upper()):
-            for candidate_tid, entry in getattr(self.titles, 'entries', {}).items():
-                if not isinstance(entry, dict):
-                    continue
-                zh = str(entry.get('zh') or '').lower()
-                en = str(entry.get('en') or '').lower()
-                if q in zh or q in en:
-                    matched_ids.add(candidate_tid)
+            search_fn = getattr(self.titles, 'search_ids', None)
+            if callable(search_fn):
+                matched_ids = set(search_fn(q))
+            else:
+                for candidate_tid, entry in getattr(self.titles, 'entries', {}).items():
+                    if not isinstance(entry, dict):
+                        continue
+                    zh = str(entry.get('zh') or '').lower()
+                    en = str(entry.get('en') or '').lower()
+                    if q in zh or q in en:
+                        matched_ids.add(candidate_tid)
 
         out = []
         total_matches = 0
@@ -808,6 +823,7 @@ class CheatsManager:
 
             # Mirror directory restore: read <nas_path>/{json,shn,mc4}/*
             written, warnings = [], []
+            made = set()
             for fmt in CHEAT_FORMATS:
                 sub = posixpath.join(nas_path, fmt)
                 try:
@@ -841,7 +857,7 @@ class CheatsManager:
                     if not buf or len(buf) > CHEAT_FILE_MAX:
                         warnings.append(f'忽略空或过大文件：{name}')
                         continue
-                    res = self.write_file(fmt, clean_name, bytes(buf), overwrite=True)
+                    res = self.write_file(fmt, clean_name, bytes(buf), overwrite=True, made=made)
                     written.append(res['path'])
             if not written:
                 raise CheatError('所选 NAS 目录里没有可恢复的金手指文件')
@@ -859,8 +875,14 @@ class CheatsManager:
         except (zipfile.BadZipFile, OSError) as exc:
             raise CheatError('备份文件不是有效的 ZIP') from exc
         written, warnings = [], []
+        made = set()
+        remaining = CHEAT_ZIP_MAX
         with zf:
-            for info in zf.infolist()[:512]:
+            infos = zf.infolist()
+            if len(infos) > 4096:
+                warnings.append('备份 ZIP 条目超过 4096，仅处理前 4096 项')
+                infos = infos[:4096]
+            for info in infos:
                 if info.is_dir():
                     continue
                 name = info.filename.replace('\\', '/')
@@ -879,11 +901,17 @@ class CheatsManager:
                 if info.file_size > CHEAT_FILE_MAX:
                     warnings.append(f'忽略过大文件：{base}')
                     continue
-                data = zf.read(info)
-                if not data or len(data) > CHEAT_FILE_MAX:
+                if remaining <= 0:
+                    warnings.append('备份 ZIP 解压总大小超过 32 MiB 上限，剩余条目已跳过')
+                    break
+                cap = min(CHEAT_FILE_MAX, remaining)
+                with zf.open(info, 'r') as member:
+                    data = member.read(cap + 1)
+                if not data or len(data) > cap:
                     warnings.append(f'忽略空或过大文件：{base}')
                     continue
-                res = self.write_file(fmt, clean_name, data, overwrite=True)
+                remaining -= len(data)
+                res = self.write_file(fmt, clean_name, data, overwrite=True, made=made)
                 written.append(res['path'])
         if not written:
             raise CheatError('备份 ZIP 中没有可恢复的金手指文件')

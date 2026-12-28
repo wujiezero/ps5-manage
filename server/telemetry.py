@@ -8,6 +8,7 @@ import threading
 import time
 import urllib.parse
 
+import storage
 from titles import extract_id
 from usbnet import UsbnetError
 
@@ -18,6 +19,7 @@ _TITLE_ID = re.compile(
 _PNG = b'\x89PNG\r\n\x1a\n'
 _JPEG = b'\xff\xd8\xff'
 _MAX_COVER = 2 << 20
+_COVER_MISS_TTL = 60.0
 
 
 def _num(value):
@@ -106,6 +108,7 @@ class ConsoleTelemetry:
         self.cache_ttl = float(cache_ttl)
         self.lock = threading.Lock()
         self.cache = {}
+        self._cover_misses = {}
 
     def _parse_cpu(self, hw, temps, power_raw):
         sources = [hw.get('cpu'), temps, power_raw, hw]
@@ -277,9 +280,9 @@ class ConsoleTelemetry:
         try:
             self.covers_dir.mkdir(parents=True, exist_ok=True)
             target = self.covers_dir / f'{title_id}{ext}'
-            tmp = target.with_suffix('.tmp')
-            tmp.write_bytes(data)
-            tmp.replace(target)
+            storage.atomic_write_bytes(target, data, mode=0o600, fsync=False)
+            with self.lock:
+                self._cover_misses.pop(title_id, None)
             return f'/api/ps5/telemetry/cover?title={title_id}'
         except OSError:
             return ''
@@ -292,6 +295,11 @@ class ConsoleTelemetry:
                 existing = self.covers_dir / f'{title_id}{ext}'
                 if existing.is_file():
                     return f'/api/ps5/telemetry/cover?title={title_id}'
+        now = time.monotonic()
+        with self.lock:
+            miss_at = self._cover_misses.get(title_id)
+            if miss_at is not None and now - miss_at < _COVER_MISS_TTL:
+                return ''
         lib_game = self._find_library_game(title_id)
         if lib_game and lib_game.get('path') and self.library is not None and self.covers_dir:
             icon_fn = getattr(self.library, 'icon', None)
@@ -338,6 +346,10 @@ class ConsoleTelemetry:
                     return url
         if lib_game and lib_game.get('has_cover') and lib_game.get('path'):
             return f'/api/library/icon?{urllib.parse.urlencode({"path": lib_game["path"]})}'
+        with self.lock:
+            if len(self._cover_misses) > 256:
+                self._cover_misses.clear()
+            self._cover_misses[title_id] = now
         return ''
 
     def cover(self, title_id):
@@ -410,7 +422,7 @@ class ConsoleTelemetry:
             hw_error = str(exc)[:200]
             logging.debug('telemetry usbnet hw %s failed: %s', ip, exc)
         vols = {}
-        if usbnet_up:
+        if usbnet_up and not (isinstance(hw.get('volumes'), list) and hw['volumes']):
             try:
                 data = self.usbnet.request(ip, 'GET', '/fs/volumes', timeout=3)
                 if isinstance(data, dict):

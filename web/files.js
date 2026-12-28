@@ -181,22 +181,27 @@ function ensureFilesRoute() {
   }
 }
 
+let filesLoadSeq = 0;
+let filesDestSeq = 0;
+
 async function loadFiles({ configureHost = '', manual = false } = {}) {
-  if (!authenticated || files.loading || files.busy) return false;
+  if (!authenticated || files.busy) return false;
+  if (files.loading && !configureHost && !manual) return false;
   if (configureHost) filesInfoRequested = configureHost;
   files.loading = true;
   files.error = '';
   updateFilesControls();
   renderFiles();
   const requestEpoch = epoch;
+  const seq = ++filesLoadSeq;
   try {
     let data = await api('/api/files/info');
-    if (requestEpoch !== epoch) return false;
+    if (requestEpoch !== epoch || seq !== filesLoadSeq) return false;
     let info = normalizeFilesInfo(data);
     const wanted = configureHost || files.requestedHost || filesInfoRequested;
     if (wanted && (!info.configured || info.host !== wanted)) {
       data = await api('/api/files/configure', { host: wanted });
-      if (requestEpoch !== epoch) return false;
+      if (requestEpoch !== epoch || seq !== filesLoadSeq) return false;
       info = normalizeFilesInfo(data);
       if (info.configured && info.host) files.requestedHost = info.host;
     }
@@ -208,12 +213,12 @@ async function loadFiles({ configureHost = '', manual = false } = {}) {
     files.loaded = true;
     if (!info.reachable) return true;
     await loadFilesVolumesAndList();
-    if (requestEpoch !== epoch) return false;
+    if (requestEpoch !== epoch || seq !== filesLoadSeq) return false;
     files.error = '';
     if (manual) toast('文件列表已刷新。', 'success');
     return true;
   } catch (error) {
-    if (requestEpoch !== epoch) return false;
+    if (requestEpoch !== epoch || seq !== filesLoadSeq) return false;
     if (error.status === 401) {
       showLogin(error.message);
       return false;
@@ -222,9 +227,11 @@ async function loadFiles({ configureHost = '', manual = false } = {}) {
     setFilesError(`文件服务读取失败：${error.message}`);
     return false;
   } finally {
-    files.loading = false;
-    updateFilesControls();
-    renderFiles();
+    if (seq === filesLoadSeq) {
+      files.loading = false;
+      updateFilesControls();
+      renderFiles();
+    }
   }
 }
 
@@ -617,7 +624,7 @@ function renderFilesRows() {
     return;
   }
   const entries = filesVisibleEntries();
-  const key = JSON.stringify([files.path, files.filter, entries.map((entry) => [entry.name, entry.dir, entry.size, entry.mtime]), files.busy]);
+  const key = JSON.stringify([files.path, files.filter, entries.map((entry) => [entry.name, entry.dir, entry.size, entry.mtime])]);
   if (key === files.renderedKey) return;
   files.renderedKey = key;
   if (!files.entries.length) {
@@ -1079,6 +1086,8 @@ function renderFilesDestSpace() {
 
 async function loadFilesDest(path) {
   if (!authenticated) return;
+  const seq = ++filesDestSeq;
+  const requestEpoch = epoch;
   files.destPath = path;
   $('files-dest-path').textContent = path || '存储位置';
   renderFilesDestSpace();
@@ -1102,6 +1111,7 @@ async function loadFilesDest(path) {
       return;
     }
     const data = await api(`/api/files/list?path=${encodeURIComponent(path)}`);
+    if (requestEpoch !== epoch || seq !== filesDestSeq) return;
     const entries = normalizeFilesEntries(data, path).entries.filter((entry) => entry.dir);
     const fragment = document.createDocumentFragment();
     if (!entries.length) fragment.append(makeElement('p', 'files-dest-empty', '这里没有子文件夹。'));
@@ -1118,9 +1128,10 @@ async function loadFilesDest(path) {
     }
     list.replaceChildren(fragment);
   } catch (error) {
+    if (requestEpoch !== epoch || seq !== filesDestSeq) return;
     list.replaceChildren(makeElement('p', 'files-dest-empty', error.message));
   } finally {
-    files.destLoading = false;
+    if (seq === filesDestSeq) files.destLoading = false;
   }
 }
 
@@ -1196,33 +1207,49 @@ async function confirmFilesDest() {
 
 async function filesTransfersTick() {
   if (!authenticated || filesPollBusy) return;
-  if (!files.drawer && !files.jobActive && !files.uploading && !nasJobsActive() && !filesTransfersActive()) return;
+  if (!files.drawer && !files.jobActive && !files.uploading && !nasJobsActive() && !filesTransfersActive()) {
+    stopFilesPolling();
+    return;
+  }
   filesPollBusy = true;
   const requestEpoch = epoch;
+  const wantNas = files.drawer || nasJobsActive();
+  const wantTransfers = files.drawer || files.uploading || filesTransfersActive();
+  const wantJob = files.drawer || files.jobActive;
   try {
-    if (files.drawer || nasJobsActive()) {
-      const data = await api('/api/transfers');
-      if (requestEpoch !== epoch) return;
+    const [nasRes, trRes, jobRes] = await Promise.allSettled([
+      wantNas ? api('/api/transfers') : Promise.resolve(null),
+      wantTransfers ? api('/api/files/transfers') : Promise.resolve(null),
+      wantJob ? api('/api/files/job') : Promise.resolve(null)
+    ]);
+    if (requestEpoch !== epoch) return;
+    const errors = [];
+    for (const res of [nasRes, trRes, jobRes]) {
+      if (res.status === 'rejected') {
+        if (res.reason && res.reason.status === 401) {
+          showLogin(res.reason.message);
+          return;
+        }
+        errors.push((res.reason && res.reason.message) || '读取传输状态失败');
+      }
+    }
+    if (wantNas && nasRes.status === 'fulfilled' && nasRes.value) {
       const wasActive = nasJobsActive();
+      const data = nasRes.value;
       nasJobs = Array.isArray(data.jobs) ? data.jobs.filter((job) => job && typeof job === 'object' && job.id) : [];
       if (wasActive && !nasJobsActive()) {
         if (files.mode === 'ps5' && files.path) refreshFilesPage({ manual: false });
         libraryJobsSettled();
       }
     }
-    if (files.drawer || files.uploading || filesTransfersActive()) {
-      const data = await api('/api/files/transfers');
-      if (requestEpoch !== epoch) return;
-      files.transfers = normalizeFilesTransfers(data);
+    if (wantTransfers && trRes.status === 'fulfilled' && trRes.value) {
+      files.transfers = normalizeFilesTransfers(trRes.value);
       for (const item of files.transfers) {
         if (XFER_ACTIVE.has(String(item.state).toLowerCase())) files.clearedTransferKeys.delete(remoteTransferKey(item));
       }
-      files.transfersError = '';
     }
-    if (files.drawer || files.jobActive) {
-      const data = await api('/api/files/job');
-      if (requestEpoch !== epoch) return;
-      const job = normalizeFilesJob(data);
+    if (wantJob && jobRes.status === 'fulfilled' && jobRes.value) {
+      const job = normalizeFilesJob(jobRes.value);
       const terminal = ['idle', 'done', 'failed', 'canceled'].includes(job.state);
       const covered = isFilesJobCoveredByNas(job, nasJobs);
       if (!terminal) files.clearedJobSig = '';
@@ -1244,13 +1271,7 @@ async function filesTransfersTick() {
         }
       }
     }
-  } catch (error) {
-    if (requestEpoch !== epoch) return;
-    if (error.status === 401) {
-      showLogin(error.message);
-      return;
-    }
-    files.transfersError = error.message;
+    files.transfersError = errors.length ? errors[0] : '';
   } finally {
     filesPollBusy = false;
     renderFilesTransfers();
@@ -1260,7 +1281,10 @@ async function filesTransfersTick() {
 }
 
 function ensureFilesPolling() {
-  const should = authenticated && (files.drawer || files.jobActive || files.uploading || nasJobsActive() || filesTransfersActive());
+  const should = authenticated && (
+    files.jobActive || files.uploading || nasJobsActive() || filesTransfersActive()
+    || (files.drawer && currentSection === 'files')
+  );
   if (should && !filesPollTimer) filesPollTimer = setInterval(filesTransfersTick, 1000);
   else if (!should && filesPollTimer) {
     clearInterval(filesPollTimer);
@@ -1754,12 +1778,18 @@ function renderFilesTransfers() {
     // not on every one-second refresh.
     const existing = new Map($$('#files-transfers-list > .xfer').map((node) => [node.dataset.key, node]));
     const nodes = tasks.map((task) => {
+      const sig = JSON.stringify([task.state, task.done, task.total, Math.round(Number(task.speed) || 0), task.note, task.label, task.detail, task.title, task.error, task.canCancel, task.canRetry]);
+      const old = existing.get(task.key);
+      if (old && old.dataset.sig === sig && old.dataset.state === task.state) {
+        return old;
+      }
       const fresh = filesTransferCard(task);
       fresh.dataset.key = task.key;
-      const old = existing.get(task.key);
+      fresh.dataset.sig = sig;
       if (old) {
         old.replaceChildren(...fresh.childNodes);
         old.dataset.state = fresh.dataset.state;
+        old.dataset.sig = sig;
         return old;
       }
       fresh.classList.add('xfer-enter');
@@ -1848,7 +1878,7 @@ function settleFilesOverwrite(choice) {
   const pending = filesOverwritePending;
   if (!pending) return;
   filesOverwritePending = null;
-  if ($('files-overwrite-dialog').open) $('files-overwrite-dialog').close();
+  if ($('files-overwrite-dialog').open) closeDialogNow($('files-overwrite-dialog'));
   pending.onChoice(choice);
 }
 
@@ -1856,7 +1886,8 @@ function askFilesOverwriteSingle(name) {
   return new Promise((resolve) => openFilesOverwrite([name], resolve));
 }
 
-function enqueueFilesUploads(items, { overwrite = new Set(), skip = new Set(), nasId = '', nasDir = '' } = {}) {
+function enqueueFilesUploads(items, { overwrite = new Set(), skip = new Set(), nasId = '', nasDir = '', ps5Dir = '' } = {}) {
+  const targetPs5Dir = nasId ? '' : (ps5Dir || files.path);
   files.uploads = [];
   for (const file of items) {
     const id = ++files.uploadSeq;
@@ -1875,7 +1906,8 @@ function enqueueFilesUploads(items, { overwrite = new Set(), skip = new Set(), n
       file,
       overwrite: overwrite.has(file.name),
       nasId,
-      nasDir
+      nasDir,
+      ps5Dir: targetPs5Dir
     });
   }
   files.drawer = true;
@@ -1900,6 +1932,7 @@ function queueFilesUpload(list) {
     toast('没有可上传的文件。', 'info');
     return;
   }
+  const targetDir = files.path;
   const existing = new Set(files.entries.map((entry) => entry.name));
   const clashes = items.filter((file) => existing.has(file.name));
   if (clashes.length) {
@@ -1908,11 +1941,11 @@ function queueFilesUpload(list) {
       if (choice === 'cancel') return;
       const overwrite = choice === 'overwrite' ? new Set(names) : new Set();
       const skip = choice === 'skip' ? new Set(names) : new Set();
-      enqueueFilesUploads(items, { overwrite, skip });
+      enqueueFilesUploads(items, { overwrite, skip, ps5Dir: targetDir });
     });
     return;
   }
-  enqueueFilesUploads(items);
+  enqueueFilesUploads(items, { ps5Dir: targetDir });
 }
 
 function uploadFilesOne(task) {
@@ -1925,7 +1958,7 @@ function uploadFilesOne(task) {
     let lastBytes = 0;
     const url = task.nasId
       ? `/api/nas/upload?id=${encodeURIComponent(task.nasId)}&path=${encodeURIComponent(task.nasDir)}&overwrite=${task.overwrite ? 'true' : 'false'}`
-      : `/api/files/upload?path=${encodeURIComponent(files.path)}&overwrite=${task.overwrite ? 'true' : 'false'}`;
+      : `/api/files/upload?path=${encodeURIComponent(task.ps5Dir || files.path)}&overwrite=${task.overwrite ? 'true' : 'false'}`;
     xhr.open('POST', url);
     xhr.responseType = 'json';
     xhr.setRequestHeader('X-Filename', encodeURIComponent(task.name));
@@ -2104,6 +2137,15 @@ function openFilesForHost(ip) {
 
 function resetFilesPanel() {
   stopFilesPolling();
+  filesLoadSeq += 1;
+  filesDestSeq += 1;
+  clearTimeout(xferLingerTimer);
+  xferLingerTimer = null;
+  clearTimeout(titleNames.timer);
+  titleNames.timer = null;
+  titleNames.queued.clear();
+  titleNames.folders.clear();
+  titleNames.sentFolders.clear();
   if (files.uploadXhr) {
     try { files.uploadXhr.abort(); } catch { /* ignore */ }
   }

@@ -181,6 +181,36 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(result['pending'])
         self.assertFalse(set(result['pending']) & set(result['titles']))
 
+    def test_search_ids_case_insensitive_and_thread_safe(self):
+        import threading
+        catalog = self.make()
+        catalog.local['PPSA88888'] = {'en': 'Custom Homebrew', 'zh': '自制程序', 'path': '/data/PPSA88888'}
+        self.assertEqual(catalog.search_ids('astro'), {'PPSA21567'})
+        self.assertEqual(catalog.search_ids('宇宙'), {'PPSA21567'})
+        self.assertEqual(catalog.search_ids('HOMeBrEw'), {'PPSA88888'})
+        self.assertEqual(catalog.search_ids('自制'), {'PPSA88888'})
+        self.assertEqual(catalog.search_ids(''), set())
+
+        errors = []
+
+        def writer():
+            for i in range(50):
+                with catalog.read_lock:
+                    catalog.local[f'PPSA7{i:04d}'] = {'en': f'Title {i}', 'zh': '', 'path': f'/d/{i}'}
+
+        def reader():
+            for _ in range(50):
+                try:
+                    catalog.search_ids('title')
+                except Exception as exc:
+                    errors.append(exc)
+
+        t1 = threading.Thread(target=writer)
+        t2 = threading.Thread(target=reader)
+        t1.start(); t2.start()
+        t1.join(5); t2.join(5)
+        self.assertEqual(errors, [])
+
 
 class FakeApp:
     def __init__(self, catalog):

@@ -113,6 +113,16 @@ class ResolveGameTests(unittest.TestCase):
         sfo_meta = {sfo_path: sfo_bytes(TITLE_ID='PLJM12345', APP_VER='01.00', TITLE='JP')}
         self.assertEqual(self.layout.resolve_game(['jp/eboot.bin', sfo_path], sfo_meta)['title'], 'PLJM12345')
 
+    def test_case_insensitive_eboot_and_param_preserve_original_paths(self):
+        param_path = 'MyGame/SCE_SYS/PARAM.JSON'
+        raw = json.dumps({'titleId': 'PPSA01234', 'contentVersion': '01.00',
+                          'localizedParameters': {'defaultLanguage': 'en-US',
+                                                  'en-US': {'titleName': 'Upper Case'}}}).encode('utf-8')
+        result = self.layout.resolve_game(['MyGame/EBOOT.BIN', param_path], {param_path: raw})
+        self.assertEqual(result['root'], 'MyGame')
+        self.assertEqual(result['title'], 'PPSA01234')
+        self.assertEqual(result['name'], 'Upper Case')
+
 
 if __name__ == '__main__':
     unittest.main()

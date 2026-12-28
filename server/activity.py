@@ -3,11 +3,12 @@ import datetime
 import ipaddress
 import json
 import logging
-import os
 from pathlib import Path
 import re
 import threading
 from collections import deque
+
+from storage import atomic_write_json
 
 UNKNOWN = '未识别'
 _TARGET_IP = re.compile(r'ip:(.+)')
@@ -23,10 +24,25 @@ class Classifier:
 
     def __init__(self, path):
         document = json.loads(Path(path).read_text(encoding='utf-8'))
-        self.categories_order = list(document.get('compiled', {}))
+        compiled = document.get('compiled', {})
+        self.categories_order = list(compiled)
         self.suffixes = [(label, tuple(sorted(items, key=len, reverse=True)))
-                         for label, items in document.get('compiled', {}).items()]
+                         for label, items in compiled.items()]
         self.exact = document.get('exact', {})
+        exact_map = {}
+        for label, items in self.exact.items():
+            for item in items:
+                norm = self._normalise(item)
+                if norm:
+                    exact_map.setdefault(norm, label)
+        suffix_map = {}
+        for label, items in self.suffixes:
+            for item in items:
+                norm = self._normalise(item)
+                if norm:
+                    suffix_map.setdefault(norm, label)
+        self._exact_map = exact_map
+        self._suffix_map = suffix_map
 
     def categories(self):
         return self.categories_order + [UNKNOWN]
@@ -41,13 +57,18 @@ class Classifier:
         name = self._normalise(domain)
         if not name:
             return UNKNOWN
-        for label, items in self.exact.items():
-            if name in {self._normalise(item) for item in items}:
-                return label
-        for label, items in self.suffixes:
-            for suffix in items:
-                if name == suffix or name.endswith('.' + suffix):
-                    return label
+        hit = self._exact_map.get(name)
+        if hit is not None:
+            return hit
+        hit = self._suffix_map.get(name)
+        if hit is not None:
+            return hit
+        idx = name.find('.')
+        while idx != -1:
+            hit = self._suffix_map.get(name[idx + 1:])
+            if hit is not None:
+                return hit
+            idx = name.find('.', idx + 1)
         return UNKNOWN
 
 
@@ -99,14 +120,8 @@ class LabelsStore:
             logging.exception('labels file unreadable; starting empty')
             self.data = {}
 
-    def _save(self):
-        temporary = self.path.with_name('.' + self.path.name + '.tmp')
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, 'w') as stream:
-            json.dump(self.data, stream, ensure_ascii=False, indent=1)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, self.path)
+    def _save(self, data=None):
+        atomic_write_json(self.path, self.data if data is None else data, mode=0o600, indent=1)
 
     @staticmethod
     def check_target(target):
@@ -130,23 +145,26 @@ class LabelsStore:
         with self.lock:
             return dict(self.data.get(target, {}))
 
+    def snapshot(self):
+        with self.lock:
+            return {key: dict(value) for key, value in self.data.items()}
+
     def set(self, target, name='', category=''):
         target = self.check_target(target)
         name = (name or '').strip()[:_LABEL_MAX]
         category = (category or '').strip()[:_CATEGORY_MAX]
         with self.lock:
+            updated = {key: dict(value) for key, value in self.data.items()}
             if not name and not category:
-                self.data.pop(target, None)
+                updated.pop(target, None)
             else:
-                entry = self.data.setdefault(target, {})
-                entry['name'] = name
-                entry['category'] = category
-            self._save()
-            return self.get(target)
+                updated[target] = {'name': name, 'category': category}
+            self._save(updated)
+            self.data = updated
+            return dict(self.data.get(target, {}))
 
     def all(self):
-        with self.lock:
-            return {key: dict(value) for key, value in self.data.items()}
+        return self.snapshot()
 
     def replace(self, mapping):
         """Swap in every label from a backup; returns (kept, dropped)."""
@@ -167,8 +185,8 @@ class LabelsStore:
             if name or category:
                 data[key] = {'name': name, 'category': category}
         with self.lock:
+            self._save(data)
             self.data = data
-            self._save()
         return len(data), dropped
 
 
@@ -187,7 +205,7 @@ class FlowObserver:
         self.labels = labels
         self.dns_lookup = dns_lookup
         self.is_allowed = is_allowed
-        self.lan = ipaddress.ip_network(lan)
+        self.lan = ipaddress.ip_network(lan, strict=False)
         self.host_ip = host_ip
         self.clock = clock or (lambda: datetime.datetime.now().timestamp())
         self._max_events = int(max_events)
@@ -244,13 +262,15 @@ class FlowObserver:
         label = self.labels.get('ip:' + flow['dst'])
         if not label and domain:
             label = self.labels.get('domain:' + domain)
-        verdict = 'allowed' if self.is_allowed(flow['dst']) else 'blocked'
+        allowed = bool(self.is_allowed(flow['dst']))
+        verdict = 'allowed' if allowed else 'blocked'
         category = label.get('category') or self.classifier.category(domain or '')
         if category == UNKNOWN and not domain:
             category = '直连 IP'
+        now = self.clock()
         return {
-            'time': datetime.datetime.fromtimestamp(self.clock()).astimezone().isoformat(timespec='seconds'),
-            'epoch': round(self.clock(), 3),
+            'time': datetime.datetime.fromtimestamp(now).astimezone().isoformat(timespec='seconds'),
+            'epoch': round(now, 3),
             'client': flow['src'],
             'dst': flow['dst'],
             'port': flow['dport'],
@@ -264,7 +284,7 @@ class FlowObserver:
             'target': 'ip:' + flow['dst'],
             'kind': 'flow',
             # Accurate for the poll result; snapshot() recomputes it on every read.
-            'allowed_now': bool(self.is_allowed(flow['dst'])),
+            'allowed_now': allowed,
         }
 
     def poll_once(self):
@@ -413,6 +433,10 @@ class FlowObserver:
                 event = self.hydrate(row)
                 event.pop('id', None)
                 self.events.append(event)
+                verdict = event.get('verdict', 'blocked')
+                self.counts[verdict] = self.counts.get(verdict, 0) + 1
+                kind = event.get('kind', 'flow')
+                self.counts_by_kind[kind] = self.counts_by_kind.get(kind, 0) + 1
         return len(rows)
 
     def _interesting(self, flow):
@@ -433,27 +457,36 @@ class FlowObserver:
             return False
         return True
 
-    def _with_labels(self, event):
+    def _with_labels(self, event, labels_map=None):
         """Labels and "allowed now" are applied at read time, so they stay current."""
         merged = dict(event)
         # verdict is historical; allowed_now tells whether the target is allowed
         # by the whitelist right now, so a row can say 已放行 / 已移出白名单.
         if merged.get('kind') == 'service':
             merged['allowed_now'] = True
-        elif merged.get('dst') and self.is_allowed(merged['dst']):
-            merged['allowed_now'] = True
+        elif merged.get('dst'):
+            allowed = bool(self.is_allowed(merged['dst']))
+            if not allowed and self.domain_allowed and merged.get('domain') and not merged.get('local'):
+                try:
+                    allowed = bool(self.domain_allowed(merged['domain']))
+                except Exception:
+                    allowed = False
+            merged['allowed_now'] = allowed
         elif self.domain_allowed and merged.get('domain') and not merged.get('local'):
             try:
                 merged['allowed_now'] = bool(self.domain_allowed(merged['domain']))
             except Exception:
-                merged['allowed_now'] = bool(merged.get('dst') and self.is_allowed(merged['dst']))
-        elif merged.get('dst'):
-            merged['allowed_now'] = bool(self.is_allowed(merged['dst']))
+                merged['allowed_now'] = bool(merged.get('allowed_now'))
         else:
             merged['allowed_now'] = bool(merged.get('allowed_now'))
-        label = self.labels.get(event['target'])
-        if not label and event.get('domain'):
-            label = self.labels.get('domain:' + event['domain'])
+        if labels_map is not None:
+            label = labels_map.get(event['target']) or {}
+            if not label and event.get('domain'):
+                label = labels_map.get('domain:' + event['domain']) or {}
+        else:
+            label = self.labels.get(event['target'])
+            if not label and event.get('domain'):
+                label = self.labels.get('domain:' + event['domain'])
         if not label:
             return merged
         if label.get('name'):
@@ -464,29 +497,35 @@ class FlowObserver:
 
     def snapshot(self, limit=200):
         with self.lock:
-            events = [self._with_labels(item) for item in list(self.events)[:limit]]
+            raw_events = list(self.events)[:limit]
             by_kind = dict(self.counts_by_kind)
-            hints = {
-                'by_kind': by_kind,
-                'gateway_flows': by_kind.get('flow', 0),
-                'service_flows': by_kind.get('service', 0),
-                'dns_events': by_kind.get('dns', 0),
-            }
-            if not hints['gateway_flows'] and hints['service_flows']:
-                hints['message'] = ('只看到访问本机的流量：PS5 的默认网关可能没有指向本机，'
-                                    '把默认网关也改成本机地址后才会记录它的互联网访问。')
-            elif not hints['gateway_flows'] and not hints['service_flows'] and not hints['dns_events']:
-                hints['message'] = ('还没有看到任何流量：请确认 PS5 的主 DNS 指向本机，'
-                                    '并把默认网关也设为本机地址。')
-            return {
-                'events': events,
-                'counts': dict(self.counts),
-                'tracked': len(self.seen),
-                'updated': self.updated,
-                'last_error': self.last_error,
-                'categories': self.classifier.categories(),
-                'hints': hints,
-            }
+            counts = dict(self.counts)
+            tracked = len(self.seen)
+            updated = self.updated
+            last_error = self.last_error
+        labels_map = self.labels.snapshot() if hasattr(self.labels, 'snapshot') else None
+        events = [self._with_labels(item, labels_map=labels_map) for item in raw_events]
+        hints = {
+            'by_kind': by_kind,
+            'gateway_flows': by_kind.get('flow', 0),
+            'service_flows': by_kind.get('service', 0),
+            'dns_events': by_kind.get('dns', 0),
+        }
+        if not hints['gateway_flows'] and hints['service_flows']:
+            hints['message'] = ('只看到访问本机的流量：PS5 的默认网关可能没有指向本机，'
+                                '把默认网关也改成本机地址后才会记录它的互联网访问。')
+        elif not hints['gateway_flows'] and not hints['service_flows'] and not hints['dns_events']:
+            hints['message'] = ('还没有看到任何流量：请确认 PS5 的主 DNS 指向本机，'
+                                '并把默认网关也设为本机地址。')
+        return {
+            'events': events,
+            'counts': counts,
+            'tracked': tracked,
+            'updated': updated,
+            'last_error': last_error,
+            'categories': self.classifier.categories(),
+            'hints': hints,
+        }
 
     def allow_targets(self, targets):
         """Translate selected targets into whitelist additions."""

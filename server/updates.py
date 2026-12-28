@@ -114,9 +114,13 @@ class UpdateManager:
             job = self._read(self.status_path) or None
             job = self._recover_job(job)
             descriptor = self._descriptor()
-            return {'current': VERSION, 'latest': release.get('latest'),
-                    'available': bool(release.get('available')) and bool(release.get('latest'))
-                                 and newer(release['latest'], VERSION) and not release.get('check_error'),
+            latest = release.get('latest')
+            try:
+                is_newer = bool(latest) and newer(latest, VERSION)
+            except ValueError:
+                is_newer = False
+            return {'current': VERSION, 'latest': latest,
+                    'available': bool(release.get('available')) and is_newer and not release.get('check_error'),
                     'checked_at': release.get('checked_at'), 'release_url': release.get('release_url') or RELEASES,
                     'notes': release.get('notes') or '', 'check_error': release.get('check_error') or '',
                     'supported': descriptor is not None,

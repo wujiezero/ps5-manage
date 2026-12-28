@@ -695,7 +695,7 @@
               </div>
               <h3 class="backup-subtitle">按客户端</h3>
               <div class="table-wrap" role="region" aria-label="按客户端统计" tabindex="0">
-                <table class="activity-table stats-clients">
+                <table class="stats-clients">
                   <thead><tr><th scope="col">客户端</th><th scope="col">允许</th><th scope="col">未放行</th><th scope="col">最近</th></tr></thead>
                   <tbody id="stats-clients"></tbody>
                 </table>
@@ -1219,18 +1219,18 @@
             </div>
 
             <div class="segmented cs-tabs" role="tablist" aria-label="金手指视图切换">
-              <button id="cheats-tab-console" class="segment" type="button" role="tab" aria-selected="true" data-cheats-tab="console">主机金手指</button>
-              <button id="cheats-tab-repos" class="segment" type="button" role="tab" aria-selected="false" data-cheats-tab="repos">在线社区库</button>
-              <button id="cheats-tab-nas" class="segment" type="button" role="tab" aria-selected="false" data-cheats-tab="nas">NAS 备份与恢复</button>
+              <button id="cheats-tab-console" class="segment" type="button" role="tab" aria-selected="true" aria-controls="cheats-pane-console" data-cheats-tab="console">主机金手指</button>
+              <button id="cheats-tab-repos" class="segment" type="button" role="tab" aria-selected="false" aria-controls="cheats-pane-repos" data-cheats-tab="repos">在线社区库</button>
+              <button id="cheats-tab-nas" class="segment" type="button" role="tab" aria-selected="false" aria-controls="cheats-pane-nas" data-cheats-tab="nas">NAS 备份与恢复</button>
             </div>
 
             <p id="cheats-error" class="banner banner-error" role="alert" hidden></p>
 
-            <div id="cheats-pane-console" class="cs-pane">
+            <div id="cheats-pane-console" class="cs-pane" role="tabpanel" aria-labelledby="cheats-tab-console">
               <div class="files-toolbar">
                 <label class="files-search" for="cheats-console-search">
                   <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
-                  <input id="cheats-console-search" type="search" placeholder="搜索游戏名、编号或文件名" autocomplete="off" spellcheck="false">
+                  <input id="cheats-console-search" type="search" aria-label="搜索主机金手指" placeholder="搜索游戏名、编号或文件名" autocomplete="off" spellcheck="false">
                 </label>
                 <select id="cheats-console-format" aria-label="按格式筛选">
                   <option value="">全部格式</option>
@@ -1244,11 +1244,11 @@
               </div>
             </div>
 
-            <div id="cheats-pane-repos" class="cs-pane" hidden>
+            <div id="cheats-pane-repos" class="cs-pane" role="tabpanel" aria-labelledby="cheats-tab-repos" hidden>
               <div class="files-toolbar cs-repo-toolbar">
                 <label class="files-search" for="cheats-repo-search">
                   <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
-                  <input id="cheats-repo-search" type="search" placeholder="输入游戏中文/英文名或编号（如 PPSA01342 / CUSA00900）" autocomplete="off" spellcheck="false">
+                  <input id="cheats-repo-search" type="search" aria-label="搜索社区金手指" placeholder="输入游戏中文/英文名或编号（如 PPSA01342 / CUSA00900）" autocomplete="off" spellcheck="false">
                 </label>
                 <select id="cheats-repo-format" aria-label="金手指格式">
                   <option value="">全部格式</option>
@@ -1293,7 +1293,7 @@
               </div>
             </div>
 
-            <div id="cheats-pane-nas" class="cs-pane" hidden>
+            <div id="cheats-pane-nas" class="cs-pane" role="tabpanel" aria-labelledby="cheats-tab-nas" hidden>
               <div class="files-toolbar">
                 <span id="cheats-nas-list-title" class="field-help">查看所选 NAS 路径中的金手指备份。</span>
                 <button id="cheats-nas-refresh" class="button button-secondary button-small" type="button">
@@ -1425,17 +1425,17 @@
             </div>
 
             <div class="segmented cs-tabs" role="tablist" aria-label="存档视图切换">
-              <button id="saves-tab-console" class="segment" type="button" role="tab" aria-selected="true" data-saves-tab="console">主机存档</button>
-              <button id="saves-tab-nas" class="segment" type="button" role="tab" aria-selected="false" data-saves-tab="nas">NAS 存档备份</button>
+              <button id="saves-tab-console" class="segment" type="button" role="tab" aria-selected="true" aria-controls="saves-pane-console" data-saves-tab="console">主机存档</button>
+              <button id="saves-tab-nas" class="segment" type="button" role="tab" aria-selected="false" aria-controls="saves-pane-nas" data-saves-tab="nas">NAS 存档备份</button>
             </div>
 
             <p id="saves-error" class="banner banner-error" role="alert" hidden></p>
 
-            <div id="saves-pane-console" class="cs-pane">
+            <div id="saves-pane-console" class="cs-pane" role="tabpanel" aria-labelledby="saves-tab-console">
               <div class="files-toolbar">
                 <label class="files-search" for="saves-console-search">
                   <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
-                  <input id="saves-console-search" type="search" placeholder="搜索游戏名、游戏编号或用户 ID" autocomplete="off" spellcheck="false">
+                  <input id="saves-console-search" type="search" aria-label="搜索主机存档" placeholder="搜索游戏名、游戏编号或用户 ID" autocomplete="off" spellcheck="false">
                 </label>
                 <select id="saves-user-filter" aria-label="按用户筛选">
                   <option value="">全部用户</option>
@@ -1445,6 +1445,7 @@
                   <option value="ps5">仅 PS5</option>
                   <option value="ps4">仅 PS4</option>
                 </select>
+                <button id="saves-select-all-mobile" class="button button-secondary button-small select-all-mobile" type="button">全选</button>
                 <span id="saves-selected-count" class="field-help"></span>
               </div>
               <div class="table-wrap" role="region" aria-label="主机存档列表" tabindex="0">
@@ -1465,11 +1466,11 @@
               </div>
             </div>
 
-            <div id="saves-pane-nas" class="cs-pane" hidden>
+            <div id="saves-pane-nas" class="cs-pane" role="tabpanel" aria-labelledby="saves-tab-nas" hidden>
               <div class="files-toolbar">
                 <label class="files-search" for="saves-nas-search">
                   <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
-                  <input id="saves-nas-search" type="search" placeholder="搜索 NAS 备份中的游戏名、编号或用户 ID" autocomplete="off" spellcheck="false">
+                  <input id="saves-nas-search" type="search" aria-label="搜索 NAS 存档备份" placeholder="搜索 NAS 备份中的游戏名、编号或用户 ID" autocomplete="off" spellcheck="false">
                 </label>
                 <button id="saves-nas-refresh" class="button button-secondary button-small" type="button">
                   <span class="spinner" aria-hidden="true" hidden></span>
@@ -2560,34 +2561,36 @@
 
   <dialog id="backup-nas-dialog" class="dialog dialog-wide" aria-labelledby="backup-nas-title">
     <div class="sheet-handle" aria-hidden="true"></div>
-    <form id="backup-nas-form" class="dialog-content" novalidate>
-      <header class="card-head">
-        <h2 id="backup-nas-title">备份到 NAS <button class="help-tip" type="button" data-help="nas-backup"></button></h2>
-      </header>
-      <p class="field-help">把 PS5 上的文件夹复制到 NAS。由服务器执行，可以关闭页面；只读，不会改动 PS5 上的文件。</p>
-      <div class="form-grid">
-        <div class="field-group field-full">
-          <span class="field-label">备份来源</span>
-          <div id="backup-nas-sources" class="nas-checks" role="group" aria-label="备份来源"></div>
+    <form id="backup-nas-form" class="dialog-form" novalidate>
+      <div class="dialog-content">
+        <header class="card-head">
+          <h2 id="backup-nas-title">备份到 NAS <button class="help-tip" type="button" data-help="nas-backup"></button></h2>
+        </header>
+        <p class="field-help">把 PS5 上的文件夹复制到 NAS。由服务器执行，可以关闭页面；只读，不会改动 PS5 上的文件。</p>
+        <div class="field-grid">
+          <div class="field-group field-full">
+            <span class="field-label">备份来源</span>
+            <div id="backup-nas-sources" class="nas-checks" role="group" aria-label="备份来源"></div>
+          </div>
+          <div class="field-group">
+            <label for="backup-nas-target">NAS 连接</label>
+            <select id="backup-nas-target"></select>
+          </div>
+          <div class="field-group">
+            <label for="backup-nas-dest">NAS 上的文件夹</label>
+            <input id="backup-nas-dest" type="text" autocomplete="off" spellcheck="false" value="/ps5-backup">
+          </div>
+          <div class="field-group field-full">
+            <label for="backup-nas-mode">方式</label>
+            <select id="backup-nas-mode">
+              <option value="mirror">镜像：固定文件夹，已有且大小相同的文件跳过</option>
+              <option value="snapshot">快照：每次新建「主机/日期时间」文件夹</option>
+            </select>
+          </div>
         </div>
-        <div class="field-group">
-          <label for="backup-nas-target">NAS 连接</label>
-          <select id="backup-nas-target"></select>
-        </div>
-        <div class="field-group">
-          <label for="backup-nas-dest">NAS 上的文件夹</label>
-          <input id="backup-nas-dest" type="text" autocomplete="off" spellcheck="false" value="/ps5-backup">
-        </div>
-        <div class="field-group field-full">
-          <label for="backup-nas-mode">方式</label>
-          <select id="backup-nas-mode">
-            <option value="mirror">镜像：固定文件夹，已有且大小相同的文件跳过</option>
-            <option value="snapshot">快照：每次新建「主机/日期时间」文件夹</option>
-          </select>
-        </div>
+        <p id="backup-nas-note" class="field-help">存档是加密的镜像，绑定这台主机和账号，备份只适合在同一台主机上恢复；本服务不提供恢复。</p>
+        <p id="backup-nas-error" class="field-error" role="alert" hidden></p>
       </div>
-      <p id="backup-nas-note" class="field-help">存档是加密的镜像，绑定这台主机和账号，备份只适合在同一台主机上恢复；本服务不提供恢复。</p>
-      <p id="backup-nas-error" class="field-error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button id="backup-nas-cancel" class="button button-secondary" type="button">取消</button>
         <button id="backup-nas-start" class="button button-primary" type="submit">
@@ -2600,34 +2603,36 @@
 
   <dialog id="migrate-dialog" class="dialog dialog-wide" aria-labelledby="migrate-title">
     <div class="sheet-handle" aria-hidden="true"></div>
-    <form id="migrate-form" class="dialog-content" novalidate>
-      <header class="card-head">
-        <h2 id="migrate-title">迁移游戏 <button class="help-tip" type="button" data-help="migrate"></button></h2>
-      </header>
-      <p class="field-help">在 ShadowMount+ 的扫描路径之间搬运游戏（文件夹或镜像文件），比如内置存储和 M.2 / USB 硬盘之间。跨存储时复制在主机上进行，复制完核对大小再放到位，最后删除原来的那份；同一存储内直接移动。可以关闭页面。</p>
-      <div class="form-grid">
-        <div class="field-group">
-          <label for="migrate-source">从（扫描路径）</label>
-          <select id="migrate-source"></select>
+    <form id="migrate-form" class="dialog-form" novalidate>
+      <div class="dialog-content">
+        <header class="card-head">
+          <h2 id="migrate-title">迁移游戏 <button class="help-tip" type="button" data-help="migrate"></button></h2>
+        </header>
+        <p class="field-help">在 ShadowMount+ 的扫描路径之间搬运游戏（文件夹或镜像文件），比如内置存储和 M.2 / USB 硬盘之间。跨存储时复制在主机上进行，复制完核对大小再放到位，最后删除原来的那份；同一存储内直接移动。可以关闭页面。</p>
+        <div class="field-grid">
+          <div class="field-group">
+            <label for="migrate-source">从（扫描路径）</label>
+            <select id="migrate-source"></select>
+          </div>
+          <div class="field-group">
+            <label for="migrate-target">到（扫描路径）</label>
+            <select id="migrate-target"></select>
+          </div>
+          <div class="field-group field-full">
+            <span class="field-label game-picks-head">
+              <span>游戏</span>
+              <label class="nas-check" for="migrate-all"><input id="migrate-all" type="checkbox"> <span>全选</span></label>
+            </span>
+            <div id="migrate-games" class="game-picks" role="group" aria-label="要迁移的游戏"></div>
+          </div>
         </div>
-        <div class="field-group">
-          <label for="migrate-target">到（扫描路径）</label>
-          <select id="migrate-target"></select>
+        <div class="nas-checks">
+          <label class="nas-check" for="migrate-delete"><input id="migrate-delete" type="checkbox" checked> <span>迁移完成后删除原来的那份</span></label>
+          <label class="nas-check" for="migrate-register"><input id="migrate-register" type="checkbox" checked> <span>在新位置重新注册主屏幕图标（以游戏编号命名的文件夹；镜像由 ShadowMount+ 自动处理）</span></label>
         </div>
-        <div class="field-group field-full">
-          <span class="field-label game-picks-head">
-            <span>游戏</span>
-            <label class="nas-check" for="migrate-all"><input id="migrate-all" type="checkbox"> <span>全选</span></label>
-          </span>
-          <div id="migrate-games" class="game-picks" role="group" aria-label="要迁移的游戏"></div>
-        </div>
+        <p id="migrate-summary" class="field-help" aria-live="polite"></p>
+        <p id="migrate-error" class="field-error" role="alert" hidden></p>
       </div>
-      <div class="nas-checks">
-        <label class="nas-check" for="migrate-delete"><input id="migrate-delete" type="checkbox" checked> <span>迁移完成后删除原来的那份</span></label>
-        <label class="nas-check" for="migrate-register"><input id="migrate-register" type="checkbox" checked> <span>在新位置重新注册主屏幕图标（以游戏编号命名的文件夹；镜像由 ShadowMount+ 自动处理）</span></label>
-      </div>
-      <p id="migrate-summary" class="field-help" aria-live="polite"></p>
-      <p id="migrate-error" class="field-error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button id="migrate-cancel" class="button button-secondary" type="button">取消</button>
         <button id="migrate-start" class="button button-primary" type="submit">
@@ -2640,25 +2645,27 @@
 
   <dialog id="uninstall-dialog" class="dialog dialog-wide" aria-labelledby="uninstall-title">
     <div class="sheet-handle" aria-hidden="true"></div>
-    <form id="uninstall-form" class="dialog-content" novalidate>
-      <header class="card-head">
-        <h2 id="uninstall-title">卸载游戏 <button class="help-tip" type="button" data-help="uninstall"></button></h2>
-      </header>
-      <p class="field-help">移除主屏幕图标，删除游戏文件夹（内置、M.2、USB 硬盘都可以），再清理这个游戏的金手指文件。PKG 安装的游戏由主机自带的卸载程序删除。</p>
-      <div class="field-group field-full">
-        <span class="field-label game-picks-head">
-          <span>游戏</span>
-          <label class="nas-check" for="uninstall-all"><input id="uninstall-all" type="checkbox"> <span>全选</span></label>
-        </span>
-        <div id="uninstall-games" class="game-picks" role="group" aria-label="要卸载的游戏"></div>
+    <form id="uninstall-form" class="dialog-form" novalidate>
+      <div class="dialog-content">
+        <header class="card-head">
+          <h2 id="uninstall-title">卸载游戏 <button class="help-tip" type="button" data-help="uninstall"></button></h2>
+        </header>
+        <p class="field-help">移除主屏幕图标，删除游戏文件夹（内置、M.2、USB 硬盘都可以），再清理这个游戏的金手指文件。PKG 安装的游戏由主机自带的卸载程序删除。</p>
+        <div class="field-group field-full">
+          <span class="field-label game-picks-head">
+            <span>游戏</span>
+            <label class="nas-check" for="uninstall-all"><input id="uninstall-all" type="checkbox"> <span>全选</span></label>
+          </span>
+          <div id="uninstall-games" class="game-picks" role="group" aria-label="要卸载的游戏"></div>
+        </div>
+        <p id="uninstall-engine" class="field-help" aria-live="polite"></p>
+        <div class="nas-checks">
+          <label class="nas-check" for="uninstall-cheats"><input id="uninstall-cheats" type="checkbox" checked> <span>删除这个游戏的金手指文件</span></label>
+          <label class="nas-check" for="uninstall-saves"><input id="uninstall-saves" type="checkbox"> <span>同时删除存档（所有用户，无法恢复）</span></label>
+        </div>
+        <p id="uninstall-summary" class="banner banner-warning" aria-live="polite"></p>
+        <p id="uninstall-error" class="field-error" role="alert" hidden></p>
       </div>
-      <p id="uninstall-engine" class="field-help" aria-live="polite"></p>
-      <div class="nas-checks">
-        <label class="nas-check" for="uninstall-cheats"><input id="uninstall-cheats" type="checkbox" checked> <span>删除这个游戏的金手指文件</span></label>
-        <label class="nas-check" for="uninstall-saves"><input id="uninstall-saves" type="checkbox"> <span>同时删除存档（所有用户，无法恢复）</span></label>
-      </div>
-      <p id="uninstall-summary" class="banner banner-warning" aria-live="polite"></p>
-      <p id="uninstall-error" class="field-error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button id="uninstall-cancel" class="button button-secondary" type="button">取消</button>
         <button id="uninstall-start" class="button button-danger" type="submit">
@@ -2699,7 +2706,7 @@
         <input id="nas-dir-picker-path" class="mono" type="text" autocomplete="off" spellcheck="false" aria-label="当前路径">
         <button id="nas-dir-picker-go" class="button button-secondary button-small" type="button">打开</button>
       </div>
-      <div id="nas-dir-picker-list" class="files-dest-list" role="listbox" aria-label="NAS 子文件夹"></div>
+      <div id="nas-dir-picker-list" class="files-dest-list" role="group" aria-label="NAS 子文件夹"></div>
       <p id="nas-dir-picker-note" class="field-help"></p>
       <p id="nas-dir-picker-error" class="field-error" role="alert" hidden></p>
     </div>
@@ -2722,7 +2729,7 @@
     </div>
   </dialog>
 
-  <dialog id="cheats-delete-dialog" class="dialog" aria-labelledby="cheats-delete-title">
+  <dialog id="cheats-delete-dialog" class="dialog" aria-labelledby="cheats-delete-title" aria-describedby="cheats-delete-desc">
     <div class="sheet-handle" aria-hidden="true"></div>
     <div class="dialog-content">
       <h2 id="cheats-delete-title">删除金手指？</h2>
@@ -2759,22 +2766,24 @@
 
   <dialog id="saves-restore-dialog" class="dialog dialog-wide" aria-labelledby="saves-restore-title">
     <div class="sheet-handle" aria-hidden="true"></div>
-    <form id="saves-restore-form" class="dialog-content" novalidate>
-      <h2 id="saves-restore-title">从 NAS 恢复存档到 PS5</h2>
-      <p id="saves-restore-meta" class="dialog-subtitle"></p>
-      <p class="banner banner-warning">恢复前请务必先在 PS5 上关闭对应游戏，否则游戏退出时可能覆盖刚恢复的存档。</p>
-      <div class="field-group">
-        <label for="saves-restore-user">恢复到目标用户 ID（8 位十六进制）</label>
-        <input id="saves-restore-user" class="mono" type="text" maxlength="8" autocomplete="off" spellcheck="false" list="saves-user-datalist" placeholder="例如 10000000">
-        <datalist id="saves-user-datalist"></datalist>
+    <form id="saves-restore-form" class="dialog-form" novalidate>
+      <div class="dialog-content">
+        <h2 id="saves-restore-title">从 NAS 恢复存档到 PS5</h2>
+        <p id="saves-restore-meta" class="dialog-subtitle"></p>
+        <p class="banner banner-warning">恢复前请务必先在 PS5 上关闭对应游戏，否则游戏退出时可能覆盖刚恢复的存档。</p>
+        <div class="field-group">
+          <label for="saves-restore-user">恢复到目标用户 ID（8 位十六进制）</label>
+          <input id="saves-restore-user" class="mono" type="text" maxlength="8" autocomplete="off" spellcheck="false" list="saves-user-datalist" placeholder="例如 10000000">
+          <datalist id="saves-user-datalist"></datalist>
+        </div>
+        <div class="nas-checks">
+          <label class="nas-check" for="saves-restore-safety">
+            <input id="saves-restore-safety" type="checkbox" checked>
+            <span>恢复前自动把主机当前存档备份到 NAS（生成 *_beforerestore.zip 保护副本）</span>
+          </label>
+        </div>
+        <p id="saves-restore-error" class="field-error" role="alert" hidden></p>
       </div>
-      <div class="nas-checks">
-        <label class="nas-check" for="saves-restore-safety">
-          <input id="saves-restore-safety" type="checkbox" checked>
-          <span>恢复前自动把主机当前存档备份到 NAS（生成 *_beforerestore.zip 保护副本）</span>
-        </label>
-      </div>
-      <p id="saves-restore-error" class="field-error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button id="saves-restore-cancel" class="button button-secondary" type="button">取消</button>
         <button id="saves-restore-confirm" class="button button-primary" type="submit">
@@ -2787,15 +2796,17 @@
 
   <dialog id="saves-copy-dialog" class="dialog" aria-labelledby="saves-copy-title">
     <div class="sheet-handle" aria-hidden="true"></div>
-    <form id="saves-copy-form" class="dialog-content" novalidate>
-      <h2 id="saves-copy-title">跨用户复制存档</h2>
-      <p id="saves-copy-meta" class="dialog-subtitle"></p>
-      <div class="field-group">
-        <label for="saves-copy-user">目标用户 ID（8 位十六进制）</label>
-        <input id="saves-copy-user" class="mono" type="text" maxlength="8" autocomplete="off" spellcheck="false" list="saves-user-datalist" placeholder="例如 10000001">
+    <form id="saves-copy-form" class="dialog-form" novalidate>
+      <div class="dialog-content">
+        <h2 id="saves-copy-title">跨用户复制存档</h2>
+        <p id="saves-copy-meta" class="dialog-subtitle"></p>
+        <div class="field-group">
+          <label for="saves-copy-user">目标用户 ID（8 位十六进制）</label>
+          <input id="saves-copy-user" class="mono" type="text" maxlength="8" autocomplete="off" spellcheck="false" list="saves-user-datalist" placeholder="例如 10000001">
+        </div>
+        <p class="field-help">把存档文件复制到同一台 PS5 的另一个本地用户目录；加密账号存档能否加载取决于主机本地账号绑定情况。</p>
+        <p id="saves-copy-error" class="field-error" role="alert" hidden></p>
       </div>
-      <p class="field-help">把存档文件复制到同一台 PS5 的另一个本地用户目录；加密账号存档能否加载取决于主机本地账号绑定情况。</p>
-      <p id="saves-copy-error" class="field-error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button id="saves-copy-cancel" class="button button-secondary" type="button">取消</button>
         <button id="saves-copy-confirm" class="button button-primary" type="submit">
@@ -2806,7 +2817,7 @@
     </form>
   </dialog>
 
-  <dialog id="saves-delete-dialog" class="dialog" aria-labelledby="saves-delete-title">
+  <dialog id="saves-delete-dialog" class="dialog" aria-labelledby="saves-delete-title" aria-describedby="saves-delete-desc">
     <div class="sheet-handle" aria-hidden="true"></div>
     <div class="dialog-content">
       <h2 id="saves-delete-title">永久删除主机存档？</h2>

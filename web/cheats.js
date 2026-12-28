@@ -41,7 +41,9 @@ async function loadNasDirPicker(path) {
       for (const dir of dirs) {
         const btn = makeElement('button', 'files-dest-item');
         btn.type = 'button';
-        btn.append(makeIcon('i-folder'), makeElement('span', '', dir.name));
+        const folderIcon = makeIcon('i-folder');
+        folderIcon.classList.add('folder');
+        btn.append(folderIcon, makeElement('span', '', dir.name));
         btn.addEventListener('click', () => loadNasDirPicker(dir.path || `${nasDirPicker.path.replace(/\/$/, '')}/${dir.name}`));
         frag.append(btn);
       }
@@ -120,6 +122,34 @@ function populateNasSelect(selectId, preferredId, { requireWritable = false } = 
 
 /* ── 金手指管理 ─────────────────────────────────────────────────────── */
 
+async function downloadZip(url, fallbackName, triggerButton) {
+  if (!authenticated) return;
+  const orig = triggerButton && triggerButton.textContent ? triggerButton.textContent : '';
+  if (triggerButton) {
+    triggerButton.disabled = true;
+    if (triggerButton.querySelector && triggerButton.querySelector('.button-label')) buttonBusy(triggerButton, true, '下载中…');
+    else triggerButton.textContent = '下载中…';
+  }
+  try {
+    const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+    if (!response.ok) {
+      let data = null;
+      try { data = await response.json(); } catch { data = null; }
+      throw new ApiError(data && typeof data.error === 'string' ? data.error : '下载失败，请稍后重试。', response.status);
+    }
+    const blob = await response.blob();
+    saveBlob(blob, backupFilename(response.headers.get('Content-Disposition'), fallbackName));
+  } catch (error) {
+    if (error.status === 401) { showLogin(error.message); return; }
+    toast(error.message || '下载失败。', 'error');
+  } finally {
+    if (triggerButton) {
+      if (triggerButton.querySelector && triggerButton.querySelector('.button-label')) buttonBusy(triggerButton, false, orig || '下载');
+      else { triggerButton.disabled = false; triggerButton.textContent = orig; }
+    }
+  }
+}
+
 const cheatsState = {
   loaded: false,
   loading: false,
@@ -132,6 +162,9 @@ const cheatsState = {
   totalFiles: 0,
   totalBytes: 0,
   installedKeys: new Set(),
+  seq: 0,
+  repoSeq: 0,
+  nasSeq: 0,
   config: { nas_id: '', dest_path: '/ps5-cheats-backup', mode: 'zip', last_backup: null },
   repos: { loaded: false, loading: false, entries: [], total: 0, indexTotal: 0, truncated: false, failed: [], hint: '' },
   nasBackups: { loaded: false, loading: false, nas_id: '', nas_name: '', path: '', backups: [], has_mirror: false, mirror_formats: [] },
@@ -139,6 +172,9 @@ const cheatsState = {
 };
 
 function resetCheatsPanel() {
+  cheatsState.seq += 1;
+  cheatsState.repoSeq += 1;
+  cheatsState.nasSeq += 1;
   cheatsState.loaded = false;
   cheatsState.loading = false;
   cheatsState.busy = false;
@@ -268,7 +304,7 @@ function renderCheatsConsole() {
       const dlBtn = makeElement('button', 'button button-secondary button-small', '下载 ZIP');
       dlBtn.type = 'button';
       dlBtn.addEventListener('click', () => {
-        window.location.href = `/api/cheats/download?title_id=${encodeURIComponent(game.title_id)}`;
+        downloadZip(`/api/cheats/download?title_id=${encodeURIComponent(game.title_id)}`, `cheats-${game.title_id}.zip`, dlBtn);
       });
       const delAllBtn = makeElement('button', 'button button-secondary button-small', '删除全部');
       delAllBtn.type = 'button';
@@ -311,11 +347,14 @@ function renderCheatsConsole() {
 
 async function loadCheats({ quiet = false } = {}) {
   if (cheatsState.loading) return;
+  const reqEpoch = epoch;
+  const seq = ++cheatsState.seq;
   cheatsState.loading = true;
   if (!quiet) buttonBusy('cheats-refresh', true, '刷新中…');
   if ($('cheats-error')) $('cheats-error').hidden = true;
   try {
     const data = await api('/api/cheats', undefined, 25000);
+    if (reqEpoch !== epoch || seq !== cheatsState.seq) return;
     cheatsState.loaded = true;
     cheatsState.configured = Boolean(data.configured);
     cheatsState.host = data.host || '';
@@ -336,14 +375,17 @@ async function loadCheats({ quiet = false } = {}) {
     renderCheatsConsole();
     if (cheatsState.repos.loaded) renderCheatsRepos();
   } catch (error) {
+    if (reqEpoch !== epoch || seq !== cheatsState.seq) return;
     if (error.status === 401) { showLogin(error.message); return; }
     if ($('cheats-error')) {
       $('cheats-error').textContent = error.message || '读取主机金手指失败。';
       $('cheats-error').hidden = false;
     }
   } finally {
-    cheatsState.loading = false;
-    buttonBusy('cheats-refresh', false, '刷新');
+    if (reqEpoch === epoch && seq === cheatsState.seq) {
+      cheatsState.loading = false;
+      buttonBusy('cheats-refresh', false, '刷新');
+    }
   }
 }
 
@@ -428,11 +470,12 @@ async function confirmCheatsDelete() {
 }
 
 async function uploadCheatFile(file) {
-  if (!file) return;
+  if (!file || cheatsState.busy) return;
   if (!cheatsState.configured) {
     toast('请先连接一台 PS5 主机再上传金手指。', 'warning');
     return;
   }
+  cheatsState.busy = true;
   buttonBusy('cheats-upload-btn', true, '上传中…');
   try {
     const res = await apiRaw(`/api/cheats/upload?filename=${encodeURIComponent(file.name)}`, file);
@@ -443,6 +486,7 @@ async function uploadCheatFile(file) {
     if (error.status === 401) { showLogin(error.message); return; }
     toast(error.message || '上传金手指失败。', 'error');
   } finally {
+    cheatsState.busy = false;
     buttonBusy('cheats-upload-btn', false, '上传金手指');
     if ($('cheats-upload-input')) $('cheats-upload-input').value = '';
   }
@@ -498,7 +542,8 @@ function renderCheatsRepos() {
 }
 
 async function searchCheatRepos({ refresh = false } = {}) {
-  if (cheatsState.repos.loading) return;
+  const reqEpoch = epoch;
+  const seq = ++cheatsState.repoSeq;
   cheatsState.repos.loading = true;
   buttonBusy(refresh ? 'cheats-repo-refresh' : 'cheats-repo-go', true, refresh ? '刷新中…' : '搜索中…');
   if ($('cheats-repo-status')) $('cheats-repo-status').textContent = refresh ? '正在从 GitHub 社区仓库更新索引…' : '正在搜索社区金手指…';
@@ -514,6 +559,7 @@ async function searchCheatRepos({ refresh = false } = {}) {
     if (inst) params.set('installed_only', '1');
     if (refresh) params.set('refresh', '1');
     const data = await api(`/api/cheats/repos?${params.toString()}`, undefined, 45000);
+    if (reqEpoch !== epoch || seq !== cheatsState.repoSeq) return;
     cheatsState.repos = {
       loaded: true,
       loading: false,
@@ -526,14 +572,16 @@ async function searchCheatRepos({ refresh = false } = {}) {
     };
     renderCheatsRepos();
   } catch (error) {
-    cheatsState.repos.loading = false;
+    if (reqEpoch !== epoch || seq !== cheatsState.repoSeq) return;
     if (error.status === 401) { showLogin(error.message); return; }
     toast(error.message || '搜索社区金手指失败。', 'error');
     if ($('cheats-repo-status')) $('cheats-repo-status').textContent = error.message || '搜索失败。';
   } finally {
-    cheatsState.repos.loading = false;
-    buttonBusy('cheats-repo-go', false, '搜索');
-    buttonBusy('cheats-repo-refresh', false, '刷新索引');
+    if (reqEpoch === epoch && seq === cheatsState.repoSeq) {
+      cheatsState.repos.loading = false;
+      buttonBusy('cheats-repo-go', false, '搜索');
+      buttonBusy('cheats-repo-refresh', false, '刷新索引');
+    }
   }
 }
 
@@ -556,12 +604,18 @@ async function installRepoCheat(item, button) {
   } catch (error) {
     if (error.status === 401) { showLogin(error.message); return; }
     toast(error.message || '安装金手指失败。', 'error');
-    button.disabled = false;
-    button.textContent = orig;
+  } finally {
+    if (button && button.isConnected) {
+      button.disabled = !cheatsState.configured;
+      button.textContent = cheatsState.installedKeys.has(`${item.format}:${item.filename}`) ? '已安装 · 覆盖' : orig;
+    }
   }
 }
 
 async function saveCheatsNasConfig() {
+  if (cheatsState.busy) return;
+  cheatsState.busy = true;
+  buttonBusy('cheats-nas-save-cfg', true, '保存中…');
   const nasId = $('cheats-nas-select') ? $('cheats-nas-select').value : '';
   const destPath = ($('cheats-nas-path') ? $('cheats-nas-path').value : '').trim() || '/ps5-cheats-backup';
   const mode = $('cheats-nas-mode') ? $('cheats-nas-mode').value : 'zip';
@@ -574,10 +628,14 @@ async function saveCheatsNasConfig() {
   } catch (error) {
     if (error.status === 401) { showLogin(error.message); return; }
     toast(error.message || '保存配置失败。', 'error');
+  } finally {
+    cheatsState.busy = false;
+    buttonBusy('cheats-nas-save-cfg', false, '保存设置');
   }
 }
 
 async function backupCheatsToNas(titleIds, triggerButton) {
+  if (cheatsState.busy) return;
   const nasId = $('cheats-nas-select') ? $('cheats-nas-select').value : '';
   const destPath = ($('cheats-nas-path') ? $('cheats-nas-path').value : '').trim() || '/ps5-cheats-backup';
   const mode = $('cheats-nas-mode') ? $('cheats-nas-mode').value : 'zip';
@@ -589,6 +647,7 @@ async function backupCheatsToNas(titleIds, triggerButton) {
     toast('请先连接一台 PS5 主机。', 'warning');
     return;
   }
+  cheatsState.busy = true;
   const orig = triggerButton ? triggerButton.textContent : '';
   if (triggerButton) {
     if (triggerButton.id === 'cheats-nas-backup-all') buttonBusy(triggerButton, true, '备份中…');
@@ -605,6 +664,7 @@ async function backupCheatsToNas(titleIds, triggerButton) {
     if (error.status === 401) { showLogin(error.message); return; }
     toast(error.message || '备份金手指到 NAS 失败。', 'error');
   } finally {
+    cheatsState.busy = false;
     if (triggerButton) {
       if (triggerButton.id === 'cheats-nas-backup-all') buttonBusy(triggerButton, false, '备份全部到 NAS');
       else { triggerButton.disabled = false; triggerButton.textContent = orig; }
@@ -662,9 +722,12 @@ async function loadCheatsNasBackups() {
     renderCheatsNasBackups();
     return;
   }
+  const reqEpoch = epoch;
+  const seq = ++cheatsState.nasSeq;
   buttonBusy('cheats-nas-refresh', true, '读取中…');
   try {
     const data = await api(`/api/cheats/nas-backups?nas_id=${encodeURIComponent(nasId)}&path=${encodeURIComponent(path)}`, undefined, 30000);
+    if (reqEpoch !== epoch || seq !== cheatsState.nasSeq) return;
     cheatsState.nasBackups = {
       loaded: true,
       loading: false,
@@ -677,18 +740,23 @@ async function loadCheatsNasBackups() {
     };
     renderCheatsNasBackups();
   } catch (error) {
+    if (reqEpoch !== epoch || seq !== cheatsState.nasSeq) return;
     if (error.status === 401) { showLogin(error.message); return; }
     toast(error.message || '读取 NAS 金手指备份失败。', 'error');
   } finally {
-    buttonBusy('cheats-nas-refresh', false, '刷新 NAS 备份');
+    if (reqEpoch === epoch && seq === cheatsState.nasSeq) {
+      buttonBusy('cheats-nas-refresh', false, '刷新 NAS 备份');
+    }
   }
 }
 
 async function restoreCheatsFromNas(nasId, nasPath, kind, triggerButton) {
+  if (cheatsState.busy) return;
   if (!cheatsState.configured) {
     toast('请先连接一台 PS5 主机再恢复金手指。', 'warning');
     return;
   }
+  cheatsState.busy = true;
   const orig = triggerButton ? triggerButton.textContent : '';
   if (triggerButton) {
     if (triggerButton.id === 'cheats-nas-restore-mirror') buttonBusy(triggerButton, true, '恢复中…');
@@ -702,6 +770,7 @@ async function restoreCheatsFromNas(nasId, nasPath, kind, triggerButton) {
     if (error.status === 401) { showLogin(error.message); return; }
     toast(error.message || '从 NAS 恢复金手指失败。', 'error');
   } finally {
+    cheatsState.busy = false;
     if (triggerButton) {
       if (triggerButton.id === 'cheats-nas-restore-mirror') buttonBusy(triggerButton, false, '恢复镜像到 PS5');
       else { triggerButton.disabled = false; triggerButton.textContent = orig; }
@@ -726,8 +795,18 @@ function bindCheatsEvents() {
   });
 
   // Cheats view bindings
-  for (const btn of $$('[data-cheats-tab]')) {
+  const cheatsTabs = $$('[data-cheats-tab]');
+  for (const btn of cheatsTabs) {
     btn.addEventListener('click', () => setCheatsTab(btn.dataset.cheatsTab));
+    btn.addEventListener('keydown', (event) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const idx = cheatsTabs.indexOf(btn);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? cheatsTabs.length - 1
+        : (idx + (event.key === 'ArrowRight' ? 1 : -1) + cheatsTabs.length) % cheatsTabs.length;
+      setCheatsTab(cheatsTabs[next].dataset.cheatsTab);
+      cheatsTabs[next].focus();
+    });
   }
   $('cheats-refresh').addEventListener('click', () => loadCheats());
   $('cheats-upload-btn').addEventListener('click', () => $('cheats-upload-input').click());
@@ -736,7 +815,7 @@ function bindCheatsEvents() {
     if (file) uploadCheatFile(file);
   });
   $('cheats-download-all').addEventListener('click', () => {
-    window.location.href = '/api/cheats/download';
+    downloadZip('/api/cheats/download', 'cheats-all.zip', $('cheats-download-all'));
   });
   $('cheats-host-connect').addEventListener('click', async () => {
     const host = $('cheats-host-select').value;
@@ -774,6 +853,11 @@ function bindCheatsEvents() {
       }
     });
   });
+  if ($('cheats-nas-path')) {
+    $('cheats-nas-path').addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') { event.preventDefault(); loadCheatsNasBackups(); }
+    });
+  }
   $('cheats-nas-save-cfg').addEventListener('click', saveCheatsNasConfig);
   $('cheats-nas-backup-all').addEventListener('click', () => backupCheatsToNas(null, $('cheats-nas-backup-all')));
   $('cheats-nas-select').addEventListener('change', () => { if (cheatsState.tab === 'nas') loadCheatsNasBackups(); });

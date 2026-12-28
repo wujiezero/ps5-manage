@@ -18,7 +18,6 @@ import datetime
 import ipaddress
 import json
 import logging
-import os
 import re
 import socket
 import threading
@@ -63,6 +62,8 @@ class NotifyError(ValueError):
 
 def _check_url(value, what):
     value = str(value or '').strip()
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in value):
+        raise NotifyError(f'{what}包含非法空白或控制字符')
     parts = urllib.parse.urlsplit(value)
     if parts.scheme not in ('http', 'https') or not parts.hostname:
         raise NotifyError(f'{what}必须是 http:// 或 https:// 开头的地址')
@@ -72,14 +73,8 @@ def _check_url(value, what):
 
 
 def _atomic(path, document):
-    path = Path(path)
-    temporary = path.with_name('.' + path.name + '.tmp')
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
-        json.dump(document, stream, ensure_ascii=False, indent=1)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    from storage import atomic_write_json
+    atomic_write_json(path, document, mode=0o600, indent=1)
 
 
 class NotifyStore:
@@ -99,8 +94,8 @@ class NotifyStore:
         except (OSError, ValueError, AttributeError):
             self.items = []
 
-    def _save(self):
-        _atomic(self.path, {'version': 1, 'channels': self.items})
+    def _save(self, items=None):
+        _atomic(self.path, {'version': 1, 'channels': self.items if items is None else items})
 
     def _secrets(self, item):
         if not item.get('secret'):
@@ -148,7 +143,10 @@ class NotifyStore:
         with self.lock:
             for item in self.items:
                 if item['id'] == ident:
-                    return {**item, **self._secrets(item)}
+                    try:
+                        return {**item, **self._secrets(item)}
+                    except Exception as exc:
+                        raise NotifyError('通知密钥无法解密，请重新填写') from exc
         raise NotifyError('没有这个通知渠道')
 
     def save(self, raw):
@@ -201,24 +199,30 @@ class NotifyStore:
                 values['url'] = _check_url(values['url'], 'Webhook 地址')
             if kind == 'telegram' and not re.fullmatch(r'\d{3,15}:[A-Za-z0-9_-]{20,100}', values['token']):
                 raise NotifyError('Telegram 机器人令牌格式不正确（形如 123456:ABC…）')
-            if kind == 'ntfy' and not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', values['topic']):
-                raise NotifyError('ntfy 主题只能包含字母、数字、下划线和连字符')
+            if kind == 'ntfy':
+                if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', values['topic']):
+                    raise NotifyError('ntfy 主题只能包含字母、数字、下划线和连字符')
+                token = values.get('token', '')
+                if token and (len(token) > 512 or any(ord(ch) < 0x20 or ord(ch) == 0x7f or ch in '\r\n' for ch in token)):
+                    raise NotifyError('ntfy 访问令牌格式不正确')
             if kind == 'bark' and not re.fullmatch(r'[A-Za-z0-9]{8,64}', values['device_key']):
                 raise NotifyError('Bark 设备密钥格式不正确')
             item['secret'] = self._seal(ident, values)
             if existing is None:
-                self.items.append(item)
+                updated = [*self.items, item]
             else:
-                self.items = [item if old['id'] == ident else old for old in self.items]
-            self._save()
+                updated = [item if old['id'] == ident else old for old in self.items]
+            self._save(updated)
+            self.items = updated
             return self.public(item)
 
     def delete(self, ident):
         with self.lock:
             if not any(item['id'] == ident for item in self.items):
                 raise NotifyError('没有这个通知渠道')
-            self.items = [item for item in self.items if item['id'] != ident]
-            self._save()
+            updated = [item for item in self.items if item['id'] != ident]
+            self._save(updated)
+            self.items = updated
 
     # ---- backup ----
     def document(self):
@@ -244,28 +248,51 @@ class NotifyStore:
                     'events': [event for event in raw.get('events') or [] if event in EVENTS],
                     'use_proxy': raw.get('use_proxy', True) is not False,
                     'secret': str(raw.get('secret') or '')}
+            valid = True
             for key in public:
-                item[key] = str(raw.get(key) or '')
-            items.append(item)
+                value = str(raw.get(key) or '').strip()
+                if key == 'server':
+                    try:
+                        value = _check_url(value or DEFAULT_SERVER[raw['type']], '服务器地址')
+                    except NotifyError:
+                        valid = False
+                        break
+                elif key == 'chat_id' and not re.fullmatch(r'-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{3,63}', value):
+                    valid = False
+                    break
+                item[key] = value
+            if valid:
+                items.append(item)
         with self.lock:
             if not with_key:
                 current = {item['id']: item.get('secret', '') for item in self.items}
                 for item in items:
                     item['secret'] = current.get(item['id'], '')
+            self._save(items)
             self.items = items
-            self._save()
             return len(items), sum(1 for item in items if not item['secret'])
 
 
 # ------------------------------------------------------------- delivery ---
 
 class _SameScheme(urllib.request.HTTPRedirectHandler):
-    """Follow a redirect only when it keeps the scheme (no https -> http)."""
+    """Follow a redirect only when it keeps the scheme and doesn't cross into private hosts."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if urllib.parse.urlsplit(newurl).scheme != urllib.parse.urlsplit(req.full_url).scheme:
+        old_parts = urllib.parse.urlsplit(req.full_url)
+        new_parts = urllib.parse.urlsplit(newurl)
+        if new_parts.scheme not in ('http', 'https') or new_parts.scheme != old_parts.scheme:
             raise urllib.error.HTTPError(req.full_url, code, '拒绝跨协议重定向', headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        old_host = old_parts.hostname or ''
+        new_host = new_parts.hostname or ''
+        if not is_private(old_host) and is_private(new_host):
+            raise urllib.error.HTTPError(req.full_url, code, '拒绝跳转到内网地址', headers, fp)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and (old_host.lower(), old_parts.port) != (new_host.lower(), new_parts.port):
+            redirected.remove_header('Authorization')
+            if redirected.unredirected_hdrs:
+                redirected.unredirected_hdrs.pop('Authorization', None)
+        return redirected
 
 
 def is_private(host, resolver=socket.getaddrinfo):
@@ -280,12 +307,23 @@ def is_private(host, resolver=socket.getaddrinfo):
     return bool(addresses) and all(a.is_private or a.is_loopback or a.is_link_local for a in addresses)
 
 
+def _http_only_opener(*handlers):
+    director = urllib.request.OpenerDirector()
+    for handler in (*handlers, urllib.request.HTTPHandler(), urllib.request.HTTPSHandler(),
+                    urllib.request.HTTPErrorProcessor(), urllib.request.HTTPDefaultErrorHandler()):
+        director.add_handler(handler)
+    return director
+
+
 def default_opener(url, use_proxy):
-    host = urllib.parse.urlsplit(url).hostname or ''
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ('http', 'https'):
+        raise NotifyError('仅支持 http:// 或 https:// 通知地址')
+    host = parsed.hostname or ''
     if use_proxy and not is_private(host):
         import netproxy
         return netproxy.opener(redirect=_SameScheme)
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _SameScheme())
+    return _http_only_opener(urllib.request.ProxyHandler({}), _SameScheme())
 
 
 def build_request(channel, message):
@@ -310,6 +348,8 @@ def build_request(channel, message):
         url = f'{TELEGRAM_API}/bot{channel["token"]}/sendMessage'
         payload = {'chat_id': channel['chat_id'], 'text': f'{message["title"]}\n{message["body"]}'.strip(),
                    'disable_web_page_preview': True}
+    if urllib.parse.urlsplit(url).scheme not in ('http', 'https'):
+        raise NotifyError('仅支持 http:// 或 https:// 通知地址')
     data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     return urllib.request.Request(url, data=data, headers=headers, method='POST')
 
@@ -375,6 +415,8 @@ class Notifier:
 
     def _ensure_worker(self):
         with self.cond:
+            if self.stopped:
+                return
             if self.thread is None or not self.thread.is_alive():
                 self.thread = threading.Thread(target=self._work, name='notify', daemon=True)
                 self.thread.start()

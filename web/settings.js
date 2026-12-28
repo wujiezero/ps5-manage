@@ -271,6 +271,14 @@ async function loadProxyConfig() {
   }
 }
 
+function resetProxyPanel() {
+  Object.assign(proxyState, { loaded: false, loading: false, saving: false, testing: false, data: null, error: '' });
+  if ($('proxy-password')) $('proxy-password').value = '';
+  if ($('proxy-status')) $('proxy-status').textContent = '';
+  if ($('proxy-error')) { $('proxy-error').textContent = ''; $('proxy-error').hidden = true; }
+  renderProxy();
+}
+
 async function testProxy() {
   if (!authenticated || proxyState.testing || proxyState.saving) return;
   proxyState.testing = true;
@@ -435,11 +443,14 @@ async function requestHostUpdate(action = '') {
   hostUpdate.loading = true;
   hostUpdate.action = action;
   hostUpdate.error = '';
+  const generation = hostUpdate.generation;
+  const requestEpoch = epoch;
   renderHostUpdate();
   try {
     const path = action ? `/api/host/updates/${action}` : '/api/host/updates';
     const body = action === 'apply' ? { version: hostUpdate.data.latest } : action === 'check' ? {} : undefined;
     const data = await api(path, body, action === 'apply' ? 180000 : 30000);
+    if (generation !== hostUpdate.generation || requestEpoch !== epoch) return;
     hostUpdate.data = data;
     hostUpdate.awaiting = false;
     if (!hostUpdateActive()) {
@@ -454,6 +465,7 @@ async function requestHostUpdate(action = '') {
     if (action === 'apply' && data?.job?.state === 'done') toast('用户手册宿主已更新。', 'success');
     if (action === 'apply' && data?.job?.state === 'failed') toast(`更新失败：${data.job.error}`, 'error');
   } catch (error) {
+    if (generation !== hostUpdate.generation || requestEpoch !== epoch) return;
     if (error.status === 401) {
       showLogin(error.message);
       return;
@@ -463,28 +475,38 @@ async function requestHostUpdate(action = '') {
     if (!error.status && (action === 'apply' || hostUpdateActive())) hostUpdate.awaiting = true;
     else hostUpdate.error = error.message;
   } finally {
-    hostUpdate.loading = false;
-    hostUpdate.action = '';
-    renderHostUpdate();
-    scheduleHostUpdatePoll();
+    if (generation === hostUpdate.generation && requestEpoch === epoch) {
+      hostUpdate.loading = false;
+      hostUpdate.action = '';
+      renderHostUpdate();
+      scheduleHostUpdatePoll();
+    }
   }
 }
 
 async function loadHostUpdate() {
   if (!authenticated || hostUpdate.loading) return;
   hostUpdate.loading = true;
+  hostUpdate.error = '';
+  const generation = hostUpdate.generation;
+  const requestEpoch = epoch;
   try {
-    hostUpdate.data = await api('/api/host/updates');
+    const data = await api('/api/host/updates');
+    if (generation !== hostUpdate.generation || requestEpoch !== epoch) return;
+    hostUpdate.data = data;
   } catch (error) {
+    if (generation !== hostUpdate.generation || requestEpoch !== epoch) return;
     if (error.status === 401) {
       showLogin(error.message);
       return;
     }
     hostUpdate.error = error.message;
   } finally {
-    hostUpdate.loading = false;
-    renderHostUpdate();
-    scheduleHostUpdatePoll();
+    if (generation === hostUpdate.generation && requestEpoch === epoch) {
+      hostUpdate.loading = false;
+      renderHostUpdate();
+      scheduleHostUpdatePoll();
+    }
   }
 }
 
@@ -496,11 +518,13 @@ function retryHostUpdateConnection() {
   if (hostUpdate.loading || !authenticated) return;
   hostUpdate.timedOut = false;
   hostUpdate.deadline = 0;
+  hostUpdate.error = '';
   refreshHostUpdate();
 }
 
 function resetHostUpdatePanel() {
   stopHostUpdatePolling();
+  hostUpdate.generation += 1;
   Object.assign(hostUpdate, { data: null, loading: false, action: '', error: '',
     awaiting: false, deadline: 0, timedOut: false });
   renderHostUpdate();
@@ -715,6 +739,16 @@ function saveTextFile(text, filename) {
   saveBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), filename);
 }
 
+function resetLogsPanel() {
+  stopLogs();
+  clearTimeout(logs.searchTimer);
+  logs.searchTimer = null;
+  Object.assign(logs, { entries: [], latest: 0, loading: false, queued: false, active: false, loaded: false });
+  if ($('logs-search')) $('logs-search').value = '';
+  if ($('logs-view')) $('logs-view').replaceChildren();
+  if ($('logs-state')) { $('logs-state').textContent = ''; $('logs-state').dataset.tone = ''; }
+}
+
 function saveBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -724,7 +758,7 @@ function saveBlob(blob, filename) {
   document.body.append(link);
   link.click();
   link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
 async function exportLogs() {
@@ -749,6 +783,13 @@ async function exportLogs() {
 
 const SELFCHECK_LABEL = { ok: '正常', warn: '注意', fail: '异常', skip: '跳过' };
 const selfcheck = { loaded: false, last: null };
+
+function resetSelfcheckPanel() {
+  selfcheck.loaded = false;
+  selfcheck.last = null;
+  if ($('selfcheck-list')) { $('selfcheck-list').replaceChildren(); $('selfcheck-list').hidden = true; }
+  if ($('selfcheck-time')) $('selfcheck-time').textContent = '本次启动后还没有运行过。';
+}
 
 function selfcheckItem(item) {
   const status = SELFCHECK_LABEL[item.status] ? item.status : 'fail';
@@ -787,7 +828,8 @@ async function loadSelfcheck() {
     selfcheck.loaded = true;
     if (!selfcheck.last) renderSelfcheck(data.last);
   } catch (error) {
-    if (error.status === 401) showLogin(error.message);
+    if (error.status === 401) { showLogin(error.message); return; }
+    if ($('selfcheck-time')) $('selfcheck-time').textContent = `读取上次自检结果失败：${error.message}`;
   }
 }
 
@@ -820,6 +862,15 @@ const NOTIFY_FIELDS = {
 const NOTIFY_PUBLIC = new Set(['server', 'chat_id']);
 const NOTIFY_DEFAULT_EVENTS = ['transfer.finished', 'transfer.failed', 'extract.finished', 'extract.failed', 'update.finished', 'update.failed', 'gateway.error'];
 const notifyState = { loaded: false, channels: [], events: {}, editing: null, busy: false };
+
+function resetNotifyPanel() {
+  Object.assign(notifyState, { loaded: false, channels: [], events: {}, editing: null, busy: false });
+  if ($('notify-list')) { $('notify-list').replaceChildren(); $('notify-list').hidden = true; }
+  if ($('notify-empty')) {
+    $('notify-empty').textContent = '还没有通知渠道。';
+    $('notify-empty').hidden = false;
+  }
+}
 
 function normalizeNotify(data) {
   const channels = Array.isArray(data && data.channels) ? data.channels.filter((item) => item && typeof item.id === 'string') : [];
@@ -866,7 +917,11 @@ async function loadNotify() {
     Object.assign(notifyState, normalizeNotify(await api('/api/notify')), { loaded: true });
     renderNotify();
   } catch (error) {
-    if (error.status === 401) showLogin(error.message);
+    if (error.status === 401) { showLogin(error.message); return; }
+    if ($('notify-empty')) {
+      $('notify-empty').textContent = `读取通知渠道失败：${error.message}`;
+      $('notify-empty').hidden = false;
+    }
   }
 }
 
@@ -936,23 +991,31 @@ async function saveNotify(event) {
 }
 
 async function testNotify(id) {
+  if (!authenticated || notifyState.busy) return;
+  notifyState.busy = true;
   try {
     await api('/api/notify/test', { id }, 20000);
     toast('测试消息已发出，请到手机上查看。', 'success');
   } catch (error) {
     if (error.status === 401) { showLogin(error.message); return; }
     toast(error.message, 'error');
+  } finally {
+    notifyState.busy = false;
   }
 }
 
 async function deleteNotify(channel) {
+  if (!authenticated || notifyState.busy) return;
   if (!window.confirm(`删除通知渠道「${str(channel.name)}」？`)) return;
+  notifyState.busy = true;
   try {
     Object.assign(notifyState, normalizeNotify(await api('/api/notify/delete', { id: channel.id })));
     renderNotify();
   } catch (error) {
     if (error.status === 401) { showLogin(error.message); return; }
     toast(error.message, 'error');
+  } finally {
+    notifyState.busy = false;
   }
 }
 

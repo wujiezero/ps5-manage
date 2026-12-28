@@ -148,7 +148,8 @@ class _Handler(BaseHTTPRequestHandler):
         reader = client = None
         if not head and length:
             try:
-                client, reader = host.open_reader(token, entry['nas_id'], entry['path'], start)
+                client, reader = host.open_reader(token, entry['nas_id'], entry['path'], start,
+                                                  end if wanted is not None else None)
             except Exception as exc:
                 logging.warning('pkg-host: NAS read for job %s failed: %s', entry['job'], exc)
                 self._empty(502)
@@ -182,7 +183,7 @@ class _Handler(BaseHTTPRequestHandler):
                     raise
                 remaining -= written
             clean = remaining == 0
-        except (OSError, ValueError) as exc:
+        except Exception as exc:
             self.close_connection = True
             logging.info('pkg-host: transfer for job %s stopped: %s', entry['job'], exc)
         finally:
@@ -233,8 +234,17 @@ class PkgHost:
             except Exception:
                 pass
 
-    def open_reader(self, token, nas_id, path, start):
-        """Open a NAS reader at byte offset start, reusing a pooled client when healthy."""
+    @staticmethod
+    def _open_slice(client, path, start, end):
+        if not start and end is None:
+            return client.open(path)
+        try:
+            return client.open_at(path, start, end)
+        except TypeError:
+            return client.open_at(path, start) if start else client.open(path)
+
+    def open_reader(self, token, nas_id, path, start, end=None):
+        """Open a NAS reader at byte offset start (optionally bounded by end), reusing a pooled client."""
         pooled = None
         with self.lock:
             pool = self.pools.get(token)
@@ -242,7 +252,7 @@ class PkgHost:
                 pooled = pool.popleft()
         if pooled is not None:
             try:
-                reader = pooled.open_at(path, start) if start else pooled.open(path)
+                reader = self._open_slice(pooled, path, start, end)
                 if reader is None:
                     raise PkgHostError('NAS 不支持从中间读取（WebDAV 未返回 206）')
                 return pooled, reader
@@ -253,7 +263,7 @@ class PkgHost:
                 self._close_clients((pooled,))
         client = self.client_factory(self.store.get(nas_id))
         try:
-            reader = client.open_at(path, start) if start else client.open(path)
+            reader = self._open_slice(client, path, start, end)
             if reader is None:
                 raise PkgHostError('NAS 不支持从中间读取（WebDAV 未返回 206）')
             return client, reader

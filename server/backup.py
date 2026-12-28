@@ -26,6 +26,7 @@ import secrets
 import shutil
 import tarfile
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -294,14 +295,17 @@ class BackupService:
         work = self._workdir()
         path = work / 'upload'
         remaining = length
-        with _private(path) as writer:
-            while remaining:
-                chunk = stream.read(min(CHUNK, remaining))
-                if not chunk:
-                    shutil.rmtree(work, ignore_errors=True)
-                    raise BackupError('上传中断，请重试')
-                remaining -= len(chunk)
-                writer.write(chunk)
+        try:
+            with _private(path) as writer:
+                while remaining:
+                    chunk = stream.read(min(CHUNK, remaining))
+                    if not chunk:
+                        raise BackupError('上传中断，请重试')
+                    remaining -= len(chunk)
+                    writer.write(chunk)
+        except BaseException:
+            shutil.rmtree(work, ignore_errors=True)
+            raise
         return path
 
     def _unpack(self, path, passphrase):
@@ -367,7 +371,14 @@ class BackupService:
 
     def restore(self, path, passphrase=''):
         """Apply an uploaded backup; returns {'manifest': ..., 'items': [...]}."""
+        lock = getattr(self, '_restore_lock', None)
+        if lock is None:
+            lock = self._restore_lock = threading.Lock()
+        if not lock.acquire(blocking=False):
+            self.discard(path)
+            raise BackupError('已有恢复任务正在进行，请稍后再试')
         try:
+            self._key_installed = False
             manifest, folder = self._unpack(path, passphrase)
             items = []
             for part, step in (('policy', self._restore_policy), ('labels', self._restore_labels),
@@ -388,6 +399,7 @@ class BackupService:
             return {'manifest': summary, 'items': items}
         finally:
             self.discard(path)
+            lock.release()
 
     @staticmethod
     def _read(folder, name):
@@ -446,6 +458,7 @@ class BackupService:
         key_path = folder / 'nas.key'
         key = key_path.read_bytes() if key_path.is_file() else None
         count, blank = self.nas.restore(raw, key=key)
+        self._key_installed = key is not None
         if key is not None:
             return 'restored', f'{count} 个连接，账号与密钥一起恢复'
         detail = f'{count} 个连接'
@@ -457,7 +470,7 @@ class BackupService:
         raw = self._read(folder, 'notify.json')
         if raw is None or self.notify is None:
             return None
-        count, blank = self.notify.restore(raw, with_key=(folder / 'nas.key').is_file())
+        count, blank = self.notify.restore(raw, with_key=bool(getattr(self, '_key_installed', False)))
         detail = f'{count} 个渠道'
         if blank:
             detail += f'；备份不含密钥，其中 {blank} 个需要重新填写令牌'
@@ -472,6 +485,7 @@ class BackupService:
         if not isinstance(items, list):
             raise ValueError('repo.json 格式不正确')
         repo = self.repo
+        allowed_fields = set(getattr(repo, '_FIELDS', ('name', 'version', 'category', 'author', 'description', 'source'))) | {'upstream', 'last_update', 'size'}
         added, skipped = [], []
         with repo.lock:
             document = repo.catalog()
@@ -501,8 +515,9 @@ class BackupService:
                     continue
                 temporary = repo.payloads / ('.' + filename + '.tmp')
                 shutil.copyfile(source, temporary)
+                os.chmod(temporary, 0o644)
                 os.replace(temporary, repo.payloads / filename)
-                entry = {field: item[field] for field in item if isinstance(field, str)}
+                entry = {field: item[field] for field in item if field in allowed_fields}
                 entry.update({'id': key, 'filename': filename, 'url': repo.base_url + filename,
                               'checksum': digest})
                 document['payloads'] = [p for p in document['payloads'] if p.get('filename') != repo._SEED_FILE]
@@ -518,11 +533,14 @@ class BackupService:
                     stored = folder / 'repo' / 'versions' / checksum
                     if not stored.is_file():
                         continue
+                    if hashlib.sha256(stored.read_bytes()).hexdigest() != checksum:
+                        continue
                     repo.versions.mkdir(parents=True, exist_ok=True)
-                    target = repo.versions / record['checksum']
+                    target = repo.versions / checksum
                     if not target.is_file():
-                        temporary = repo.versions / ('.' + record['checksum'] + '.tmp')
+                        temporary = repo.versions / ('.' + checksum + '.tmp')
                         shutil.copyfile(stored, temporary)
+                        os.chmod(temporary, 0o644)
                         os.replace(temporary, target)
                     records.append(record)
                 if records:

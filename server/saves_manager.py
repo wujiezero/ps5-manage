@@ -53,6 +53,10 @@ class SaveError(ValueError):
     """User-fixable save management error."""
 
 
+class _NoSaveData(SaveError):
+    """The target save directory does not exist or contains no files yet."""
+
+
 def parse_save_path(path):
     """Validate and split a PS5/PS4 save directory path."""
     if not isinstance(path, str):
@@ -153,10 +157,12 @@ def _ftp_walk(conn, root, max_depth=8):
                 stack.append((item['path'], child_rel, depth + 1))
 
 
-def _ftp_download_file(conn, remote_path, local_path, on_bytes=None):
+def _ftp_download_file(conn, remote_path, local_path, on_bytes=None, cancel=None):
     Path(local_path).parent.mkdir(parents=True, exist_ok=True)
     with open(local_path, 'wb') as out:
         def write_chunk(data):
+            if cancel is not None and cancel.is_set():
+                raise _Canceled()
             out.write(data)
             if on_bytes:
                 on_bytes(len(data))
@@ -173,17 +179,19 @@ def _ftp_mkdirs(conn, path):
             pass
 
 
-def _ftp_upload_file(conn, local_path, remote_path, on_bytes=None):
+def _ftp_upload_file(conn, local_path, remote_path, on_bytes=None, cancel=None):
     _ftp_mkdirs(conn, posixpath.dirname(remote_path))
     with open(local_path, 'rb') as stream:
-        if on_bytes is None:
+        if on_bytes is None and cancel is None:
             conn.storbinary('STOR ' + remote_path, stream, blocksize=CHUNK)
             return
 
         class _Meter:
             def read(self, size=CHUNK):
+                if cancel is not None and cancel.is_set():
+                    raise _Canceled()
                 data = stream.read(size)
-                if data:
+                if data and on_bytes:
                     on_bytes(len(data))
                 return data
 
@@ -210,12 +218,14 @@ def _nas_mkdirs(client, path):
         client.mkdir(current)
 
 
-def _nas_read_to_file(client, remote_path, local_path, max_bytes=MAX_SAVE_ZIP, on_bytes=None):
+def _nas_read_to_file(client, remote_path, local_path, max_bytes=MAX_SAVE_ZIP, on_bytes=None, cancel=None):
     reader = client.open(remote_path)
     total = 0
     try:
         with open(local_path, 'wb') as out:
             while True:
+                if cancel is not None and cancel.is_set():
+                    raise _Canceled()
                 chunk = reader.read(CHUNK)
                 if not chunk:
                     break
@@ -296,6 +306,7 @@ def _extract_zip_strict(zip_path, target_dir):
         title_id = str(meta.get('title_id') or prefix_title or '').upper()
         root = Path(target_dir).resolve()
         extracted = []
+        actual_total = 0
         for info, parts in cleaned:
             rel_parts = parts[1:] if prefix_title else parts
             rel = '/'.join(rel_parts)
@@ -304,7 +315,14 @@ def _extract_zip_strict(zip_path, target_dir):
                 raise SaveError(f'存档备份路径越界：{info.filename[:80]}')
             dest.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info, 'r') as src, open(dest, 'wb') as out:
-                shutil.copyfileobj(src, out, CHUNK)
+                while True:
+                    chunk = src.read(CHUNK)
+                    if not chunk:
+                        break
+                    actual_total += len(chunk)
+                    if actual_total > MAX_SAVE_ZIP:
+                        raise SaveError('存档解压体积超过安全上限')
+                    out.write(chunk)
             extracted.append((rel, dest))
     return meta, extracted, title_id
 
@@ -329,6 +347,7 @@ class SavesManager:
         self.cancels = {}
         self.queue = collections.deque()
         self.worker = None
+        self._ftp_probe_cache = {}   # host -> (ts, port_or_none)
 
     # ---- persistent config & backup history ----
     def get_config(self):
@@ -429,12 +448,21 @@ class SavesManager:
         return self.ftp_connector(self._ftp_host(host), self._ftp_ports(), timeout=timeout)
 
     def _probe_ftp(self, host):
+        now = self.clock()
+        with self.lock:
+            cached = self._ftp_probe_cache.get(host)
+            if cached and now - cached[0] < 30.0:
+                return cached[1]
         try:
             conn, port = self._open_ftp(host, timeout=3)
             _close_ftp(conn)
-            return port
         except SaveError:
-            return None
+            port = None
+        with self.lock:
+            if len(self._ftp_probe_cache) > 16:
+                self._ftp_probe_cache.clear()
+            self._ftp_probe_cache[host] = (now, port)
+        return port
 
     # ---- listing console saves ----
     def _list_via_usbnet(self, host):
@@ -569,7 +597,7 @@ class SavesManager:
             entries = list(_ftp_walk(conn, info['path']))
             files = [(abs_p, rel, sz) for abs_p, rel, is_d, sz in entries if not is_d]
             if not files:
-                raise SaveError(f'存档目录 {info["path"]} 为空，没有可备份的文件')
+                raise _NoSaveData(f'存档目录 {info["path"]} 为空，没有可备份的文件')
             total = 0
             local_files = []
             for abs_p, rel, sz in files:
@@ -579,7 +607,7 @@ class SavesManager:
                 if total > MAX_SAVE_ZIP:
                     raise SaveError('单个存档体积超过 4 GiB 安全上限')
                 local_file = os.path.join(work, rel)
-                _ftp_download_file(conn, abs_p, local_file, on_bytes=on_bytes)
+                _ftp_download_file(conn, abs_p, local_file, on_bytes=on_bytes, cancel=cancel)
                 local_files.append((rel, local_file))
             meta = {
                 'schema': 1,
@@ -632,20 +660,23 @@ class SavesManager:
         backups = []
         try:
             try:
-                client.list(dest_path)
+                root_entries = client.list(dest_path)
             except NasError as exc:
                 if exc.status == 404:
                     return {'nas_id': nas_id, 'nas_name': config['name'], 'path': dest_path, 'backups': []}
                 raise
-            stack = [(dest_path, 0, [])]
+            stack = [(dest_path, 0, [], root_entries)]
             scanned = 0
             while stack and scanned < 400:
-                current, depth, rel_parts = stack.pop()
+                current, depth, rel_parts, preloaded = stack.pop()
                 scanned += 1
-                try:
-                    entries = client.list(current)
-                except NasError:
-                    continue
+                if preloaded is not None:
+                    entries = preloaded
+                else:
+                    try:
+                        entries = client.list(current)
+                    except NasError:
+                        continue
                 for entry in entries:
                     name = str(entry.get('name') or '')
                     if not name or name.startswith('.'):
@@ -653,7 +684,7 @@ class SavesManager:
                     epath = entry.get('path') or posixpath.join(current, name)
                     if entry.get('dir'):
                         if depth < 3:
-                            stack.append((epath, depth + 1, rel_parts + [name]))
+                            stack.append((epath, depth + 1, rel_parts + [name], None))
                         continue
                     match = _BACKUP_NAME.fullmatch(name)
                     if not match:
@@ -866,9 +897,10 @@ class SavesManager:
                 ident = self.queue.popleft()
                 job = self.jobs.get(ident)
                 cancel = self.cancels.get(ident)
-            if job is None or job['state'] != 'queued':
-                continue
-            self._set(job, state='running', started=self.clock())
+                if job is None or job['state'] != 'queued':
+                    continue
+                job['state'] = 'running'
+                job['started'] = self.clock()
             try:
                 if job['kind'] == 'backup':
                     self._exec_backup(job, cancel)
@@ -952,7 +984,7 @@ class SavesManager:
                 with self.lock:
                     job['bytes_done'] += n
 
-            _nas_read_to_file(client, job['nas_path'], local_zip, on_bytes=add_bytes)
+            _nas_read_to_file(client, job['nas_path'], local_zip, on_bytes=add_bytes, cancel=cancel)
             if cancel.is_set():
                 raise _Canceled()
             extract_dir = os.path.join(temp_dir, 'unpacked')
@@ -991,8 +1023,8 @@ class SavesManager:
                     safety_nas = posixpath.join(safety_folder, safety_name)
                     put_file(client, safety_nas, _file_chunks(safety_local), sz)
                     self._set(job, safety_path=safety_nas)
-                except (SaveError, NasError) as exc:
-                    # Target save might not exist yet on console — only log and proceed.
+                except _NoSaveData as exc:
+                    # Target save does not exist yet or is empty on console — safe to proceed.
                     logging.info('saves: pre-restore snapshot skipped for %s: %s', target_info['path'], exc)
 
             if cancel.is_set():
@@ -1005,7 +1037,7 @@ class SavesManager:
                     if cancel.is_set():
                         raise _Canceled()
                     remote_file = posixpath.join(target_info['path'], rel)
-                    _ftp_upload_file(conn, local_file, remote_file, on_bytes=add_bytes)
+                    _ftp_upload_file(conn, local_file, remote_file, on_bytes=add_bytes, cancel=cancel)
             finally:
                 _close_ftp(conn)
             self._set(job, state='done', done=1, restored_path=target_info['path'], current='')
@@ -1023,22 +1055,35 @@ class SavesManager:
         try:
             conn, _port = self._open_ftp(job['host'], timeout=30)
             try:
-                files = [(abs_p, rel) for abs_p, rel, is_d, _sz in _ftp_walk(conn, src['path']) if not is_d]
+                files = [(abs_p, rel, sz) for abs_p, rel, is_d, sz in _ftp_walk(conn, src['path']) if not is_d]
                 if not files:
                     raise SaveError(f'源存档目录 {src["path"]} 为空')
+                total = 0
                 local_files = []
-                for abs_p, rel in files:
+                for abs_p, rel, sz in files:
                     if cancel.is_set():
                         raise _Canceled()
+                    total += sz
+                    if total > MAX_SAVE_ZIP:
+                        raise SaveError('单个存档体积超过 4 GiB 安全上限')
                     lf = os.path.join(temp_dir, rel)
-                    _ftp_download_file(conn, abs_p, lf, on_bytes=lambda n: self._add_bytes(job, n))
+
+                    def add_checked(n):
+                        nonlocal total
+                        self._add_bytes(job, n)
+
+                    _ftp_download_file(conn, abs_p, lf, on_bytes=add_checked, cancel=cancel)
+                    if os.path.getsize(lf) > MAX_SAVE_ZIP:
+                        raise SaveError('单个存档体积超过 4 GiB 安全上限')
                     local_files.append((rel, lf))
+                if sum(os.path.getsize(lf) for _, lf in local_files) > MAX_SAVE_ZIP:
+                    raise SaveError('单个存档体积超过 4 GiB 安全上限')
                 _ftp_mkdirs(conn, target_path)
                 for rel, lf in local_files:
                     if cancel.is_set():
                         raise _Canceled()
                     _ftp_upload_file(conn, lf, posixpath.join(target_path, rel),
-                                     on_bytes=lambda n: self._add_bytes(job, n))
+                                     on_bytes=lambda n: self._add_bytes(job, n), cancel=cancel)
             finally:
                 _close_ftp(conn)
             self._set(job, state='done', done=1, current='')
